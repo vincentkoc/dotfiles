@@ -68,6 +68,41 @@ expect_status 0 git init -b main "$repo"
 expect_status 0 git -C "$repo" -c user.name=Test -c user.email=test@example.test \
   commit --allow-empty -m fixture
 expect_status 0 git -C "$repo" status --porcelain
+# Sanitized subprocesses cannot resolve enrollment without a home. Local reads
+# stay quiet, but unavailable policy must not permit lazy or network fetches.
+expect_status 0 git --version
+cp "$temporary/stdout" "$temporary/git-version"
+printf 'local review blob\n' > "$temporary/blob"
+blob="$(git -C "$repo" hash-object -w "$temporary/blob")"
+for home_mode in unset empty; do
+  missing_home=(-u HOME -u XDG_CONFIG_HOME)
+  if [[ "$home_mode" == empty ]]; then missing_home+=(HOME=); fi
+  expect_status 0 env "${missing_home[@]}" low-data active
+  [[ ! -s "$temporary/stdout" && ! -s "$temporary/stderr" ]]
+  expect_status 0 env "${missing_home[@]}" LOW_DATA_ALLOW_NETWORK=1 low-data active
+  [[ ! -s "$temporary/stdout" && ! -s "$temporary/stderr" ]]
+  expect_status 0 env "${missing_home[@]}" low-data status
+  grep -Fq 'protected (mode=auto; home unavailable)' "$temporary/stdout"
+  [[ ! -s "$temporary/stderr" ]]
+  for mode in on off auto; do
+    expect_status 1 env "${missing_home[@]}" XDG_CONFIG_HOME="$temporary/no-home-config" low-data "$mode"
+    grep -Fq 'home unavailable' "$temporary/stderr"
+    [[ ! -e "$temporary/no-home-config" ]]
+  done
+  expect_status 0 env "${missing_home[@]}" git --version
+  cmp "$temporary/git-version" "$temporary/stdout"
+  [[ ! -s "$temporary/stderr" ]]
+  expect_status 0 env "${missing_home[@]}" git -C "$repo" cat-file blob "$blob"
+  cmp "$temporary/blob" "$temporary/stdout"
+  [[ ! -s "$temporary/stderr" ]]
+  expect_status 0 env "${missing_home[@]}" git -C "$repo" \
+    -c 'alias.guard=!test "$GIT_NO_LAZY_FETCH" = 1' guard
+  [[ ! -s "$temporary/stderr" ]]
+  expect_status 128 env "${missing_home[@]}" git -C "$repo" \
+    -c protocol.allow=always fetch https://127.0.0.1:1/repo
+  grep -Fq "transport 'https' not allowed" "$temporary/stderr"
+done
+
 expect_status 0 git clone "$repo" "$temporary/clone"
 expect_status 0 git -C "$repo" fetch "$temporary/clone"
 expect_status 0 git -C "$repo" -c 'alias.guard=!test -z "${GIT_ALLOW_PROTOCOL:-}" && test "$GIT_NO_LAZY_FETCH" = 1' guard
