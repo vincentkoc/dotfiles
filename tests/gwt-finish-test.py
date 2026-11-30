@@ -6450,6 +6450,51 @@ class FinalizedRemovalTests(unittest.TestCase):
             self.assertIsNone(item["intent"])
             self.assertIsNone(item["result"])
 
+    def test_finalized_deadline_distinguishes_this_attempt_from_recorded_status(self):
+        prior = self.call("check")[1][0]
+        self.assertEqual(prior["reason"], "awaiting-owner-release")
+        module = FINISH.safety()
+        for number, check, phase in ((1, "inventory", "checkout-inventory"),
+                                     (2, "admin_inventory", "admin-inventory"),
+                                     (3, "inventory", "checkout-inventory")):
+            with self.subTest(number=number):
+                original = getattr(module, check)
+                calls = 0
+
+                def expire(snap, git, until, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    return original(snap, git, 0 if calls == number else until, **kwargs)
+
+                output, errors = io.StringIO(), io.StringIO()
+                with mock.patch.object(module, check, side_effect=expire), \
+                        mock.patch.object(FINISH, "manual_holders"), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    status = FINISH.cli(["remove", "--finalized", "--worktree", str(self.wt),
+                                         "--state-dir", str(self.state), "--managed-root", str(self.root)])
+                self.assertEqual((status, calls), (1, number))
+                if number == 3:
+                    self.assertEqual(errors.getvalue(), "")
+                    [result] = json.loads(output.getvalue())
+                    self.assertEqual((result["checkout"], result["retirement_state"]), ("unknown", "incomplete"))
+                    with FINISH.read_only_ledger(self.state) as db:
+                        receipt = FINISH.retirement(db, FINISH.get_row(db, self.wt))
+                        outcome = json.loads(receipt["result"])
+                        self.assertIsNotNone(receipt["intent"])
+                        self.assertEqual(outcome["reason"], "admission-deadline")
+                        self.assertIs(outcome["native_attempted"], False)
+                else:
+                    self.assertEqual(output.getvalue(), "")
+                    self.assert_enrolled_locked()
+                    self.assertEqual(self.call("status", "--read-only")[1][0], prior)
+                    message = errors.getvalue()
+                    self.assertIn("(admission-deadline)", message)
+                    self.assertIn("this attempt recorded no removal intent", message)
+                    self.assertNotIn("inspect finish-status", message)
+                    details = json.loads(message[message.index("{"):])
+                    self.assertEqual(details["pass"], "initial" if number == 1 else "recheck")
+                    self.assertEqual(details["phase"], phase)
+
     def assert_incomplete_locked(self, code, rows):
         self.assertEqual(code, 1, rows)
         self.assertEqual(rows[0]["checkout"], "unknown")
