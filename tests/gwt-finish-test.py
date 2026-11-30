@@ -1798,15 +1798,17 @@ class ReleaseTests(unittest.TestCase):
         }
         snap = FINISH.revalidate(self.row())
         for kind, oid in roots.items():
-            with self.subTest(kind=kind):
-                # A valid matching commit must not hide another invalid witness
-                # in the same bounded read window, even when it sorts first.
-                with self.assertRaisesRegex(FINISH.Retain, "commit-message-proof-invalid"):
-                    FINISH.safety().admin_inventory(
-                        snap, FINISH.git, time.monotonic() + 10,
-                        preserved_oids={authored, oid})
-                self.assertEqual((self.admin / "COMMIT_EDITMSG").read_bytes(), message)
-                self.assertTrue((self.admin / "locked").exists())
+            for hint in (authored, oid):
+                with self.subTest(kind=kind, hint=hint):
+                    # Neither a matching priority root nor an invalid priority
+                    # root may bypass qualification of the whole selected batch.
+                    (self.admin / "ORIG_HEAD").write_text(hint + "\n")
+                    with self.assertRaisesRegex(FINISH.Retain, "commit-message-proof-invalid"):
+                        FINISH.safety().admin_inventory(
+                            snap, FINISH.git, time.monotonic() + 10,
+                            preserved_oids={authored, oid})
+                    self.assertEqual((self.admin / "COMMIT_EDITMSG").read_bytes(), message)
+                    self.assertTrue((self.admin / "locked").exists())
 
     def test_message_proof_ignores_replacement_objects(self):
         authored, message = self.fast_forwarded_task()
@@ -1911,6 +1913,69 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result["checkout"], "removed", result)
         self.assertTrue(self.legacy.exists())
         self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def crowded_orig_head(self, *, merge=False):
+        roots = self.message_proof_roots()
+        authored = roots[-1]
+        git(self.wt, "reset", "--hard", authored)
+        message = (git(self.wt, "show", "-s", "--format=%B", authored) + "\n").encode()
+        (self.admin / "COMMIT_EDITMSG").write_bytes(message)
+        if not merge:
+            git(self.repo, "merge", "--ff-only", authored)
+        git(self.repo, "commit", "--allow-empty", "-m", "integrated message")
+        git(self.wt, "merge", "--no-edit" if merge else "--ff-only", "main")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.proofs[self.url] = self.proof(self.url)
+        for oid in roots:
+            git(self.repo, "update-ref", "--create-reflog", "refs/remotes/origin/main", oid)
+        git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        self.assertEqual((self.admin / "ORIG_HEAD").read_text(), authored + "\n")
+        self.assertEqual((self.admin / "COMMIT_EDITMSG").read_bytes(), message)
+        refs, composed = FINISH.release_refs(FINISH.revalidate(self.row()), "main", time.monotonic() + 10)
+        self.assertIn("refs/remotes/origin/main", refs)
+        self.assertGreaterEqual(sorted(composed - {self.head}).index(authored), 128)
+        return authored, message
+
+    def test_crowded_preserved_orig_head_allows_automatic_release(self):
+        authored, message = self.crowded_orig_head()
+        result = self.finish()[1][0]
+        self.assertEqual(result["checkout"], "removed", result)
+        self.assertTrue(self.legacy.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+        self.assertEqual((git(self.repo, "show", "-s", "--format=%B", authored) + "\n").encode(), message)
+
+    def test_orig_head_priority_keeps_message_proof_bounds(self):
+        roots = self.message_proof_roots()
+        saved = self.admin / "COMMIT_EDITMSG"
+        orig = self.admin / "ORIG_HEAD"
+        saved.write_bytes((git(self.repo, "show", "-s", "--format=%B", roots[-1]) + "\n").encode())
+        snap = FINISH.revalidate(self.row())
+        for hint in (None, b"invalid\n", (roots[-1] + " " + roots[0] + "\n").encode(),
+                     (roots[-1].upper() + "\n").encode(), (self.head + "\n").encode(),
+                     (roots[-1] + "\n").encode()):
+            with self.subTest(hint=hint):
+                orig.unlink(missing_ok=True)
+                if hint is not None:
+                    orig.write_bytes(hint)
+                eligible = hint == (roots[-1] + "\n").encode()
+                with mock.patch.object(FINISH, "git", wraps=FINISH.git) as queries:
+                    if eligible:
+                        FINISH.safety().admin_inventory(snap, FINISH.git, time.monotonic() + 20,
+                                                       preserved_oids=set(roots))
+                    else:
+                        with self.assertRaisesRegex(FINISH.Retain, "commit-message-proof-limit"):
+                            FINISH.safety().admin_inventory(snap, FINISH.git, time.monotonic() + 20,
+                                                           preserved_oids=set(roots))
+                shows = [call.args[-1] for call in queries.call_args_list if "show" in call.args]
+                self.assertEqual(shows, [self.head, roots[-1]] if eligible else [self.head, *roots[:128]])
+                batch = [call for call in queries.call_args_list
+                         if "--batch-check=%(objectname) %(objecttype)" in call.args]
+                selected = [roots[-1], *roots[:127]] if eligible else roots[:128]
+                self.assertEqual(batch[0].kwargs["input_data"], "".join(oid + "\n" for oid in selected).encode())
+                self.assertTrue((self.admin / "locked").exists())
+        with self.assertRaisesRegex(FINISH.Retain, "commit-message-recovery-required"):
+            FINISH.safety().admin_inventory(snap, FINISH.git, time.monotonic() + 20,
+                                           preserved_oids=set(roots[:-1]))
 
     def test_large_head_message_keeps_metadata_capture_limit(self):
         message = self.base / "large-message"
@@ -4541,6 +4606,8 @@ class FinalizedRemovalTests(unittest.TestCase):
     fast_forwarded_task = ReleaseTests.fast_forwarded_task
     message_proof_roots = ReleaseTests.message_proof_roots
     large_target_reflog = ReleaseTests.large_target_reflog
+    crowded_orig_head = ReleaseTests.crowded_orig_head
+    row = ReleaseTests.row
 
     def remove(self, *roots):
         args = ["--finalized"]
@@ -4679,6 +4746,51 @@ class FinalizedRemovalTests(unittest.TestCase):
         self.assertFalse(self.admin.exists())
         self.assertTrue(self.legacy.exists())
         self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def test_crowded_merge_orig_head_allows_finalized_message_proof(self):
+        self.crowded_orig_head(merge=True)
+        self.artifacts()
+        self.assertEqual(self.finish()[1][0]["checkout"], "retained")
+        result = self.remove(".crabbox")[1][0]
+        self.assertEqual(result["checkout"], "removed", result)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertTrue(self.legacy.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def test_orig_head_drift_between_admissions_keeps_native_lock(self):
+        self.fast_forwarded_task()
+        admit = FINISH.finalized_admission
+        calls = []
+
+        def change_after_admission(*args, **kwargs):
+            result = admit(*args, **kwargs)
+            calls.append(None)
+            if len(calls) == 1:
+                (self.admin / "ORIG_HEAD").write_text(self.head + "\n")
+            return result
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=change_after_admission), \
+                mock.patch.object(FINISH.safety(), "supervise", wraps=FINISH.safety().supervise) as children:
+            with self.assertRaisesRegex(FINISH.Retain, "removal-preimage-changed"):
+                self.remove()
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any("worktree" in call.args[0] and ("unlock" in call.args[0] or "remove" in call.args[0])
+                             for call in children.call_args_list))
+        self.assertTrue((self.admin / "locked").exists())
+        self.assertEqual((self.admin / "ORIG_HEAD").read_text(), self.head + "\n")
+
+    def test_orig_head_symlink_keeps_native_lock(self):
+        self.fast_forwarded_task()
+        orig = self.admin / "ORIG_HEAD"
+        target = self.base / "orig-head"
+        target.write_bytes(orig.read_bytes())
+        orig.unlink()
+        orig.symlink_to(target)
+        with self.assertRaisesRegex(FINISH.Retain, "admin-recovery-content-unknown"):
+            self.remove()
+        self.assertTrue(orig.is_symlink())
+        self.assertTrue((self.admin / "locked").exists())
 
     def test_fast_forwarded_divergent_draft_is_preserved(self):
         _, message = self.fast_forwarded_task()
