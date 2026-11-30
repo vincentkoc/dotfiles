@@ -1094,6 +1094,7 @@ def _admin_inventory(snap, git, until, *, preserved_oids, retained):
     rows = {"": [[*file_identity(root.lstat()), disposable_metadata(root, until)], None]}
     used = 0
     qualified_fetch_oids = set()
+    orig_head = None
     stack = [root]
     while stack:
         directory = stack.pop()
@@ -1106,6 +1107,8 @@ def _admin_inventory(snap, git, until, *, preserved_oids, retained):
                 if len(rows) + len(entries) >= 1024:
                     raise Retain("admin-lock-or-population-unsupported")
                 entries.append(entry)
+        # Inventory Git's pre-operation tip before using it as a search hint.
+        entries.sort(key=lambda entry: entry.name != "ORIG_HEAD")
         for entry in entries:
             path = Path(entry.path)
             s = path.lstat()
@@ -1126,6 +1129,8 @@ def _admin_inventory(snap, git, until, *, preserved_oids, retained):
                 limit = INDEX_LIMIT if name == "index" else LEAF_LIMIT
                 data, identity = read_file(path, until, min(limit, PASS_LIMIT - used))
                 used += len(data)
+                if name == "ORIG_HEAD" and re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?\n", data):
+                    orig_head = data[:-1].decode("ascii")
                 if name == "REBASE_HEAD":
                     if (identity[3] != os.getuid()
                             or re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?\n", data) is None):
@@ -1185,10 +1190,11 @@ def _admin_inventory(snap, git, until, *, preserved_oids, retained):
                         options = () if mode == "whitespace" else ("--strip-comments",)
                         cleaned = git(snap["path"], "stripspace", *options, input_data=data, raw=True)
                         if cleaned != expected:
-                            # Fast-forwards leave the last authored message behind.
-                            # Only commit roots bound by the surviving refs/reflogs
-                            # can prove those bytes remain recoverable after removal.
-                            candidates = sorted((preserved_oids or set()) - {snap["head"]})
+                            # Integrations can leave the last authored message behind.
+                            # Prefer the old tip only within surviving ref/reflog
+                            # custody; ORIG_HEAD never adds a proof root.
+                            candidates = sorted((preserved_oids or set()) - {snap["head"]},
+                                                key=lambda oid: (oid != orig_head, oid))
                             bounded = candidates[:128]
                             if bounded:
                                 # A framed reflog can name non-commits. Qualify the
