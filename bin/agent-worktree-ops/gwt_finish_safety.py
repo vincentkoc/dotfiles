@@ -489,9 +489,11 @@ def preserved_resolve_undo(snap, git, until, resolve_undo, preserved_oids):
     resolve_undo_objects(snap["path"], git, until, resolve_undo, roots)
     for name, stages in resolve_undo.items():
         tick(until)
-        # NUL framing binds literal paths even when names contain newlines.
+        # NUL framing binds even paths with newlines. Only blobs can prove a stage;
+        # listing their ancestor trees and commits can exhaust the bounded Git output.
         raw = git(snap["path"], "--no-replace-objects", "--literal-pathspecs",
-                  "rev-list", "--objects", "-z", "--full-history", "--stdin", "--", name,
+                  "rev-list", "--objects", "--filter=object:type=blob", "-z", "--full-history",
+                  "--stdin", "--", name,
                   input_data="".join(oid + "\n" for oid in roots).encode(),
                   raw=True, strict=True, deadline=until)
         fields = raw.split(b"\0")

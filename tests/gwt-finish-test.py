@@ -5948,6 +5948,24 @@ class FinalizedRemovalTests(unittest.TestCase):
         body = path.read_bytes()[:-20] + b"REUC" + struct.pack(">I", len(payload)) + payload
         path.write_bytes(body + hashlib.sha1(body).digest())
 
+    def test_resolve_undo_proves_a_blob_through_deep_tree_history(self):
+        branch = "refs/heads/recovery-history"
+        name = "directory/" * 48 + "file"
+        # The unfiltered walk reports over 1 MiB of ancestor trees for these 96 blobs.
+        commits = []
+        for version in range(96):
+            content = str(version)
+            commits.append(f"commit {branch}\ncommitter Fixture <fixture@example.test> 1 +0000\n"
+                           f"data 0\nM 100644 inline {name}\ndata {len(content)}\n{content}\n\n")
+        FINISH.git(self.repo, "fast-import", "--quiet", input_data="".join(commits).encode())
+        blob = git(self.repo, "rev-parse", f"{branch}~95:{name}")
+        self.write_resolve_undo({name: [[2, 0o100644, blob]]})
+        with mock.patch.object(FINISH, "manual_holders"):
+            code, rows = self.call("remove", "--finalized", "--preserve-ref", branch)
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["checkout"], "removed")
+        self.assertEqual(git(self.repo, "rev-parse", f"{branch}~95:{name}"), blob)
+
     def test_resolve_undo_requires_blobs_at_exact_literal_path_from_commit_roots(self):
         blob = git(self.wt, "rev-parse", "HEAD:file")
         tree = git(self.wt, "rev-parse", "HEAD^{tree}")
