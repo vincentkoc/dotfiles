@@ -55,10 +55,29 @@ def diagnostic_phase(phase):
         raise
 
 
+@contextlib.contextmanager
+def admission_deadline_phase(phase, *, before_intent=None):
+    try:
+        yield
+    except Retain as error:
+        if str(error) == "admission-deadline":
+            if not hasattr(error, "_gwt_admission_phase"):
+                error._gwt_admission_phase = phase
+            if before_intent is not None:
+                error._gwt_pre_intent_pass = before_intent
+        raise
+
+
 def failure_diagnostic(error):
     # Never render exception text, class names, paths, SQL or traceback data.
     # Optional numeric attributes also work on Python versions before 3.11.
     if isinstance(error, Retain):
+        if str(error) == "admission-deadline" and getattr(error, "_gwt_pre_intent_pass", None) in ("initial", "recheck"):
+            phase = getattr(error, "_gwt_admission_phase", None)
+            phases = ("worktree-identity", "preserved-refs", "checkout-inventory", "admin-inventory",
+                      "holder-scan", "sibling-identities", "admission")
+            return json.dumps({"category": "deadline", "pass": error._gwt_pre_intent_pass,
+                               "phase": phase if phase in phases else "admission"}, sort_keys=True)
         source = getattr(error, "_gwt_child_diagnostic", {})
         details = {"category": "child-error"}
         codes = {"deadline", "input-limit", "output-limit", "descriptor-limit",
@@ -1749,26 +1768,30 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
     for proof in row["finalized_refs"].values():
         if proof["reflog"] is not None:
             preserved_oids.update(proof["reflog"]["oids"])
-    if missing:
-        proof, _, _ = module.index_inventory({**snap, "path": snap["owner"]}, git, until,
-                                             preserved_oids=preserved_oids, revision=snap["head"])
-        contents = {**proof, "entries": {}, "dependency": None, "missing_worktree": True,
-                    "discarded_inodes": [snap["path_id"]]}
-    else:
-        contents = module.inventory(snap, git, until, discard_ignored=disposable, compact_discarded=True,
-                                    allow_empty_gitlinks=True, preserved_oids=preserved_oids,
-                                    allow_committed_crlf=True)
-    admin = module.admin_inventory({**snap, "path": snap["owner"]} if missing else snap,
-                                   git, until, preserved_oids=preserved_oids)
+    with admission_deadline_phase("checkout-inventory"):
+        if missing:
+            proof, _, _ = module.index_inventory({**snap, "path": snap["owner"]}, git, until,
+                                                 preserved_oids=preserved_oids, revision=snap["head"])
+            contents = {**proof, "entries": {}, "dependency": None, "missing_worktree": True,
+                        "discarded_inodes": [snap["path_id"]]}
+        else:
+            contents = module.inventory(snap, git, until, discard_ignored=disposable, compact_discarded=True,
+                                        allow_empty_gitlinks=True, preserved_oids=preserved_oids,
+                                        allow_committed_crlf=True)
+    with admission_deadline_phase("admin-inventory"):
+        admin = module.admin_inventory({**snap, "path": snap["owner"]} if missing else snap,
+                                       git, until, preserved_oids=preserved_oids)
     if missing:
         preserve_release_recovery({**snap, "path": snap["owner"]}, sorted({oid for value in admin.values()
                                                if len(value) == 3 for oid in value[2]}),
                                   preserved_oids, until)
     holder_options = {"sudo_holder_scan_enabled": True} if args.sudo_holder_scan else {}
-    manual_holders(snap, contents, admin, until, **holder_options)
-    manual_preserved_branches(snap, [row["local_checkpoint_custody"]["ref"]]
-                              if row.get("local_checkpoint_custody") else args.preserve_ref, until)
-    refs = preserved_refs(snap, row["finalized_refs"], until)
+    with admission_deadline_phase("holder-scan"):
+        manual_holders(snap, contents, admin, until, **holder_options)
+    with admission_deadline_phase("preserved-refs"):
+        manual_preserved_branches(snap, [row["local_checkpoint_custody"]["ref"]]
+                                  if row.get("local_checkpoint_custody") else args.preserve_ref, until)
+        refs = preserved_refs(snap, row["finalized_refs"], until)
     if refs != row["finalized_refs"]:
         raise Retain("preserved-refs-changed")
     if row.get("local_checkpoint_custody"):
@@ -1813,9 +1836,10 @@ def remove_finalized(db, row, args, *, completed=False):
         raise Retain("repository-rename-acknowledgement-requires-missing-checkout")
     if missing and not completed:
         source = missing_identity_source(source, args)
-    snap = (missing_finalized_snapshot(source, until, json.loads(row["identity"]).get("lock_reason"))
-            if missing else revalidate(row, allow_device_renumbering=not completed,
-                                       allow_branch_change=not completed))
+    with admission_deadline_phase("worktree-identity", before_intent="initial"):
+        snap = (missing_finalized_snapshot(source, until, json.loads(row["identity"]).get("lock_reason"))
+                if missing else revalidate(row, allow_device_renumbering=not completed,
+                                           allow_branch_change=not completed))
     if "lock_reason" not in snap:
         raise Retain("manual-closeout-needs-native-enrollment")
     # Manual closeout may rebind identity; completion keeps its recorded identity.
@@ -1831,10 +1855,11 @@ def remove_finalized(db, row, args, *, completed=False):
             QualificationFetchLease(snap) as fetch_lease:
         # A fetched target may retain history absent from either task branch.
         # Reuse release roots so manual closeout binds that ref to the same drift checks.
-        selected = manual_preserved_branches(snap, [custody["ref"]] if custody else args.preserve_ref,
-                                             until)
-        row["finalized_refs"], _ = release_refs(snap, row["target"], until,
-                                               branches=(enrolled_branch, *selected))
+        with admission_deadline_phase("preserved-refs", before_intent="initial"):
+            selected = manual_preserved_branches(snap, [custody["ref"]] if custody else args.preserve_ref,
+                                                 until)
+            row["finalized_refs"], _ = release_refs(snap, row["target"], until,
+                                                   branches=(enrolled_branch, *selected))
         def admit():
             if completed:
                 current = get_row(db, snap["path"])
@@ -1846,7 +1871,8 @@ def remove_finalized(db, row, args, *, completed=False):
             options = {"completed": True} if completed else {}
             return finalized_admission(db, row, args, until, fetch_lease=fetch_lease, **options)
 
-        before = admit()
+        with admission_deadline_phase("admission", before_intent="initial"):
+            before = admit()
         def observe(path, root, lock_reason=None):
             return missing_finalized_snapshot(row, until, lock_reason)
         return remove_with_intent(
@@ -2234,7 +2260,8 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
             for path in (__file__, module.__file__, native_git)):
         raise Retain("cleanup-executable-inside-deletion-domain")
     siblings = [r for r in records(snap["owner"]) if r.get("worktree") != snap["path"]]
-    sibling_ids = sibling_identities(snap, siblings, module.DEADLINE)
+    with admission_deadline_phase("sibling-identities", before_intent="recheck"):
+        sibling_ids = sibling_identities(snap, siblings, module.DEADLINE)
     if git(snap["owner"], "rev-parse", snap["branch"]) != snap["head"]:
         raise Retain("preserved-branch-changed")
     intent = {"id": str(uuid.uuid4()), "generation": item["generation"],
@@ -2256,7 +2283,8 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
         if fetch_lease is not None:
             fetch_lease.validate()
 
-    check_admission()
+    with admission_deadline_phase("admission", before_intent="recheck"):
+        check_admission()
     # Keep ownership durable before unlocking. A partial native result must
     # never become a retryable ordinary checkout, even for older consumers.
     if record_intent is not None:
@@ -4818,6 +4846,10 @@ def cli(argv=None):
         return main(argv)
     except (Retain, OSError, sqlite3.Error, ValueError) as error:
         reason = str(error) if isinstance(error, Retain) else "state-or-proof-unavailable"
+        if reason == "admission-deadline" and getattr(error, "_gwt_pre_intent_pass", None) in ("initial", "recheck"):
+            print(f"gwt finish: stopped; this attempt recorded no removal intent ({reason}) {failure_diagnostic(error)}",
+                  file=sys.stderr)
+            return 1
         diagnostic = (" " + failure_diagnostic(error)
                       if not isinstance(error, Retain) or hasattr(error, "_gwt_child_diagnostic") else "")
         if reason in ("missing-closeout-identity-changed", "missing-closeout-boundary-changed"):
