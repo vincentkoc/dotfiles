@@ -158,8 +158,22 @@ with tempfile.TemporaryDirectory() as temporary:
             for binary in (native, wrapper):
                 invoke(binary, "api", data_endpoint, "--jq", success=False)
                 invoke(binary, "api", data_endpoint, "-q=", success=False)
+        # A remote URL reaches the HTTP proxy in absolute form. A loopback URL
+        # reaches the same fixture directly, in origin form, with real native gh.
+        (backend / "uname").write_text("#!/bin/sh\necho Darwin\n")
+        (backend / "uname").chmod(0o755)
+        (backend / "scutil").write_text(
+            "#!/bin/sh\nprintf '%s\\n' '  HTTPEnable : 1' '  HTTPProxy : 127.0.0.1' "
+            f"'  HTTPPort : {server.server_port}'\n"
+        )
+        (backend / "scutil").chmod(0o755)
+        remote = "http://github-fixture.invalid/via-proxy"
+        for wrapper in wrappers:
+            invoke(wrapper, "--no-cache", "api", remote)
+            invoke(wrapper, "--no-cache", "api", endpoint)
+            assert requests[-2:] == [remote, "/fixture"], requests[-2:]
     finally:
         server.shutdown()
         server.server_close()
         worker.join()
-print("PASS: real gh cache/freshness, byte-identical scalar/array output, object JSONL, mixed streams, jq flag forms/errors, and no external jq")
+print("PASS: real gh cache/freshness, byte-identical scalar/array output, object JSONL, mixed streams, jq flag forms/errors, manual proxy routing, and direct loopback")

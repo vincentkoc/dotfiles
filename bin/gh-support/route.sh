@@ -222,6 +222,41 @@ gh_octopool_protected_ready() {
     (BASH_REMATCH[2] == 7 && BASH_REMATCH[3] >= 1) ))
 }
 
+gh_system_proxy() {
+  # A copied router and a standalone curl wrapper each work without the other.
+  # Match curl's manual-proxy policy, including explicit empty env overrides.
+  [[ ! ${http_proxy+x} && ! ${https_proxy+x} && ! ${all_proxy+x} &&
+     ! ${HTTP_PROXY+x} && ! ${HTTPS_PROXY+x} && ! ${ALL_PROXY+x} ]] || return 0
+  command -v scutil >/dev/null 2>&1 && [[ "$(uname -s)" == Darwin ]] || return 0
+  local settings line key value http_enabled="" http_host="" http_port=""
+  local https_enabled="" https_host="" https_port=""
+  settings="$(scutil --proxy 2>/dev/null)" || return 0
+  while IFS= read -r line; do
+    # Scoped interface dictionaries can disagree with the active top-level proxy.
+    [[ "$line" == '  HTTP'* ]] || continue
+    read -r key _ value <<<"$line"
+    case "$key" in
+      HTTPEnable) http_enabled="$value" ;;
+      HTTPProxy) http_host="$value" ;;
+      HTTPPort) http_port="$value" ;;
+      HTTPSEnable) https_enabled="$value" ;;
+      HTTPSProxy) https_host="$value" ;;
+      HTTPSPort) https_port="$value" ;;
+    esac
+  done <<<"$settings"
+  if [[ "$http_enabled" == 1 && -n "$http_host" && "$http_port" =~ ^[0-9]+$ ]]; then
+    [[ "$http_host" != *:* || "$http_host" == \[*\] ]] || http_host="[$http_host]"
+    export http_proxy="http://$http_host:$http_port"
+  fi
+  if [[ "$https_enabled" == 1 && -n "$https_host" && "$https_port" =~ ^[0-9]+$ ]]; then
+    [[ "$https_host" != *:* || "$https_host" == \[*\] ]] || https_host="[$https_host]"
+    export https_proxy="http://$https_host:$https_port"
+  fi
+  if [[ -n "${http_proxy:-}${https_proxy:-}" && ! ${no_proxy+x} && ! ${NO_PROXY+x} ]]; then
+    export no_proxy="localhost,127.0.0.1,::1"
+  fi
+}
+
 gh_native() {
   local index next short prefix flag expression
   local args=("$@")
@@ -275,6 +310,8 @@ gh_native() {
       esac
     done
   fi
+  # Apply per invocation. A ghx cache daemon can outlive the system proxy.
+  gh_system_proxy
   if [[ -n "${octopool_bin:-}" ]]; then
     # Use only the saved host-local caller identity and the reviewed destination.
     unset OCTOPOOL_TOKEN OCTOPOOL_ADMIN_TOKEN OCTOPOOL_URL OCTOPOOL_POOL OCTOPOOL_GH_PATH GHX_GH_PATH
