@@ -24,6 +24,10 @@ ENV_KEYS = (
     "OCTOPOOL_FRESH", "OCTOPOOL_NO_FALLBACK", "NO_COLOR", "GH_FORCE_TTY",
     "GH_REPO", "GH_HOST",
 )
+PROXY_KEYS = (
+    "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "no_proxy", "NO_PROXY",
+)
 BACKEND = f"""#!{sys.executable}
 import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
@@ -34,6 +38,7 @@ record = {{
     "route": pathlib.Path(sys.argv[0]).name,
     "args": args,
     "env": {{key: os.environ.get(key) for key in {ENV_KEYS!r}}},
+    "proxy": {{k: os.environ[k] for k in {PROXY_KEYS!r} if k in os.environ}},
     "stdin": sys.stdin.buffer.read().hex(),
 }}
 if "--body-file" in args:
@@ -430,4 +435,62 @@ sys.exit(int(os.environ.get("TEST_GUARD_STATUS", "0")))
         invoke(entry, "auth", "status", env=protected)
         invoke(entry, "xdaemon", "status", env=protected, route="ghx")
 
-print(f"PASS: {calls} hermetic gh/ghx Octopool routing, auth, isolation, and parity cases")
+    # Exercise macOS transport without reading or changing host network settings.
+    (tools / "uname").unlink()
+    (tools / "uname").write_text('#!/bin/sh\necho "${TEST_PLATFORM:-Darwin}"\n')
+    (tools / "uname").chmod(0o755)
+    scutil = tools / "scutil"
+    scutil.write_text('#!/bin/sh\n[ "$1" = --proxy ] || exit 1\n'
+                      'printf "%s\\n" "$TEST_SETTINGS"\nexit "${TEST_SCUTIL_EXIT:-0}"\n')
+    scutil.chmod(0o755)
+    auth = home / "Library" / "Application Support" / "octopool" / "auth.json"
+    auth.parent.mkdir(parents=True, exist_ok=True)
+    activate()
+    settings = """<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : http-proxy.example
+  HTTPPort : 3128
+  HTTPSEnable : 1
+  HTTPSProxy : ::1
+  HTTPSPort : 8888
+  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      HTTPSEnable : 1
+      HTTPSProxy : scoped.example
+      HTTPSPort : 42
+    }
+  }
+}"""
+    automatic = {"http_proxy": "http://http-proxy.example:3128",
+                 "https_proxy": "http://[::1]:8888", "no_proxy": "localhost,127.0.0.1,::1"}
+
+    def observed_proxy(entry, *args, route="gh", **env):
+        _, record = invoke(entry, *args, route=route, env={"TEST_SETTINGS": settings, **env})
+        return record["proxy"]
+
+    for entry in ("gh", "ghx"):
+        for flags, route, env in (
+            (["--no-cache", "api", "/user"], "gh", {}),
+            (["auth", "status"], "gh", protected),
+            (["api", endpoint], "octopool", {}),
+            (merge, "octopool", protected),
+        ):
+            assert observed_proxy(entry, *flags, route=route, **env) == automatic
+        for flags in (["pr", "view", "123", "-R", "example/repo", "--json", "number"],
+                      ["xdaemon", "status"], ["xcache", "stats"]):
+            assert observed_proxy(entry, *flags, route="ghx") == {}
+    for key in PROXY_KEYS:
+        for value in ("", "explicit.example"):
+            expected = {key: value}
+            if key.lower() == "no_proxy":
+                expected.update({k: v for k, v in automatic.items() if k != "no_proxy"})
+            assert observed_proxy("ghx", "--no-cache", "api", "/user", **{key: value}) == expected
+    for env in ({"TEST_PLATFORM": "Linux"}, {"TEST_SCUTIL_EXIT": "1"},
+                {"TEST_SETTINGS": settings.replace("Enable : 1", "Enable : 0")}):
+        assert observed_proxy("gh", "auth", "status", **env) == {}
+    https_only = settings.replace("HTTPEnable : 1", "HTTPEnable : 0").replace("8888", "8443")
+    assert observed_proxy("ghx", "api", "/user", TEST_SETTINGS=https_only) == {
+        "https_proxy": "http://[::1]:8443", "no_proxy": automatic["no_proxy"],
+    }
+
+print(f"PASS: {calls} hermetic gh/ghx Octopool routing, auth, manual proxy, isolation, and parity cases")

@@ -395,6 +395,13 @@ seconds>` only applies to eligible proxy reads; native routes reject it instead
 of implying a TTL was honored. The wrappers do not accept `--ttl=...` or
 `--no-cache=...`.
 
+On macOS, native `gh` and Octopool invocations read the active manual HTTP/HTTPS
+proxy from `scutil --proxy`. An explicit proxy environment variable (even empty)
+takes precedence. The default bypass covers localhost, `127.0.0.1`, and `::1`.
+Set `no_proxy` or `NO_PROXY` for a custom bypass list. Cached reads use the
+daemon's own network environment. Use `--no-cache` for a fresh read through
+the current system proxy.
+
 New native invocations unset `GH_FORCE_TTY` and disable color. Non-TTY stdin
 also selects `GH_PROMPT_DISABLED=1` and `GH_PAGER=cat`, except auth, which retains
 the caller's prompt/pager policy. Existing daemon environment is unchanged.
