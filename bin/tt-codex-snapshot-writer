@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build one Codex cockpit restore map without disturbing tmux."""
 
+import hashlib
 import json
 import os
 import pathlib
@@ -431,6 +432,7 @@ def read_metadata(paths):
             # Only read the selected writer's open rollouts, never other sessions
             # or filenames/ancestors as substitutes for the current thread's ID.
             with open(path, "r", encoding="utf-8", errors="strict", newline="") as handle:
+                info = os.fstat(handle.fileno())
                 remaining = 1024 * 1024
                 while remaining > 0:
                     line = handle.readline(remaining + 1)
@@ -444,6 +446,8 @@ def read_metadata(paths):
                             meta = {
                                 "id": payload.get("id"),
                                 "source": payload.get("source"),
+                                "originator": payload.get("originator"),
+                                "file_identity": [info.st_dev, info.st_ino],
                             }
                         break
         except (OSError, UnicodeError, ValueError):
@@ -497,6 +501,207 @@ def has_flag(job, commands, flag):
     return False
 
 
+def launch_arguments(command, cwd):
+    """Recognize a complete launch reference, never an executable restore command."""
+    if not isinstance(command, str) or any(ord(char) < 32 or ord(char) == 127 for char in command):
+        return None
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return None
+    if (len(args) < 3 or pathlib.PurePath(args[0]).name != "codex"
+            or args[1] != "resume" or not SID_RE.fullmatch(args[-1])):
+        return None
+    options = {}
+    index = 2
+    while index < len(args) - 1:
+        flag = args[index]
+        if flag in options:
+            return None
+        if flag == "--no-alt-screen":
+            options[flag] = True
+            index += 1
+            continue
+        if flag not in ("-C", "--model", "--config") or index + 1 >= len(args) - 1:
+            return None
+        value = args[index + 1]
+        if flag == "-C" and value != cwd:
+            return None
+        if flag == "--model" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
+            return None
+        if flag == "--config":
+            effort = r"none|minimal|low|medium|high|xhigh"
+            match = re.fullmatch(rf'model_reasoning_effort=(?:"({effort})"|({effort}))', value)
+            if not match:
+                return None
+            value = match[1] or match[2]
+        options[flag] = value
+        index += 2
+    names = {"-C": "explicit_cwd", "--model": "model", "--config": "reasoning_effort",
+             "--no-alt-screen": "no_alt_screen"}
+    return args[-1], {names[key]: True if key == "-C" else value for key, value in options.items()}
+
+
+def read_daemon_record():
+    path = CODEX_HOME / "app-server-daemon" / "app-server.pid"
+    try:
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o022 or before.st_size > 8192):
+            return None
+        record = json.loads(read_document(path))
+        after = path.lstat()
+        if ((before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size)
+                != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size)):
+            return None
+        if (not isinstance(record, dict) or type(record.get("pid")) is not int
+                or record["pid"] <= 0 or not isinstance(record.get("processStartTime"), str)
+                or not record["processStartTime"]):
+            return None
+        return {"pid": record["pid"], "start": record["processStartTime"]}
+    except (OSError, ValueError, SnapshotError):
+        return None
+
+
+def collect_launch_context(pids):
+    identities = {}
+    if pids:
+        for line in records(run(["ps", "-ww", "-p", ",".join(map(str, sorted(pids))),
+                                 "-o", "pid=,uid=,lstart="], required=False)):
+            fields = line.strip().split(None, 2)
+            if len(fields) == 3 and fields[0].isdigit() and fields[1] == str(os.getuid()):
+                identities[int(fields[0])] = {"pid": int(fields[0]), "start": fields[2]}
+    saved = {}
+    for line in records(run([TMUX, "list-panes", "-a", "-F",
+                             "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{@tt_agent_command}"],
+                            required=False)):
+        fields = line.split("\t", 2)
+        if len(fields) == 3:
+            saved[fields[0]] = fields[1:] if fields[0] not in saved else None
+    return identities, saved
+
+
+def verified_daemon(processes, commands, context, record):
+    if not record or context[0].get(record["pid"]) != record:
+        return None
+    process = processes.get(record["pid"])
+    try:
+        args = shlex.split(commands.get(record["pid"], ""))
+    except ValueError:
+        return None
+    if (process and process.running and process.kind == "codex" and args
+            and pathlib.PurePath(args[0]).name == "codex"
+            and args[1:] in (["app-server", "--listen", "unix://"],
+                            ["app-server", "--remote-control", "--listen", "unix://"],
+                            ["app-server", "--listen", "unix://",
+                             "--analytics-default-enabled", "--managed-daemon"])):
+        return record
+    return None
+
+
+def launch_rollouts(codex_pids, daemon, candidates):
+    opens = collect_open_rollouts(codex_pids | ({daemon["pid"]} if daemon else set()))
+    if daemon:
+        # The shared daemon holds unrelated threads too. Filenames only bound
+        # reads; session_meta must still corroborate each explicit launch UUID.
+        opens[daemon["pid"]] = {path for path in opens.get(daemon["pid"], ())
+                               if any(path.endswith(f"-{sid}.jsonl") for sid in candidates)}
+    return opens
+
+
+def launch_reference(pane, job, commands, opens, metadata, context, daemon):
+    if len(job) != 1 or job[0].kind != "codex":
+        return None
+    pid = job[0].pid
+    parsed = launch_arguments(commands.get(pid, ""), pane[6])
+    identities, saved = context
+    if not parsed or pid not in identities or not saved.get(pane[0]):
+        return None
+    saved_pane, saved_command = saved[pane[0]]
+    if (saved_pane != pane[1] or any(char in saved_command for char in "\t\r\n\0")
+            or (saved_command and launch_arguments(saved_command, pane[6]) != parsed)):
+        return None
+    owners = {pid: "foreground"}
+    if daemon:
+        owners[daemon["pid"]] = "local-daemon"
+    matches = []
+    for owner, paths in opens.items():
+        for path in paths:
+            meta = metadata.get(path)
+            if (isinstance(meta, dict) and meta.get("id") == parsed[0]
+                    and (meta.get("source") == "cli" or
+                         (meta.get("source") == "vscode" and meta.get("originator") == "codex-tui"))):
+                matches.append((owner, path, meta))
+    if len(matches) != 1 or matches[0][0] not in owners:
+        return None
+    owner, path, meta = matches[0]
+    # /new and /resume can leave the launch thread open. This proves only a
+    # launch reference, never the TUI's current thread or recovery authority.
+    reference = {"session_id": parsed[0], "pane": pane[1], "preferences": parsed[1],
+                 "cwd_sha256": hashlib.sha256(pane[6].encode()).hexdigest(),
+                 "foreground": identities[pid], "writer": identities[owner],
+                 "provenance": owners[owner]}
+    return reference, path, meta, commands.get(pid), commands.get(owner)
+
+
+def preview_launch_references(source, mode="all", selector=""):
+    text = read_document(source)
+    rows = {row[0]: row for row in parse_snapshot_rows(text)}
+    headers = [line.removeprefix("# codex-launch\t") for line in records(text)
+               if line.startswith("# codex-launch\t")]
+    if not headers:
+        return
+    identity = saved_restore_identity(text)
+    panes = identity.get("panes")
+    if len(headers) != 1:
+        raise SnapshotError("duplicate launch reference map")
+    references = json.loads(headers[0])
+    if not isinstance(references, dict) or not isinstance(panes, dict):
+        raise SnapshotError("invalid launch reference map")
+    output = []
+    for target, reference in sorted(references.items()):
+        row = rows.get(target)
+        if (not row or row[1] != "codex" or row[6] != "unresolved" or row[5] or row[7]
+                or not isinstance(reference, dict) or not isinstance(panes.get(target), dict)
+                or reference.get("pane") != panes[target].get("pane")
+                or reference.get("cwd_sha256") != hashlib.sha256(row[2].encode()).hexdigest()
+                or not isinstance(reference.get("session_id"), str)
+                or not SID_RE.fullmatch(reference["session_id"])):
+            raise SnapshotError("launch reference disagrees with unresolved snapshot identity")
+        if reference.get("provenance") not in ("foreground", "local-daemon") or any(
+            not isinstance(owner, dict) or type(owner.get("pid")) is not int or owner["pid"] <= 0
+            or not isinstance(owner.get("start"), str) or not owner["start"]
+            for owner in (reference.get("foreground"), reference.get("writer"))
+        ):
+            raise SnapshotError("invalid launch provenance")
+        if selected_target(target, mode, selector):
+            preferences = reference.get("preferences", {})
+            if not isinstance(preferences, dict):
+                raise SnapshotError("invalid launch preferences")
+            # Reuse the strict parser to validate structured preferences without
+            # accepting or emitting executable command text from the snapshot.
+            flags = {"model": "--model", "reasoning_effort": "--config",
+                     "no_alt_screen": "--no-alt-screen", "explicit_cwd": "-C"}
+            args = ["codex", "resume"]
+            for key, value in preferences.items():
+                if key not in flags or not isinstance(value, (str, bool)):
+                    raise SnapshotError("invalid launch preferences")
+                args.append(flags[key])
+                if key == "reasoning_effort":
+                    args.append(f"model_reasoning_effort={value}")
+                elif key == "explicit_cwd":
+                    args.append(row[2])
+                elif key != "no_alt_screen":
+                    args.append(str(value))
+            args.append(reference["session_id"])
+            if launch_arguments(shlex.join(args), row[2]) != (reference["session_id"], preferences):
+                raise SnapshotError("invalid launch preferences")
+            output.append(f"{target}\t{reference['session_id']}\tmanual-only launch reference, current thread unverified"
+                          f"\t{json.dumps(preferences, sort_keys=True)}")
+    if output:
+        print("\n".join(output))
+
+
 def previous_exit_rows(identity):
     if identity is None or not OUTPUT.is_file():
         return {}
@@ -533,20 +738,34 @@ def previous_exit_rows(identity):
     return retained
 
 
-def build_rows(*, live_only=False, identity=None):
+def build_rows(*, live_only=False, identity=None, launch_references=None):
     panes = collect_panes()
     processes = collect_processes()
     jobs = {pane_id: foreground_job(pane, processes) for pane_id, pane in panes.items()}
     pids = {process.pid for job in jobs.values() for process in job}
-    commands = collect_commands(pids)
     codex_pids = {
         process.pid for job in jobs.values() for process in job if process.kind == "codex"
     }
-    open_rollouts = collect_open_rollouts(codex_pids)
+    daemon_command = [sys.executable, str(pathlib.Path(__file__).resolve()), "--read-daemon-record"]
+    daemon = json.loads(run(daemon_command)) if launch_references is not None else None
+    evidence_pids = codex_pids | ({daemon["pid"]} if daemon else set())
+    commands = collect_commands(pids | evidence_pids)
+    context = collect_launch_context(evidence_pids) if launch_references is not None else None
+    daemon = verified_daemon(processes, commands, context, daemon) if daemon else None
+    candidates = {parsed[0] for pane_id, pane in panes.items() if len(jobs[pane_id]) == 1
+                  if (parsed := launch_arguments(commands.get(jobs[pane_id][0].pid, ""), pane[6]))}
+    open_rollouts = launch_rollouts(codex_pids, daemon, candidates)
     metadata = collect_metadata({path for paths in open_rollouts.values() for path in paths})
-    current_rollouts = collect_open_rollouts(codex_pids)
+    current_rollouts = launch_rollouts(codex_pids, None, ()) if launch_references is None else None
     current_processes = collect_processes()
     current_panes = collect_panes()
+    if launch_references is not None:
+        current_commands = collect_commands(pids | evidence_pids)
+        current_context = collect_launch_context(evidence_pids)
+        current_daemon = verified_daemon(current_processes, current_commands, current_context,
+                                         json.loads(run(daemon_command)))
+        current_rollouts = launch_rollouts(codex_pids, current_daemon, candidates)
+        current_metadata = collect_metadata({path for paths in current_rollouts.values() for path in paths})
     if {key: value[:4] + value[7:] for key, value in panes.items()} != {
         key: value[:4] + value[7:] for key, value in current_panes.items()
     }:
@@ -598,6 +817,15 @@ def build_rows(*, live_only=False, identity=None):
             else:
                 status = "unresolved"
                 restore = ""
+                if (launch_references is not None and job == current_job
+                        and pane[6] == panes[pane_id][6]):
+                    reference = launch_reference(pane, job, commands, open_rollouts,
+                                                 metadata, context, daemon)
+                    if reference and reference == launch_reference(
+                        pane, current_job, current_commands, current_rollouts,
+                        current_metadata, current_context, current_daemon,
+                    ):
+                        launch_references[target] = reference[0]
         elif "claude" in kinds:
             kind = "claude"
             owner_state = "running"
@@ -619,6 +847,14 @@ def build_rows(*, live_only=False, identity=None):
                 exit_status,
             ]
         )
+    if launch_references is not None:
+        owners = defaultdict(set)
+        for reference in launch_references.values():
+            owners[reference["session_id"]].add((reference["foreground"]["pid"],
+                                                 reference["foreground"]["start"]))
+        for target, reference in list(launch_references.items()):
+            if len(owners[reference["session_id"]]) != 1:
+                del launch_references[target]
     return rows
 
 
@@ -1650,7 +1886,8 @@ def main():
         if AGENT_ONLY:
             return 0
         identity = restore_identity()
-        rows = build_rows(identity=identity)
+        launch_references = {}
+        rows = build_rows(identity=identity, launch_references=launch_references)
         colors = collect_markers(rows, identity)
         if identity != restore_identity():
             raise SnapshotError("restore identities changed during collection")
@@ -1659,6 +1896,9 @@ def main():
                   "status\trestore\towner_state\texit_status\n")
         header += "# restore-identity\t" + json.dumps(identity, sort_keys=True) + "\n"
         header += marker_header(rows, colors)
+        if launch_references:
+            header += "# codex-launch\t" + json.dumps(launch_references, sort_keys=True,
+                                                      separators=(",", ":")) + "\n"
         write_snapshot(rows, header=header)
         record_snapshot_history()
     except SnapshotError as error:
@@ -1699,6 +1939,19 @@ def dispatch():
         except (SnapshotError, OSError, ValueError) as error:
             print(f"tt recovery refused: {error}", file=sys.stderr)
             raise SystemExit(1) from None
+    elif sys.argv[1:2] == ["--preview-launch"]:
+        try:
+            if len(sys.argv) != 5:
+                raise SnapshotError("invalid launch preview arguments")
+            preview_launch_references(*sys.argv[2:])
+        except (SnapshotError, OSError, ValueError) as error:
+            print(f"tt launch reference preview refused: {error}", file=sys.stderr)
+            raise SystemExit(1) from None
+    elif sys.argv[1:2] == ["--read-daemon-record"]:
+        if len(sys.argv) != 2:
+            print("tt: invalid daemon reader arguments", file=sys.stderr)
+            raise SystemExit(1)
+        print(json.dumps(read_daemon_record()))
     elif sys.argv[1:] == ["--read-metadata"]:
         sys.stdout.reconfigure(encoding="utf-8", errors="strict")
         print(json.dumps(read_metadata(json.load(sys.stdin)), ensure_ascii=False))
