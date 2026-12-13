@@ -2719,7 +2719,15 @@ show_codex_snapshot() {
     echo "codex snapshot not found: $snapshot" >&2
     return 1
   fi
-  sed -n '1,120p' "$snapshot"
+  awk 'NR > 120 {exit} /^# codex-launch\t/ {print "# manual-only launch references: tt restore-preview"; next} {print}' "$snapshot"
+}
+
+show_codex_launch_references() {
+  local snapshot="${1:-}" mode="${2:-all}" selector="${3:-}"
+  [[ -n "$snapshot" ]] || snapshot="$(codex_cockpit_snapshot_file)"
+  if [[ -f "$snapshot" ]] && grep -q '^# codex-launch' "$snapshot"; then
+    "$SCRIPT_DIR/tt-codex-snapshot-writer" --preview-launch "$snapshot" "$mode" "$selector"
+  fi
 }
 
 restore_preview() {
@@ -2754,8 +2762,9 @@ restore_preview() {
     }
   ' "$snapshot"
   if grep -q '^# pane-markers' "$snapshot"; then
-    "$SCRIPT_DIR/tt-codex-snapshot-writer" --preview-markers "$snapshot"
+    "$SCRIPT_DIR/tt-codex-snapshot-writer" --preview-markers "$snapshot" || return
   fi
+  show_codex_launch_references "$snapshot"
 }
 
 popup_view() {
@@ -2813,7 +2822,7 @@ status_menu_binding_present() {
 status_report() {
   local snapshot agent_snapshot timer="stopped" autosave="off"
   local snapshot_age agent_age history_count history_max success_age="missing" identity
-  local panes codex claude exact unresolved shell waiting spinning exited failed
+  local panes codex claude exact unresolved shell waiting spinning exited failed launch_references
   local menu_left menu_right menu_bindings static_status mouse copy_modes mobile_mode
 
   snapshot="$(codex_cockpit_snapshot_file)"
@@ -2898,6 +2907,8 @@ status_report() {
   printf 'history: %s/%s codex-cockpit files\n' "$history_count" "$history_max"
   printf 'agents: %s panes, %s codex, %s claude, %s shell\n' "$panes" "$codex" "$claude" "$shell"
   printf 'restore: %s exact, %s unresolved\n' "$exact" "$unresolved"
+  launch_references="$(show_codex_launch_references "$snapshot" | awk 'END {print NR+0}')" || launch_references="invalid"
+  printf 'launch references: %s manual-only, current thread unverified (tt restore-preview)\n' "$launch_references"
   printf 'work state: %s waiting, %s spinning\n' "$waiting" "$spinning"
   printf 'owner exits: %s exited, %s failed\n' "$exited" "$failed"
   printf 'menu: left=%s right=%s\n' "$menu_left" "$menu_right"
@@ -3047,6 +3058,7 @@ codex_restore_execute() {
       echo "no matching Codex/Claude panes" >&2
       return 1
     fi
+    show_codex_launch_references "$snapshot" "$mode" "$selector" || return
     return 0
   fi
 
@@ -4208,7 +4220,13 @@ latest_cockpit_snapshot() {
 
   if [[ -n "$requested" && "$requested" != "--default" ]]; then
     [[ -f "$requested" ]] || { echo "codex snapshot not found: $requested" >&2; return 1; }
-    snapshot_has_recoverable_session "$requested" "$session" || { echo "codex snapshot has no recoverable $session sessions: $requested" >&2; return 1; }
+    snapshot_has_recoverable_session "$requested" "$session" || {
+      echo "codex snapshot has no recoverable $session sessions: $requested" >&2
+      if [[ -n "$(show_codex_launch_references "$requested" session "$session")" ]]; then
+        printf 'For manual launch review, use tt restore-preview %q\n' "$requested" >&2
+      fi
+      return 1
+    }
     printf '%s\n' "$requested"
     return 0
   fi
@@ -4217,6 +4235,9 @@ latest_cockpit_snapshot() {
   if snapshot_has_recoverable_session "$snapshot" "$session"; then
     printf '%s\n' "$snapshot"
     return 0
+  fi
+  if [[ -n "$(show_codex_launch_references "$snapshot" session "$session")" ]]; then
+    printf 'latest snapshot has manual-only launch references. Searching older exact history. Use tt restore-preview %q for manual review.\n' "$snapshot" >&2
   fi
 
   history_dir="$(snapshot_history_dir codex-cockpit)"

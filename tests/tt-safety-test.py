@@ -18,6 +18,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from collections import defaultdict
 from unittest.mock import patch
 
 from tt_menu_test import MenuTests
@@ -868,6 +869,304 @@ class RecoveryTests(Fixture):
 
 
 class SnapshotTests(Fixture):
+    def launch_observation(self):
+        pane = ["cockpit:1.1", "%3", "200", "/dev/pts/1", "worker",
+                "codex", str(self.cwd), "0", ""]
+        command = f"codex resume --no-alt-screen {SID}"
+        path = f"/fixture/rollout-date-{SID}.jsonl"
+        return {
+            "panes": {pane[0]: pane},
+            "processes": {
+                200: writer.Process(200, 1, 200, 201, "S", "pts/1", "bash"),
+                201: writer.Process(201, 200, 201, 201, "S", "pts/1", "codex"),
+                400: writer.Process(400, 1, 400, -1, "S", "??", "codex"),
+            },
+            "commands": {201: command, 400: "codex app-server --listen unix:// --analytics-default-enabled --managed-daemon"},
+            "context": ({201: {"pid": 201, "start": "start-201"},
+                         400: {"pid": 400, "start": "start-400"}},
+                        {pane[0]: [pane[1], command]}),
+            "daemon": {"pid": 400, "start": "start-400"},
+            "opens": {400: {path}},
+            "metadata": {path: {"id": SID, "source": "vscode", "originator": "codex-tui",
+                                "file_identity": [1, 2]}},
+        }
+
+    def capture_launch(self, first, second=None):
+        second = copy.deepcopy(first) if second is None else second
+        references = {}
+        observations = iter((first, second))
+        def opens(pids):
+            observation = next(observations)
+            return defaultdict(set, {pid: paths.copy() for pid, paths in observation["opens"].items()
+                                     if pid in pids})
+        with contextlib.ExitStack() as stack:
+            for name, key in (("collect_panes", "panes"), ("collect_processes", "processes"),
+                              ("collect_commands", "commands"), ("collect_metadata", "metadata"),
+                              ("collect_launch_context", "context")):
+                stack.enter_context(patch.object(writer, name, side_effect=[first[key], second[key]]))
+            stack.enter_context(patch.object(writer, "collect_open_rollouts", side_effect=opens))
+            stack.enter_context(patch.object(writer, "run", side_effect=[json.dumps(first["daemon"]),
+                                                                         json.dumps(second["daemon"])]))
+            rows = writer.build_rows(launch_references=references)
+        return rows, references
+
+    def test_launch_preferences_are_allowlisted_and_complete(self):
+        command = (f"codex resume --no-alt-screen -C '{self.cwd}' --model model-name "
+                   f"--config 'model_reasoning_effort=\"high\"' {SID}")
+        self.assertEqual(writer.launch_arguments(command, str(self.cwd)), (
+            SID, {"no_alt_screen": True, "explicit_cwd": True,
+                  "model": "model-name", "reasoning_effort": "high"},
+        ))
+        for command in (
+            "codex resume --last", f"codex resume {SID} prompt", f"codex resume --fork {SID}",
+            f"codex resume --dangerously-bypass-approvals-and-sandbox {SID}",
+            f"codex resume --no-alt-screen --no-alt-screen {SID}",
+            f"codex resume -C /elsewhere {SID}", f"codex resume --model 'bad model' {SID}",
+            f"codex resume --config 'shell_environment_policy.inherit=all' {SID}",
+            f"codex resume --config 'model_reasoning_effort=high,other=true' {SID}",
+            f"codex resume '{SID}", f"codex resume {SID}; touch /unsafe",
+            f"codex resume\t{SID}", f"wrapper codex resume {SID}",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(writer.launch_arguments(command, str(self.cwd)))
+
+    def test_launch_reference_does_not_promote_old_writer_after_new_or_resume(self):
+        first = self.launch_observation()
+        # /new can leave the sole old writer open and argv untouched. Even this
+        # strongest launch corroboration cannot identify the current thread.
+        rows, references = self.capture_launch(first)
+        self.assertEqual(rows[0][5:8], ["", "unresolved", ""])
+        self.assertEqual(references["cockpit:1.1"]["session_id"], SID)
+        self.assertNotIn("metadata_path", json.dumps(references))
+        self.assertNotIn("/fixture", json.dumps(references))
+        self.assertNotIn("codex resume", json.dumps(references))
+        # A different thread can be open too; the old launch remains manual.
+        other_path = f"/fixture/rollout-new-{OTHER_SID}.jsonl"
+        first["opens"][400].add(other_path)
+        first["metadata"][other_path] = {"id": OTHER_SID, "source": "vscode", "originator": "codex-tui"}
+        rows, references = self.capture_launch(first)
+        self.assertEqual(rows[0][5:8], ["", "unresolved", ""])
+        self.assertEqual(references["cockpit:1.1"]["session_id"], SID)
+        # A native embedded TUI may own the same server-labelled writer itself.
+        first["opens"][201] = first["opens"].pop(400)
+        first["daemon"] = None
+        rows, references = self.capture_launch(first)
+        self.assertEqual(rows[0][5:8], ["", "unresolved", ""])
+        self.assertEqual(references["cockpit:1.1"]["provenance"], "foreground")
+
+    def test_launch_reference_rejects_changed_absent_and_ambiguous_evidence(self):
+        for case in ("absent", "wrong-id", "bad-source", "bad-originator", "malformed-meta",
+                     "ambiguous", "other-owner", "stale-command", "tab-command", "bad-command",
+                     "foreign-uid", "wrong-daemon", "bad-daemon-command", "two-foregrounds"):
+            first = self.launch_observation()
+            path = next(iter(first["metadata"]))
+            if case == "absent":
+                first["opens"] = {}
+            elif case == "wrong-id":
+                first["metadata"][path]["id"] = OTHER_SID
+            elif case == "bad-source":
+                first["metadata"][path]["source"] = {"subagent": {}}
+            elif case == "bad-originator":
+                first["metadata"][path]["originator"] = "other-ui"
+            elif case == "malformed-meta":
+                first["metadata"][path] = []
+            elif case == "ambiguous":
+                other = f"/fixture/rollout-duplicate-{SID}.jsonl"
+                first["opens"][400].add(other)
+                first["metadata"][other] = first["metadata"][path].copy()
+            elif case == "other-owner":
+                first["opens"][201] = {path}
+            elif case in ("stale-command", "tab-command"):
+                first["context"][1]["cockpit:1.1"][1] = (
+                    f"codex resume {OTHER_SID}" if case == "stale-command" else f"codex\tresume {SID}"
+                )
+            elif case == "bad-command":
+                first["commands"][201] = f"codex resume --last {SID}"
+            elif case == "foreign-uid":
+                del first["context"][0][201]
+            elif case == "wrong-daemon":
+                first["daemon"]["start"] = "reused-pid"
+            elif case == "bad-daemon-command":
+                first["commands"][400] = "codex app-server --listen tcp://other"
+            else:
+                first["processes"][202] = writer.Process(202, 200, 201, 201, "S", "pts/1", "codex")
+            with self.subTest(case=case):
+                rows, references = self.capture_launch(first)
+                self.assertEqual(rows[0][5:8], ["", "unresolved", ""])
+                self.assertEqual(references, {})
+
+        for case in ("command", "metadata", "file", "path", "pid-start", "cwd", "tty", "daemon", "saved-command"):
+            first = self.launch_observation()
+            second = copy.deepcopy(first)
+            path = next(iter(second["metadata"]))
+            if case == "command":
+                second["commands"][201] = f"codex resume {OTHER_SID}"
+            elif case == "metadata":
+                second["metadata"][path]["id"] = OTHER_SID
+            elif case == "file":
+                second["metadata"][path]["file_identity"] = [1, 99]
+            elif case == "path":
+                other = f"/fixture/rollout-moved-{SID}.jsonl"
+                second["opens"][400] = {other}
+                second["metadata"][other] = second["metadata"].pop(path)
+            elif case == "pid-start":
+                second["context"][0][201]["start"] = "reused"
+            elif case == "cwd":
+                second["panes"]["cockpit:1.1"][6] = "/elsewhere"
+            elif case == "tty":
+                second["processes"][201] = writer.Process(201, 200, 201, 201, "S", "pts/2", "codex")
+            elif case == "daemon":
+                second["daemon"] = None
+            else:
+                second["context"][1]["cockpit:1.1"][1] = "malformed '"
+            with self.subTest(changed=case):
+                self.assertEqual(self.capture_launch(first, second)[1], {})
+
+    def test_launch_observations_ignore_title_and_unrelated_command_changes(self):
+        first = self.launch_observation()
+        first["panes"]["cockpit:1.2"] = ["cockpit:1.2", "%4", "300", "/dev/pts/2", "other",
+                                            "codex", str(self.cwd), "0", ""]
+        first["processes"].update({
+            300: writer.Process(300, 1, 300, 301, "S", "pts/2", "bash"),
+            301: writer.Process(301, 300, 301, 301, "S", "pts/2", "codex"),
+        })
+        first["commands"][301] = f"codex resume {OTHER_SID}"
+        first["context"][0][301] = {"pid": 301, "start": "start-301"}
+        first["context"][1]["cockpit:1.2"] = ["%4", first["commands"][301]]
+        path = f"/fixture/rollout-date-{OTHER_SID}.jsonl"
+        first["opens"][400].add(path)
+        first["metadata"][path] = {"id": OTHER_SID, "source": "vscode", "originator": "codex-tui"}
+        second = copy.deepcopy(first)
+        second["commands"].pop(301)
+        second["processes"].pop(301)
+        second["panes"]["cockpit:1.1"][4] = "⠋ changed spinner"
+        self.assertEqual(set(self.capture_launch(first, second)[1]), {"cockpit:1.1"})
+        # Two different foreground owners claiming one launch ID are ambiguous,
+        # even when both connect to the same corroborating daemon writer.
+        first["commands"][301] = first["commands"][201]
+        first["context"][1]["cockpit:1.2"][1] = first["commands"][301]
+        self.assertEqual(self.capture_launch(first)[1], {})
+
+    def test_daemon_reads_are_verified_and_filtered_to_explicit_launches(self):
+        paths = {f"/fixture/rollout-date-{SID}.jsonl", f"/fixture/rollout-date-{OTHER_SID}.jsonl"}
+        with patch.object(writer, "collect_open_rollouts", return_value={400: paths}) as collect:
+            result = writer.launch_rollouts({201}, {"pid": 400}, {SID})
+        collect.assert_called_once_with({201, 400})
+        self.assertEqual(result[400], {f"/fixture/rollout-date-{SID}.jsonl"})
+        context = ({400: {"pid": 400, "start": "known"}}, {})
+        process = {400: writer.Process(400, 1, 400, -1, "S", "??", "codex")}
+        self.assertIsNone(writer.verified_daemon(process, {400: "codex app-server --listen unix://"},
+                                                context, {"pid": 400, "start": "stale"}))
+        home = self.root / "codex"
+        directory = home / "app-server-daemon"
+        directory.mkdir(parents=True)
+        path = directory / "app-server.pid"
+        with patch.object(writer, "CODEX_HOME", home):
+            for value in (None, [], {}, {"pid": True, "processStartTime": "start"},
+                          {"pid": 1, "processStartTime": 1}, "broken json"):
+                path.write_text(json.dumps(value))
+                self.assertIsNone(writer.read_daemon_record())
+            path.write_text(json.dumps({"pid": 400, "processStartTime": "known"}))
+            self.assertEqual(writer.read_daemon_record(), {"pid": 400, "start": "known"})
+            path.chmod(0o666)
+            self.assertIsNone(writer.read_daemon_record())
+
+    def test_launch_corroboration_requires_append_writer_and_original_metadata(self):
+        home = self.root / "codex"
+        sessions = home / "sessions"
+        sessions.mkdir(parents=True)
+        path = sessions / f"rollout-date-{SID}.jsonl"
+        path.write_text(json.dumps({"type": "session_meta", "payload": {
+            "id": SID, "source": "vscode", "originator": "codex-tui",
+        }}) + "\n")
+        meta = writer.read_metadata([str(path)])[str(path)]
+        self.assertEqual(meta["id"], SID)
+        self.assertEqual(meta["originator"], "codex-tui")
+        self.assertEqual(meta["file_identity"], [path.stat().st_dev, path.stat().st_ino])
+        for access, flags, expected in (("u", "AP", {str(path)}), ("r", "AP", set()),
+                                        ("u", "0x0", set())):
+            with patch.object(writer, "CODEX_SESSION_DIRS", (sessions,)), patch.object(
+                writer, "run", return_value=f"p400\nf5\na{access}\nG{flags};0x0\nn{path}\n"
+            ):
+                self.assertEqual(writer.collect_open_rollouts({400})[400], expected)
+        path.write_text('{"type":"session_meta","payload":[]}\n')
+        self.assertIsNone(writer.read_metadata([str(path)])[str(path)])
+
+    def test_optional_saved_command_cannot_break_other_panes(self):
+        lines = (f"201 {os.getuid()} start-201\n",
+                 f"cockpit:1.1\t%3\tcodex resume {SID}\n"
+                 "cockpit:1.2\t%4\tmalformed\ttab\n")
+        with patch.object(writer, "run", side_effect=lines):
+            identities, saved = writer.collect_launch_context({201})
+        self.assertEqual(identities[201]["pid"], 201)
+        self.assertEqual(saved["cockpit:1.1"], ["%3", f"codex resume {SID}"])
+
+    def test_launch_capture_preview_and_freeze_never_create_restore_authority(self):
+        first = self.launch_observation()
+        command = (f"codex resume --model model-name --config 'model_reasoning_effort=high' "
+                   f"--no-alt-screen -C '{self.cwd}' {SID}")
+        first["commands"][201] = command
+        first["context"][1]["cockpit:1.1"][1] = command
+        rows, references = self.capture_launch(first)
+        text = self.document(rows) + "# codex-launch\t" + json.dumps(references) + "\n"
+        self.source.write_text(text)
+        for arguments in (("restore-preview", str(self.source)),
+                          ("codex-restore", "all", str(self.source))):
+            result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), *arguments],
+                                    env=self.env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("manual-only launch reference, current thread unverified", result.stdout)
+            self.assertIn('"reasoning_effort": "high"', result.stdout)
+            self.assertNotIn("codex resume", result.stdout)
+        output = self.state / "tt/codex-cockpit.tsv"
+        output.parent.mkdir(parents=True)
+        output.write_text(text)
+        result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), "status"],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("restore: 0 exact, 1 unresolved", result.stdout)
+        self.assertIn("launch references: 1 manual-only", result.stdout)
+        with patch.object(writer, "cold_recovery_host_matches", return_value=True), patch.object(
+            writer, "run", return_value="ext2/ext3\n"
+        ):
+            frozen = pathlib.Path(writer.freeze_recovery("codex", self.source, "cockpit"))
+        frozen_rows = writer.parse_snapshot_rows(frozen.read_text())
+        self.assertEqual(frozen_rows[0][1], "shell")
+        self.assertEqual(frozen_rows[0][5], "")
+        self.assertNotIn(SID, frozen.read_text())
+        self.assertNotIn("# codex-launch", frozen.read_text())
+        self.assertEqual(self.source.read_text(), text)
+
+    def test_launch_preview_rejects_malformed_or_rebound_metadata_without_traceback(self):
+        rows, references = self.capture_launch(self.launch_observation())
+        base = self.document(rows)
+        for changed in ([], {"cockpit:1.1": None}, {"cockpit:1.1": {}},
+                        {"cockpit:1.1": dict(references["cockpit:1.1"], preferences=[])}):
+            self.source.write_text(base + "# codex-launch\t" + json.dumps(changed) + "\n")
+            result = subprocess.run([sys.executable, str(REPO / "bin/tt-codex-snapshot-writer"),
+                                     "--preview-launch", str(self.source), "all", ""],
+                                    env=self.env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("Traceback", result.stderr)
+        for field, value in (("pane", "%99"), ("cwd_sha256", "changed"),
+                             ("preferences", {"unsafe": "arbitrary"}), ("writer", [])):
+            changed = copy.deepcopy(references)
+            changed["cockpit:1.1"][field] = value
+            self.source.write_text(base + "# codex-launch\t" + json.dumps(changed) + "\n")
+            with self.subTest(field=field), self.assertRaises(writer.SnapshotError):
+                writer.preview_launch_references(self.source)
+        # Preview must preserve the existing marker-validation failure too.
+        self.source.write_text(base + '# pane-markers\t{}\n')
+        result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), "restore-preview", str(self.source)],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        for arguments in (("--preview-launch",), ("--read-daemon-record", "unexpected")):
+            result = subprocess.run([sys.executable, str(REPO / "bin/tt-codex-snapshot-writer"), *arguments],
+                                    env=self.env, cwd=self.root, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.root / "--preview-launch").exists())
+
     def test_dead_agent_is_not_unresolved_live_evidence(self):
         panes = {"%1": ["cockpit:1.1", "%1", "100", "/dev/pts/1", "worker",
                         "codex", str(self.cwd), "1", "137"]}
@@ -1969,10 +2268,52 @@ printf '%s\\n' "$calls"
                 for i in range(1, 41)]
         self.manifest.write_text("\n".join(rows) + "\n")
         result = self.shell(["tsv_records", "snapshot_records", "codex_restore_matches",
-                             "codex_restore_execute"], 'codex_restore_execute all "" "$MANIFEST"\n')
+                             "show_codex_launch_references", "codex_restore_execute"],
+                            'codex_restore_execute all "" "$MANIFEST"\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(result.stdout.splitlines()), 40)
         self.assertEqual(result.stderr, "dry run; add --execute to respawn matching panes\n")
+
+    def test_hint_only_recovery_reports_manual_review_without_changing_selection(self):
+        target = "cockpit:1.1"
+        identity = {"version": 1, "panes": {target: {"pane": "%1"}}}
+        references = {target: {"pane": "%1", "session_id": SID, "preferences": {},
+                               "cwd_sha256": hashlib.sha256(b"/fixture").hexdigest(),
+                               "foreground": {"pid": 10, "start": "start"},
+                               "writer": {"pid": 20, "start": "start"}, "provenance": "local-daemon"}}
+        self.manifest.write_text(
+            "# restore-identity\t" + json.dumps(identity) + "\n"
+            + "# codex-launch\t" + json.dumps(references) + "\n"
+            + f"{target}\tcodex\t/fixture\tworker\tcodex\t\tunresolved\t\n"
+        )
+        history = self.root / "history"
+        history.mkdir()
+        older = history / "20200101.tsv"
+        older.write_text(f"{target}\tcodex\t/fixture\tworker\tcodex\t{SID}\texact\tcodex resume {SID}\n")
+        functions = ["show_codex_launch_references", "snapshot_has_recoverable_session", "latest_cockpit_snapshot"]
+        setup = '''
+codex_cockpit_snapshot_file() { printf '%s\\n' "$MANIFEST"; }
+snapshot_history_dir() { printf '%s\\n' "$HISTORY"; }
+'''
+        result = self.shell(functions, setup + "latest_cockpit_snapshot --default cockpit\n",
+                            SCRIPT_DIR=str(REPO / "bin"), HISTORY=str(history))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, str(older) + "\n")
+        self.assertIn("Searching older exact history", result.stderr)
+        self.assertIn("tt restore-preview", result.stderr)
+        result = self.shell(functions, setup + 'latest_cockpit_snapshot "$MANIFEST" cockpit\n',
+                            SCRIPT_DIR=str(REPO / "bin"), HISTORY=str(history))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("For manual launch review, use tt restore-preview", result.stderr)
+
+    def test_snapshot_display_keeps_all_panes_with_compact_hint_notice(self):
+        rows = [f"fixture:1.{i}\tshell\t/fixture\tworker\tsh\t\tshell\t" for i in range(1, 85)]
+        self.manifest.write_text("# codex-launch\t" + "x" * 40000 + "\n" + "\n".join(rows) + "\n")
+        result = self.shell(["show_codex_snapshot"], 'show_codex_snapshot "$MANIFEST"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[1:], rows)
+        self.assertIn("tt restore-preview", result.stdout.splitlines()[0])
 
     def test_recovery_guards_deduplicate_and_stop_on_denial(self):
         sessions = ["first", "second", "third"]

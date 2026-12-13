@@ -253,6 +253,14 @@ Codex cockpit snapshots retain an exited owner's exact recovery identity and
 record its exit status separately. `tt status` reports exited and failed owners;
 it does not rename, close, or relaunch their panes.
 
+When the current Codex thread cannot be verified, snapshots can retain a
+corroborated launch UUID and validated model, reasoning and terminal preferences.
+`tt status`, `tt restore-preview` and restore dry runs label these references
+**manual-only** because `/new` or `/resume` may have changed the current thread.
+They never become exact restore commands. Cold recovery leaves those panes as shells.
+If default recovery selects older exact history, it points to the newer manual
+references for review.
+
 Cold restores set the Tokyo Night foreground and background before launching
 agents. Both colours must be explicit: Codex queries them at startup and caches
 a missing reply, which removes input shading even after a terminal attaches.
