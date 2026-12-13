@@ -2057,6 +2057,24 @@ class ForegroundCompletionTests(unittest.TestCase):
         self.assertTrue(self.legacy.exists())
         FINISH.qualified_policy.assert_not_called()
 
+    def test_finalized_open_pr_keeps_unmerged_branch_after_signoff(self):
+        (self.wt / "file").write_text("published change\n")
+        git(self.wt, "commit", "-am", "published change")
+        head = git(self.wt, "rev-parse", "HEAD")
+        self.proofs[self.url].update(head=head, merged=False, state="open", merge=None)
+        result = self.finish()[1][0]
+        self.assertEqual(result["reason"], "pr-not-merged", result)
+        self.assertEqual(result["released_owners"], ["owner-1"])
+        with mock.patch.object(FINISH, "manual_holders"):
+            result = self.call("remove", "--finalized")[1][0]
+        self.assertEqual(result["checkout"], "removed", result)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertNotIn(str(self.wt), git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(git(self.repo, "rev-list", "main..released-feature"), head)
+        self.assertTrue(self.legacy.exists())
+        FINISH.qualified_policy.assert_not_called()
+
     @unittest.skipUnless(shutil.which("lsof"), "native lsof unavailable")
     def test_fork_finish_removes_only_after_fresh_merged_proof(self):
         self.url = "https://github.com/upstream/repo/pull/1"
