@@ -7778,6 +7778,17 @@ class ManualHolderTests(unittest.TestCase):
                 self.assertEqual(child.call_args.args[0], prefix + ["/usr/sbin/lsof", "-nP", "+w", "-F0pfnDi"])
                 self.assertEqual(child.call_args.kwargs["limit"], 32 * 1024 * 1024)
 
+    def test_each_process_requires_a_file_set(self):
+        complete_process = b"p7\0\nf3\0n/elsewhere\0\n"
+        incomplete_process = b"p8\0\n"
+        for sudo in (False, True):
+            for output in (incomplete_process + complete_process,
+                           complete_process + incomplete_process):
+                with self.subTest(sudo=sudo, output=output):
+                    with self.assertRaisesRegex(FINISH.Retain, "visibility-unknown"):
+                        self.observe(output, sudo=sudo)
+            self.observe(complete_process + b"p8\0\nf4\0n/another-file\0\n", sudo=sudo)
+
     def test_linux_root_absence_is_one_record_not_process_clearance(self):
         for absent in (b"ftxt\0n/proc/7/exe",
                        b"f0\0n/proc/7/fd/0 (readlink: No such file or directory)",
