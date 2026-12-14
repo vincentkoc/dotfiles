@@ -1228,14 +1228,21 @@ Inspect the receipt, then bind recovery to its exact hashes:
 gwt finish-status --worktree /absolute/task/checkout --read-only --removal-receipt
 gwt finish-reconcile --unstarted-removal --worktree /absolute/task/checkout \
   --intent-id <uuid> --generation <number> \
-  --intent-sha256 <original-intent-hash> --result-sha256 <original-result-hash>
+  --intent-sha256 <original-intent-hash> --result-sha256 <original-result-hash> \
+  [--pr <recorded-primary-PR-URL>]
 ```
 
 This mode requires the original recorded operator, no pins, the unchanged
 native lock, and fresh admission matching the original source/admin/index,
 preserved refs and disposal scope.
-Completed work still requires completed and released owners with merged PR
-proof. Cancelled work can instead use its recorded cancellation HEAD when every
+Completed work requires completed and released owners with merged PR proof.
+For an explicit `gwt rm --finalized` attempt, pass `--pr` with the exact recorded
+primary PR URL to use a live open PR ready for review. Its repository, head and
+target must match the recorded proof. Any stack dependencies must still be
+merged, and the receipt must record both `native_attempted=false` and
+`native_lock_preserved=true`. Foreground completion and automated cleanup
+continue to require merged proof.
+Cancelled work can use its recorded cancellation HEAD when every
 owner is completed or cancelled. That HEAD must match both the original intent
 and snapshot, and the intent branch must match the snapshot. This route requires
 literal `native_attempted=false`; a legacy receipt without that field cannot
@@ -1268,10 +1275,11 @@ Read-only inspection includes its full-proof digest and changed-ref count,
 plus up to eight head/reflog change summaries with ref names capped at 160
 characters. Reflog-only changes count even when the tip is unchanged.
 Historical sibling evidence remains archived; it cannot authorize deletion.
-After successful reconciliation, an explicitly invoked
-`gwt rm <literal-path> --finalized` performs new admission and sibling checks.
-Old releases cannot authorize automatic removal, and repeating recovery cannot
-change a successor attempt. Admission and owner deadlines remain unchanged.
+After successful reconciliation, renew the owners' signoffs for completed PR
+work. A separate `gwt rm <literal-path> --finalized` performs new admission and
+sibling checks if foreground completion still retains the checkout. Repeating
+recovery cannot change a successor attempt. Admission and owner deadlines
+remain unchanged.
 
 Current removal receipts report sibling preservation failure as
 `siblings_preserved=false`; older receipts used `siblings_unchanged=false`.
