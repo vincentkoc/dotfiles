@@ -936,6 +936,8 @@ def pr(url):
         "merged": merged,
         "state": data.get("state"),
         "merge": data.get("merge_commit_sha"),
+        "ready_for_review": (data.get("state") == "open" and data["merged"] is False
+                             and data.get("draft") is False),
     }
 
 
@@ -1142,15 +1144,17 @@ def completion_pr_proofs(row):
     return proofs
 
 
+def require_merged_pr(proof):
+    if not proof["merged"] or not SHA.fullmatch(proof["merge"] or ""):
+        raise Retain("pr-closed-unmerged" if proof["state"] == "closed" else "pr-not-merged")
+
+
 def merged_checks(row):
     for proof in completion_pr_proofs(row):
-        if not proof["merged"] or not SHA.fullmatch(proof["merge"] or ""):
-            raise Retain(
-                "pr-closed-unmerged" if proof["state"] == "closed" else "pr-not-merged"
-            )
+        require_merged_pr(proof)
 
 
-def completion_checks(db, row, *, local=True):
+def completed_owners(db, row):
     if row["state"] != "finished":
         raise Retain(row["reason"] or row["state"])
     ensure_owner_schema(db)
@@ -1162,6 +1166,10 @@ def completion_checks(db, row, *, local=True):
         "SELECT 1 FROM pins WHERE worktree_id = ?", (row["id"],)
     ).fetchone():
         raise Retain("recovery-pin-present")
+
+
+def completion_checks(db, row, *, local=True):
+    completed_owners(db, row)
     if local:
         local_checks(row)
     merged_checks(row)
@@ -1875,10 +1883,13 @@ def remove_finalized(db, row, args, *, completed=False):
             before = admit()
         def observe(path, root, lock_reason=None):
             return missing_finalized_snapshot(row, until, lock_reason)
+        # Finish/release must keep their merge qualification distinct from the
+        # owner's explicit finalized command when this intent needs recovery.
+        mode = "completed-finalized-task" if completed else "explicit-finalized-task"
         return remove_with_intent(
             db, row, item, before,
             admit,
-            {"mode": "explicit-local-checkpoint" if custody else "explicit-finalized-task",
+            {"mode": "explicit-local-checkpoint" if custody else mode,
              "operator": owner_id(args),
              "discard_ignored": sorted(args.discard_ignored),
              **({"local_checkpoint_custody": custody} if custody else {}),
@@ -2576,6 +2587,7 @@ def unstarted_preimage_change(before, observed, native_attempted):
 def reconcile_unstarted(db, row, args):
     item, intent, outcome, hashes = incomplete_removal(db, row, args)
     qualification = intent["qualification"]
+    mode = qualification.get("mode")
     before = intent["before"]
     expected = {"checkout", "reason", "child", "native_attempted", "native_lock_preserved", "resolve_undo"}
     # Ref drift can also be detected after unlock. Only modern receipts prove
@@ -2592,12 +2604,34 @@ def reconcile_unstarted(db, row, args):
             or ("native_attempted" in outcome and outcome["native_attempted"] is not False)
             or ("native_lock_preserved" in outcome and type(outcome["native_lock_preserved"]) is not bool)
             or ("resolve_undo" in outcome and outcome["resolve_undo"] != before["contents"].get("resolve_undo"))
-            or qualification.get("mode") != "explicit-finalized-task"
+            or mode not in ("explicit-finalized-task", "completed-finalized-task")
             or qualification.get("operator") != owner_id(args)
             or before["contents"].get("missing_worktree")):
         raise Retain("reconciliation-removal-was-not-proven-unstarted")
     cancelled_head = terminal_cancellation_head(db, row)
-    if cancelled_head is not None:
+    explicit_pr = args.pr is not None
+    if explicit_pr:
+        # Historical receipts used the manual mode for both producers. An exact
+        # current PR can reauthorize metadata recovery with proven pre-unlock facts.
+        if (mode != "explicit-finalized-task" or cancelled_head is not None
+                or outcome.get("native_attempted") is not False
+                or outcome.get("native_lock_preserved") is not True):
+            raise Retain("reconciliation-pr-needs-proven-unstarted-manual-removal")
+        completed_owners(db, row)
+        all_released(db, row, item)
+        if args.pr != row["primary_pr"]:
+            raise Retain("reconciliation-pr-must-match-recorded-primary")
+        if (row["finish_head"] != intent["head"] or row["finish_head"] != before["snapshot"]["head"]
+                or intent["branch"] != before["snapshot"]["branch"]):
+            raise Retain("reconciliation-pr-head-or-branch-changed")
+        primary, *dependencies = completion_pr_proofs(row)
+        if primary.get("ready_for_review") is not True:
+            require_merged_pr(primary)
+        for dependency in dependencies:
+            require_merged_pr(dependency)
+    elif cancelled_head is not None:
+        if mode != "explicit-finalized-task":
+            raise Retain("reconciliation-removal-was-not-proven-unstarted")
         if outcome.get("native_attempted") is not False:
             raise Retain("reconciliation-removal-was-not-proven-unstarted")
         if (cancelled_head != intent["head"] or cancelled_head != before["snapshot"]["head"]
@@ -2623,7 +2657,8 @@ def reconcile_unstarted(db, row, args):
             # finish/PR proof or enabling completion's dependency-link exception.
             source["finish_head"] = cancelled_head
         observed = finalized_admission(db, source, disposal, until,
-                                       completed=cancelled_head is None, fetch_lease=fetch_lease)
+                                       completed=not explicit_pr and cancelled_head is None,
+                                       fetch_lease=fetch_lease)
         root_change = unstarted_preimage_change(
             {**before, "preserved_refs": refs}, observed, outcome.get("native_attempted"))
         # Freeze one full admission, then strictly recheck its smaller admin
@@ -4662,7 +4697,8 @@ def main(argv=None):
           or args.allow_device_renumbering or args.continue_partial):
         raise Retain("recovery-options-require-recover-missing")
     elif args.command == "reconcile":
-        if (args.pr or args.target or args.wait_for or args.policy or args.all or args.apply
+        if ((args.pr is not None and not args.unstarted_removal)
+                or args.target or args.wait_for or args.policy or args.all or args.apply
                 or args.release or args.new_token or args.if_enrolled or args.finalized or args.discard_ignored
                 or args.generation is None or args.generation < 0):
             raise Retain("reconciliation-needs-one-exact-record-and-generation")

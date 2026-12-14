@@ -207,10 +207,10 @@ class LedgerWaitTests(unittest.TestCase):
 
 
 class PullRequestProofTests(unittest.TestCase):
-    def read(self, head_repo, *, base="upstream/repo"):
+    def read(self, head_repo, *, base="upstream/repo", **fields):
         data = {"number": 1, "base": {"repo": {"full_name": base}, "ref": "main"},
                 "head": {"sha": "a" * 40, "repo": head_repo},
-                "merged": False, "merged_at": None, "state": "open"}
+                "merged": False, "merged_at": None, "state": "open", **fields}
         with mock.patch.object(FINISH, "run", return_value=types.SimpleNamespace(
                 stdout=json.dumps(data).encode())):
             return FINISH.pr("https://github.com/upstream/repo/pull/1")
@@ -232,6 +232,13 @@ class PullRequestProofTests(unittest.TestCase):
                 proof = self.read(value)
                 self.assertFalse(FINISH.primary_matches_checkout(proof, "contributor/repo", "a" * 40))
                 self.assertTrue(FINISH.primary_matches_checkout(proof, "upstream/repo", "a" * 40))
+
+    def test_only_open_and_literal_non_draft_proves_ready(self):
+        self.assertTrue(self.read(None, draft=False)["ready_for_review"])
+        for fields in ({}, {"draft": True}, {"draft": 0}, {"draft": None},
+                       {"draft": False, "state": "closed"}, {"draft": False, "merged": True}):
+            with self.subTest(fields=fields):
+                self.assertFalse(self.read(None, **fields)["ready_for_review"])
 
 
 class LifecycleTests(unittest.TestCase):
@@ -9998,6 +10005,136 @@ class UnstartedRemovalTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(FINISH.Retain):
                 self.call(*args)
         self.assertEqual(self.receipt(), self.original)
+
+
+class ReadyUnstartedRemovalTests(unittest.TestCase):
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+    finish = LifecycleTests.finish
+    tearDown = ReleaseTests.tearDown
+    remove = FinalizedRemovalTests.remove
+    expire_after_intent = UnstartedRemovalTests.expire_after_intent
+    receipt = UnstartedRemovalTests.receipt
+    arguments = UnstartedRemovalTests.arguments
+    recover = UnstartedRemovalTests.recover
+    rewrite_result = UnstartedRemovalTests.rewrite_result
+
+    def setUp(self):
+        ReleaseTests.setUp(self)
+        git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        (self.wt / "file").write_text("published unmerged change\n")
+        git(self.wt, "commit", "-am", "published unmerged change")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.proofs[self.url] = self.proof(self.url, state="open", merged=False, merge=None,
+                                          ready_for_review=True)
+
+    def create_manual_receipt(self, *args):
+        finished = self.finish(*args)[1][0]
+        self.assertEqual(finished["released_owners"], ["owner-1"])
+        self.assertEqual(finished["reason"], "pr-not-merged")
+        with self.expire_after_intent(), mock.patch.object(FINISH, "git", wraps=FINISH.git) as native:
+            removed = self.remove()[1][0]
+        self.assertFalse(any("unlock" in call.args for call in native.call_args_list))
+        self.assertEqual((removed["checkout"], removed["retirement_state"]), ("unknown", "incomplete"))
+        self.original = self.receipt()
+        outcome = json.loads(self.original["result"])
+        self.assertEqual(outcome["reason"], "admission-deadline")
+        self.assertIsNone(outcome["child"])
+        self.assertIs(outcome["native_attempted"], False)
+        self.assertIs(outcome["native_lock_preserved"], True)
+
+    def test_manual_receipt_reconciles_ready_pr_then_fresh_signoff_and_remove(self):
+        self.create_manual_receipt()
+        with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+            self.recover()
+        with mock.patch.object(FINISH, "remove_with_intent", side_effect=AssertionError("removal")), \
+                mock.patch.object(FINISH, "git", wraps=FINISH.git) as native, \
+                mock.patch.object(FINISH, "finalized_admission", wraps=FINISH.finalized_admission) as admission:
+            result = self.recover("--pr", self.url)[1][0]
+        self.assertFalse(any("unlock" in call.args or "remove" in call.args
+                             for call in native.call_args_list))
+        self.assertIs(admission.call_args.kwargs["completed"], False)
+        self.assertEqual(result["generation"], self.original["generation"] + 1)
+        self.assertEqual(result["retirement_state"], "enrolled")
+        self.assertEqual(result["released_owners"], [])
+        self.assertTrue(self.wt.is_dir())
+        self.assertEqual((self.admin / "locked").read_text().strip(), "gwt-finish.v2:" + self.token)
+        with FINISH.ledger(self.state) as db:
+            archive = db.execute("SELECT * FROM unstarted_removal_recoveries").fetchone()
+            self.assertEqual((archive["intent"], archive["result"]),
+                             (self.original["intent"], self.original["result"]))
+        self.assertEqual(self.finish()[1][0]["released_owners"], ["owner-1"])
+        self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertNotIn(str(self.wt), git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(git(self.repo, "rev-list", "main..released-feature"), self.head)
+
+    def test_explicit_pr_must_match_live_primary_identity_and_ready_or_merged_state(self):
+        self.create_manual_receipt()
+        with self.assertRaisesRegex(FINISH.Retain, "pr-must-match-recorded-primary"):
+            self.recover("--pr", "https://github.com/example/repo/pull/2")
+        proof = self.proofs[self.url].copy()
+        cases = [({"ready_for_review": False}, "pr-not-merged"),
+                 ({"repo": "other/repo"}, "primary-pr-proof-changed"),
+                 ({"target": "retargeted"}, "primary-pr-proof-changed"),
+                 ({"head": "b" * 40}, "primary-pr-proof-changed"),
+                 ({"state": "closed", "ready_for_review": False}, "pr-closed-unmerged")]
+        for fields, reason in cases:
+            with self.subTest(fields=fields), self.assertRaisesRegex(FINISH.Retain, reason):
+                self.proofs[self.url] = {**proof, **fields}
+                self.recover("--pr", self.url)
+            self.assertEqual(self.receipt(), self.original)
+        self.proofs[self.url] = self.proof(self.url)
+        self.assertEqual(self.recover("--pr", self.url)[1][0]["retirement_state"], "enrolled")
+
+    def test_explicit_pr_requires_modern_pre_unlock_receipt(self):
+        self.create_manual_receipt()
+        result = json.loads(self.original["result"])
+        variants = [{k: v for k, v in result.items() if k != key}
+                    for key in ("native_attempted", "native_lock_preserved")]
+        variants.append({**result, "native_lock_preserved": False})
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.rewrite_result(variant)
+                current = self.receipt()
+                with self.assertRaisesRegex(FINISH.Retain, "pr-needs-proven-unstarted-manual-removal"):
+                    self.recover("--pr", self.url)
+                self.assertEqual(self.receipt(), current)
+
+    def test_explicit_pr_keeps_stack_merge_and_release_gates(self):
+        stack_url = "https://github.com/example/repo/pull/2"
+        self.proofs[stack_url] = self.proof(stack_url, state="open", merged=False, merge=None,
+                                          ready_for_review=True)
+        self.create_manual_receipt("--wait-for", stack_url)
+        with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+            self.recover("--pr", self.url)
+        self.proofs[stack_url] = self.proof(stack_url)
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("DELETE FROM owner_releases WHERE worktree_id=?", (self.original["worktree_id"],))
+        with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner-release"):
+            self.recover("--pr", self.url)
+        self.assertEqual(self.receipt(), self.original)
+
+    def test_completed_foreground_and_policy_worker_keep_merge_gate(self):
+        self.assertEqual(self.finish()[1][0]["reason"], "pr-not-merged")
+        self.assertEqual(self.call("check", "--apply")[1][0]["reason"], "pr-not-merged")
+        self.assertIsNone(self.receipt()["intent"])
+        ready = self.proofs[self.url]
+        self.proofs[self.url] = self.proof(self.url)
+        with self.expire_after_intent(), mock.patch.object(FINISH, "manual_holders"):
+            result = self.finish()[1][0]
+        self.assertEqual(result["retirement_state"], "incomplete")
+        self.original = self.receipt()
+        self.assertEqual(json.loads(self.original["intent"])["qualification"]["mode"],
+                         "completed-finalized-task")
+        with self.assertRaisesRegex(FINISH.Retain, "pr-needs-proven-unstarted-manual-removal"):
+            self.recover("--pr", self.url)
+        self.proofs[self.url] = ready
+        with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+            self.recover()
+        self.proofs[self.url] = self.proof(self.url)
+        self.assertEqual(self.recover()[1][0]["retirement_state"], "enrolled")
 
 
 class CancelledUnstartedRemovalTests(unittest.TestCase):
