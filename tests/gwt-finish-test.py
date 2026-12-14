@@ -6949,6 +6949,72 @@ class FinalizedRemovalTests(unittest.TestCase):
                 FINISH.manual_holders(snap, {"entries": {"file": entry}}, {}, float("inf"))
 
 
+class MissingFinalizedAdmissionIndexTests(unittest.TestCase):
+    def test_admin_index_must_match_validated_index_before_preservation_and_holders(self):
+        head, digest, until = "1" * 40, "2" * 64, 100
+        identity = [1, 2, stat.S_IFREG | 0o600, 1000, 1000, 1, 128, 10, 11, 0]
+        changed_identity = [identity[0], identity[1] + 1, *identity[2:]]
+        attrs = ["com.apple.provenance"]
+        snap = {"head": head, "branch": "refs/heads/feature", "common": "/owner/.git",
+                "gitdir": "/owner/.git/worktrees/task", "owner": "/owner", "path": "/tasks/task",
+                "path_id": [1, 3], "path_absence": {"parent": "/tasks"}}
+        refs = {snap["branch"]: {"head": head, "reflog": None}}
+        row = {"id": "task", "missing_worktree": True, "finish_head": head,
+               "identity": json.dumps({"lock_reason": "task-lock"}), "finalized_refs": refs}
+        args = types.SimpleNamespace(discard_ignored=[], sudo_holder_scan=False, preserve_ref=[])
+        proof = {"index": identity, "index_sha256": digest}
+        for case, admin_index in (
+                ("absent", None),
+                ("identity-only", [[*changed_identity, attrs], digest]),
+                ("digest-only", [[*identity, attrs], "4" * 64]),
+                ("matching-with-xattrs", [[*identity, attrs], digest])):
+            with self.subTest(case=case), contextlib.ExitStack() as stack:
+                admin = {} if admin_index is None else {"index": admin_index}
+                module = mock.Mock(spec=["index_inventory", "admin_inventory", "access_boundary"])
+                module.index_inventory.return_value = (proof, {}, None)
+                module.admin_inventory.return_value = admin
+                module.access_boundary.return_value = []
+                db = mock.Mock()
+                db.execute.return_value.fetchone.return_value = None
+                values = {
+                    "missing_finalized_snapshot": snap, "completion_checks": None,
+                    "all_released": None, "retirement": None, "owner_id": "task-owner",
+                    "owner_rows": [{"owner": "task-owner"}], "missing_recovery_record": None,
+                    "failed_creation_record": None, "safety": module,
+                    "preserve_release_recovery": None, "manual_holders": None,
+                    "manual_preserved_branches": None, "preserved_refs": refs,
+                    "sibling_absence": snap["path_absence"],
+                }
+                calls = {name: stack.enter_context(mock.patch.object(FINISH, name, return_value=value))
+                         for name, value in values.items()}
+                for name in ("git", "run", "ledger", "remove_with_intent"):
+                    stack.enter_context(mock.patch.object(
+                        FINISH, name, side_effect=AssertionError("unexpected external effect: " + name)))
+                stack.enter_context(mock.patch.object(FINISH.os.path, "lexists", return_value=False))
+                stack.enter_context(mock.patch.object(FINISH.Path, "glob", return_value=[]))
+                stack.enter_context(mock.patch.object(FINISH.Path, "exists", return_value=False))
+                if case == "matching-with-xattrs":
+                    result = FINISH.finalized_admission(db, row, args, until)
+                    self.assertEqual(result["contents"]["index"], identity)
+                    self.assertEqual(result["contents"]["index_sha256"], digest)
+                    self.assertEqual(result["admin"], admin)
+                    calls["preserve_release_recovery"].assert_called_once_with(
+                        {**snap, "path": snap["owner"]}, [], {head}, until)
+                    calls["manual_holders"].assert_called_once_with(
+                        snap, result["contents"], admin, until)
+                else:
+                    with self.assertRaisesRegex(FINISH.Retain, "^missing-closeout-index-changed$"):
+                        FINISH.finalized_admission(db, row, args, until)
+                    calls["preserve_release_recovery"].assert_not_called()
+                    calls["manual_holders"].assert_not_called()
+                    calls["manual_preserved_branches"].assert_not_called()
+                module.index_inventory.assert_called_once_with(
+                    {**snap, "path": snap["owner"]}, FINISH.git, until,
+                    allow_empty_gitlinks=True, preserved_oids={head}, revision=head)
+                module.admin_inventory.assert_called_once_with(
+                    {**snap, "path": snap["owner"]}, FINISH.git, until, preserved_oids={head})
+
+
 class MissingFinalizedRemovalTests(unittest.TestCase):
     proof = LifecycleTests.proof
     call = LifecycleTests.call

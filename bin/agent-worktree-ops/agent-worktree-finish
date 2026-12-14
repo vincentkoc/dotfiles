@@ -1797,6 +1797,10 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         admin = module.admin_inventory({**snap, "path": snap["owner"]} if missing else snap,
                                        git, until, preserved_oids=preserved_oids)
     if missing:
+        index = admin.get("index")
+        if (index is None or index[0][:-1] != contents["index"]
+                or index[1] != contents["index_sha256"]):
+            raise Retain("missing-closeout-index-changed")
         preserve_release_recovery({**snap, "path": snap["owner"]}, sorted({oid for value in admin.values()
                                                if len(value) == 3 for oid in value[2]}),
                                   preserved_oids, until)
