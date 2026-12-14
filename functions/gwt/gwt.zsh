@@ -44,6 +44,12 @@ _gwt_git_probe() {
     GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 command git "$@"
 }
 
+_gwt_main_worktree_path() {
+    # Let Git write the full list so a large registry works under pipefail.
+    _gwt_git_probe "$@" worktree list --porcelain |
+        awk '/^worktree / && !found {print substr($0, 10); found = 1}'
+}
+
 _gwt_storage() {
     python3 "$DOTFILES_GWT_CHECKOUT_ROOT/bin/gwt-storage" "$@"
 }
@@ -489,8 +495,7 @@ _gwt_discover_worktree_paths() {
         repo_root=$(_gwt_git_probe -C "$repo_root" rev-parse --show-toplevel 2>/dev/null) || return 1
     fi
 
-    main_worktree=$(_gwt_git_probe -C "$repo_root" worktree list --porcelain 2>/dev/null \
-        | awk '/^worktree / {print substr($0, 10); exit}') || return 1
+    main_worktree=$(_gwt_main_worktree_path -C "$repo_root" 2>/dev/null) || return 1
     _gwt_git_probe -C "$repo_root" worktree list --porcelain 2>/dev/null \
         | awk '/^worktree / {print substr($0, 10)}' \
         | while IFS= read -r worktree_path; do
@@ -960,7 +965,7 @@ _gwt_shared_install_source() {
     local main_worktree=""
     local worktrees_root=""
 
-    main_worktree=$(_gwt_git_probe worktree list --porcelain | awk '/^worktree / {print substr($0, 10); exit}')
+    main_worktree=$(_gwt_main_worktree_path)
     if [[ -n "$main_worktree" && -d "$main_worktree/node_modules" ]]; then
         printf '%s\n' "$main_worktree"
         return 0
@@ -1519,7 +1524,7 @@ gwt() {
             if [[ "$lifecycle_release" == true ]]; then
                 lifecycle_target="${lifecycle_target:a}"
                 local lifecycle_owner
-                lifecycle_owner=$(_gwt_git_probe -C "$lifecycle_target" worktree list --porcelain | awk '/^worktree / {print substr($0, 10); exit}') || return
+                lifecycle_owner=$(_gwt_main_worktree_path -C "$lifecycle_target") || return
                 [[ -n "$lifecycle_owner" ]] || return 1
                 # This parks only this shell. A Codex parent holding the target
                 # remains visible to native admission and blocks removal.
@@ -1993,7 +1998,7 @@ gwt() {
             if ! $finalized_remove; then
                 _gwt_finish_tool guard --worktree "$target_path" || return
             fi
-            main_worktree=$(_gwt_git_probe worktree list --porcelain | awk '/^worktree / {print substr($0, 10); exit}')
+            main_worktree=$(_gwt_main_worktree_path)
             main_worktree=$(_gwt_path_cd -- "$main_worktree" 2>/dev/null && builtin pwd -P) || return 1
             if [[ "$target_path" == "$main_worktree" ]]; then
                 echo "gwt: refusing to remove the main worktree ($target_path)"

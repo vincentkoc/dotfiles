@@ -106,6 +106,22 @@ git worktree list --porcelain >"$fixture/registrations"
 check 'status error preserves registration' grep -Fxq "worktree $unreadable" "$fixture/registrations"
 check 'untracked refusal preserves registration' grep -Fxq "worktree $untracked" "$fixture/registrations"
 
+finish_with_large_registry() (
+  _gwt_git_probe() {
+    [[ "$*" == "-C $untracked worktree list --porcelain" ]] || return 1
+    awk -v owner="$repo" 'BEGIN {
+      print "worktree " owner "\n"
+      for (i = 0; i < 32768; i++) print "worktree " owner "/checkout-" i "\n"
+    }'
+  }
+  _gwt_finish_tool() {
+    [[ "$1" == finish && "$PWD" == "$repo" ]]
+  }
+  cd "$untracked" || return
+  gwt finish --pr https://example.invalid/repo/pull/1 --worktree "$untracked"
+)
+check 'finish parks in the owner with a large registry under pipefail' finish_with_large_registry
+
 size_kib="$(du -sk "$fixture" | awk '{print $1}')"
 check 'fixture remains within 4 MiB' test "$size_kib" -le 4096
 print -r -- "gwt removal tests passed ($checks checks; $size_kib KiB fixture)"
