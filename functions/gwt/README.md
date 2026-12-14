@@ -896,6 +896,14 @@ removal. The normal dirty-tree check still applies: missing non-sparse gitlinks
 reported as deletions by Git are not eligible. Automatic inventories continue
 to reject gitlinks.
 
+For an already absent enrolled checkout, manual finalized admission accepts
+matching index/HEAD gitlink tuples without inspecting paths in the owning
+checkout or resolving the gitlink commits. The surviving admin inventory must
+still contain no `modules` entry. The receipt describes the working tree as
+already absent and unaudited; it does not establish that missing submodule
+contents were clean or preserved. Recovery and local-only checkpoint custody
+keep their existing gitlink restrictions.
+
 Manual closeout filters one bounded native `lsof` scan to checkout/admin paths
 and file identities, with the operator's explicit finalized-task declaration.
 An exit-zero scan is not sufficient: error or unrecognized descriptors, missing

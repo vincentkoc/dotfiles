@@ -1781,7 +1781,11 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
             preserved_oids.update(proof["reflog"]["oids"])
     with admission_deadline_phase("checkout-inventory"):
         if missing:
+            # Only surviving index/HEAD tuples are auditable here. Do not inspect
+            # gitlink paths through the substituted owner checkout; the admin
+            # inventory below still rejects any surviving modules entry.
             proof, _, _ = module.index_inventory({**snap, "path": snap["owner"]}, git, until,
+                                                 allow_empty_gitlinks=not completed,
                                                  preserved_oids=preserved_oids, revision=snap["head"])
             contents = {**proof, "entries": {}, "dependency": None, "missing_worktree": True,
                         "discarded_inodes": [snap["path_id"]]}

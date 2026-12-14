@@ -6955,6 +6955,14 @@ class MissingFinalizedRemovalTests(unittest.TestCase):
     def disappear(self):
         shutil.rmtree(self.wt)
 
+    def gitlink_checkout(self):
+        oid = FinalizedRemovalTests.gitlinks(self)
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.proofs[self.url] = self.proof(self.url, merged=False)
+        self.finish()
+        self.proofs[self.url]["merged"] = True
+        return oid
+
     def assert_retained(self, reason):
         with mock.patch.object(FINISH, "remove_with_intent") as remove:
             with self.assertRaisesRegex(FINISH.Retain, reason):
@@ -6986,6 +6994,133 @@ class MissingFinalizedRemovalTests(unittest.TestCase):
         with FINISH.ledger(self.state) as db:
             outcome = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
         self.assertEqual(outcome["working_tree"], "already-absent-not-audited")
+
+    def test_missing_gitlinks_preserve_index_custody_without_inspecting_owner_paths(self):
+        oid = self.gitlink_checkout()
+        index_sha = hashlib.sha256((self.admin / "index").read_bytes()).hexdigest()
+        reflog = self.repo / ".git/logs/refs/heads/released-feature"
+        original_log = reflog.read_bytes()
+        owner_path = self.repo / "vendor/empty"
+        owner_path.parent.mkdir()
+        owner_path.write_bytes(b"unrelated owner content\n")
+        self.disappear()
+        intents = []
+        supervise = FINISH.safety().supervise
+
+        def observe(command, **kwargs):
+            if "worktree" in command and "remove" in command:
+                with contextlib.closing(sqlite3.connect(
+                        (self.state / "lifecycle.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                    intents.append(json.loads(db.execute("SELECT intent FROM retirement").fetchone()[0]))
+            return supervise(command, **kwargs)
+
+        with mock.patch.object(FINISH.safety(), "empty_gitlink") as paths, \
+                mock.patch.object(FINISH, "git", wraps=FINISH.git) as queries, \
+                mock.patch.object(FINISH.safety(), "supervise", side_effect=observe) as native:
+            result = self.remove()[1][0]
+        paths.assert_not_called()
+        self.assertFalse(any(oid in call.args for call in queries.call_args_list))
+        removals = [call.args[0] for call in native.call_args_list
+                    if "worktree" in call.args[0] and "remove" in call.args[0]]
+        self.assertEqual(len(removals), 1)
+        self.assertNotIn("--force", removals[0])
+        self.assertEqual(result["checkout"], "removed", result)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertNotIn(str(self.wt), git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+        self.assertEqual(reflog.read_bytes(), original_log)
+        self.assertEqual(owner_path.read_bytes(), b"unrelated owner content\n")
+        self.assertTrue(self.legacy.exists())
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(intents[0]["before"]["contents"]["index_sha256"], index_sha)
+        with FINISH.ledger(self.state) as db:
+            record = FINISH.retirement(db, FINISH.get_row(db, self.wt))
+            self.assertEqual(json.loads(record["result"])["working_tree"], "already-absent-not-audited")
+
+    def test_missing_cancelled_gitlinks_preserve_remote_backed_branch(self):
+        self.gitlink_checkout()
+        self.call("resume")
+        git(self.repo, "update-ref", "refs/remotes/origin/released-feature", self.head)
+        self.disappear()
+        self.call("cancel", "--reason", "superseded upstream")
+        self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        self.assertFalse(self.admin.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def test_missing_gitlinks_stay_blocked_for_foreground_completion(self):
+        self.gitlink_checkout()
+        self.disappear()
+        admit = FINISH.finalized_admission
+
+        def completed(*args, **kwargs):
+            return admit(*args, **kwargs, completed=True)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=completed):
+            self.assert_retained("raw-index-flags-or-mode-unsupported")
+
+    def test_missing_gitlink_index_path_mode_and_oid_must_match_head(self):
+        self.gitlink_checkout()
+        index = self.admin / "index"
+        original_index = index.read_bytes()
+        blob = git(self.wt, "rev-parse", "HEAD:file")
+        self.disappear()
+        for mode, oid, name in (("160000", "2" * 40, "vendor/empty"),
+                                ("100644", blob, "vendor/empty"),
+                                ("160000", "1" * 40, "another/path")):
+            with self.subTest(mode=mode, name=name):
+                index.write_bytes(original_index)
+                git(self.repo, "--git-dir", str(self.admin), "update-index", "--add",
+                    "--cacheinfo", f"{mode},{oid},{name}")
+                changed_index = index.read_bytes()
+                self.assert_retained("staged-or-index-only-changes")
+                self.assertEqual(index.read_bytes(), changed_index)
+
+    def test_missing_gitlinks_reject_surviving_modules_admin(self):
+        self.gitlink_checkout()
+        self.disappear()
+        modules = self.admin / "modules"
+        donor = self.base / "submodule-data"
+        donor.mkdir()
+        (donor / "keep").write_text("unrelated content\n")
+        for kind in ("directory", "symlink", "file"):
+            with self.subTest(kind=kind):
+                if kind == "directory":
+                    modules.mkdir()
+                elif kind == "symlink":
+                    modules.symlink_to(donor)
+                else:
+                    modules.write_text("retained admin state\n")
+                try:
+                    self.assert_retained("admin-recovery-(directory-present|content-unknown)")
+                    self.assertEqual((donor / "keep").read_text(), "unrelated content\n")
+                    self.assertTrue(os.path.lexists(modules))
+                finally:
+                    modules.rmdir() if kind == "directory" else modules.unlink()
+
+    def test_missing_gitlink_root_appearing_between_admissions_keeps_native_lock(self):
+        self.gitlink_checkout()
+        self.disappear()
+        admit = FINISH.finalized_admission
+        calls = 0
+
+        def appear(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.wt.mkdir(parents=True)
+                (self.wt / "keep").write_text("appeared source\n")
+            return admit(*args, **kwargs)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=appear), \
+                mock.patch.object(FINISH.safety(), "supervise", wraps=FINISH.safety().supervise) as native:
+            with self.assertRaisesRegex(FINISH.Retain, "missing-closeout-target-changed"):
+                self.remove()
+        self.assertFalse(any("worktree" in call.args[0] and
+                             ("unlock" in call.args[0] or "remove" in call.args[0])
+                             for call in native.call_args_list))
+        self.assertEqual((self.wt / "keep").read_text(), "appeared source\n")
+        self.assertEqual((self.admin / "locked").read_bytes(), self.before_lock)
 
     def test_missing_container_is_not_recreated(self):
         self.disappear()
