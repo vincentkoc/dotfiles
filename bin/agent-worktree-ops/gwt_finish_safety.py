@@ -605,8 +605,11 @@ def index_inventory(snap, git, until, *, allow_empty_gitlinks=False, preserved_o
         index, allow_empty_gitlinks=allow_empty_gitlinks, allow_resolve_undo=preserved_oids is not None)
     if resolve_undo is not None:
         preserved_resolve_undo(snap, git, until, resolve_undo, preserved_oids)
-    head = tree_entries(git(snap["path"], "ls-tree", "-rz", "--full-tree", revision),
-                        allow_empty_gitlinks=allow_empty_gitlinks)
+    head = tree_entries(
+        git(snap["path"], "--no-replace-objects", "ls-tree", "-rz", "--full-tree", revision,
+            deadline=until, capture_limit=32 * 1024 * 1024),
+        allow_empty_gitlinks=allow_empty_gitlinks,
+    )
     if {name: entry[:2] for name, entry in entries.items()} != head:
         raise Retain("staged-or-index-only-changes")
     proof = {"index": list(index_id), "index_sha256": hashlib.sha256(index).hexdigest()}
@@ -1055,8 +1058,8 @@ def non_granting_acl(path, until):
             raise Retain("native-acl-object-changed")
 
 
-def access_boundary(path, until):
-    """A private component protects each domain; shared system parents may be 0755."""
+def access_boundary(path, until, *, require_private=True):
+    """Bind safe ancestry; content domains also require a private component."""
     path = Path(path)
     if not path.is_absolute() or str(path.resolve(strict=True)) != str(path):
         raise Retain("access-boundary-linked")
@@ -1064,6 +1067,9 @@ def access_boundary(path, until):
     for current in reversed((path, *path.parents)):
         tick(until)
         s = current.lstat()
+        # Sticky ancestry still needs private protection against another user
+        # replacing path components, including in namespace-only admission.
+        require_private |= bool(s.st_mode & stat.S_ISVTX)
         if (not stat.S_ISDIR(s.st_mode) or s.st_uid not in (0, os.getuid())
                 or s.st_mode & 0o022):
             # A root-owned sticky temporary parent is safe only ABOVE an owned
@@ -1074,7 +1080,7 @@ def access_boundary(path, until):
         private |= s.st_uid == os.getuid() and not s.st_mode & 0o077
         result.append([str(current), [s.st_dev, s.st_ino, s.st_mode, s.st_uid,
                                      s.st_gid, getattr(s, "st_flags", 0)], acl])
-    if not private:
+    if require_private and not private:
         raise Retain("owner-private-access-boundary-required")
     return result
 
