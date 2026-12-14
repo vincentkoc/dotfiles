@@ -1022,8 +1022,8 @@ completed owner without repeating the PR arguments.
 
 The primary PR may target another repository when GitHub identifies the checkout's
 origin as its head repository and its head commit exactly matches the checkout.
-The final branch defaults to the primary PR's base repository default branch;
-all stack dependencies must target that same repository and final branch.
+The final branch defaults to the primary PR's base repository default branch.
+Each `--wait-for` dependency must target that same repository and branch.
 Same-repository completion does not require an available head repository.
 If a cross-repository PR's head repository is deleted or no longer matches the
 origin, completion and removal retain the checkout.
@@ -1035,8 +1035,9 @@ continuation; publication may already have occurred. Do not automatically retry.
 Same-repository recovery keeps its offline proof path. Completion alone never
 substitutes for the fresh merged proof required before eligible checkout removal.
 
-For stacked work, retain a pin while another task still needs this checkout.
-Repeat `--wait-for` for every dependent PR and name the final integration branch:
+For work that needs merged proof across several PRs targeting one final
+branch, repeat `--wait-for` for each dependency. Retain a pin while another
+task still needs this checkout:
 
 ```sh
 gwt finish-pin --reason 'upper PR still uses this checkout'
@@ -1054,6 +1055,28 @@ against the same head and dependency set. A proof change resets completion;
 `gwt resume`, `gwt cd`, reuse through `gwt new`, sparse-profile mutations or pin changes invalidate all
 releases. Storage guards also invalidate release when an older client resumes
 and restores an identical proof. Claims never expire.
+
+For a published PR that targets another PR's branch, sign off with
+`--stack-parent`. List each immediate parent in order, starting at the primary
+PR and ending at a PR that targets the final branch:
+
+```sh
+gwt finish --worktree /absolute/path/to/task --target main \
+  --pr https://github.com/example/project/pull/124 \
+  --stack-parent https://github.com/example/project/pull/123
+gwt rm /absolute/path/to/task --finalized
+```
+
+GitHub must report the child's base repository, branch and commit as its
+parent's exact published head, and each published head must still be the tip
+of its named branch. Each PR must be ready for review or merged with its
+exact branch still available. Every enrolled owner signs off against the same
+proof, and a pin keeps the checkout while another task uses it. Run the removal
+from the owning checkout after those consumers finish. Foreground removal
+rechecks publication and preserves the local branches and sibling worktrees.
+Use `--stack-parent` separately from `--wait-for`. Published-stack signoff only
+qualifies a present checkout for explicit foreground removal. The background
+worker and missing-checkout closeout still require merged proof.
 
 If resume reports `worktree-identity-changed`, inspect the recorded and current
 checkout, admin, common-directory and owner identities before continuing. Device
@@ -1220,8 +1243,8 @@ Updated manual removal, prune, cleaner and quarantine consumers respect the
 ledger hold even after registration disappears. Never repeat removal to resolve
 an incomplete result.
 
-A foreground finalized attempt can reach its admission deadline or detect a
-changed custody ref after recording intent and before unlocking the checkout.
+A foreground finalized attempt can reach its admission deadline or refuse
+changed custody proof after recording intent and before unlocking the checkout.
 Inspect the receipt, then bind recovery to its exact hashes:
 
 ```sh
@@ -1237,11 +1260,12 @@ native lock, and fresh admission matching the original source/admin/index,
 preserved refs and disposal scope.
 Completed work requires completed and released owners with merged PR proof.
 For an explicit `gwt rm --finalized` attempt, pass `--pr` with the exact recorded
-primary PR URL to use a live open PR ready for review. Its repository, head and
-target must match the recorded proof. Any stack dependencies must still be
-merged, and the receipt must record both `native_attempted=false` and
-`native_lock_preserved=true`. Foreground completion and automated cleanup
-continue to require merged proof.
+primary PR URL to use a live open PR ready for review or merged PR. Its
+repository, head and target must match the recorded proof. Dependencies recorded
+with `--wait-for` must still be merged. For `--stack-parent` signoff, the entire
+recorded chain and all exact remote branch tips must still match. The receipt
+must record both `native_attempted=false` and `native_lock_preserved=true`.
+Foreground completion and automated cleanup continue to require merged proof.
 Cancelled work can use its recorded cancellation HEAD when every
 owner is completed or cancelled. That HEAD must match both the original intent
 and snapshot, and the intent branch must match the snapshot. This route requires
@@ -1262,8 +1286,9 @@ and reflogs as custody roots; it does not require independent refs to retain
 their historical values. The checkout's HEAD, own branch reflog and complete
 source/admin proof remain exact. Historical OIDs are never added to current
 custody roots, so ref progress that loses required recovery data still refuses.
-Both results require explicit `child: null` and exclude postcheck fields.
-A `preserved-refs-changed` receipt must also record `native_attempted=false`
+Unstarted receipts require explicit `child: null` and exclude postcheck fields.
+A `preserved-refs-changed` receipt or a published-stack receipt with
+`published_stack_proof_refused=true` must also record `native_attempted=false`
 and `native_lock_preserved=true`. Only `admission-deadline` can qualify through
 the older pre-dispatch receipt shape that omitted the native-attempt field.
 Missing child proof, attempted unlock, active owners and partial removal still block recovery.

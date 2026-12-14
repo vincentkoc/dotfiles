@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import types
+from urllib.parse import quote
 import uuid
 
 
@@ -34,6 +35,10 @@ NATIVE_GIT = None
 
 
 class Retain(RuntimeError):
+    pass
+
+
+class PublishedStackProofRefused(Retain):
     pass
 
 
@@ -900,13 +905,13 @@ def acknowledged_owner_row(db, row, owner):
 
 
 @diagnostic_phase("github-pr-proof")
-def pr(url):
+def pr(url, *, deadline=None):
     match = PR_URL.fullmatch(url)
     if not match:
         raise Retain("full-github-pr-url-required")
     repo, number = match[1].lower(), int(match[2])
     data = json.loads(
-        run(["ghx", "--no-cache", "api", f"repos/{repo}/pulls/{number}"]).stdout
+        run(["ghx", "--no-cache", "api", f"repos/{repo}/pulls/{number}"], deadline=deadline).stdout
     )
     if (not isinstance(data, dict) or data.get("number") != number
             or not isinstance(data.get("base"), dict)
@@ -931,7 +936,9 @@ def pr(url):
         "url": f"https://github.com/{repo}/pull/{number}",
         "repo": repo,
         "head_repo": head_repo,
+        "head_ref": data["head"].get("ref"),
         "head": head,
+        "base_sha": data["base"].get("sha"),
         "target": target,
         "merged": merged,
         "state": data.get("state"),
@@ -947,13 +954,79 @@ def primary_matches_checkout(primary, repo, head):
 
 
 @diagnostic_phase("github-target-proof")
-def default_target(repo):
-    data = json.loads(run(["ghx", "--no-cache", "api", f"repos/{repo}"]).stdout)
+def default_target(repo, *, deadline=None):
+    data = json.loads(run(["ghx", "--no-cache", "api", f"repos/{repo}"], deadline=deadline).stdout)
     if (not isinstance(data, dict)
             or str(data.get("full_name", "")).lower() != repo
             or not isinstance(data.get("default_branch"), str)):
         raise Retain("github-repository-proof-incomplete")
     return data["default_branch"]
+
+
+def published_stack(primary, urls, final_target, owner, deadline):
+    proofs = [primary, *(pr(url, deadline=deadline) for url in urls)]
+    for proof in proofs:
+        if not proof.get("ready_for_review"):
+            require_merged_pr(proof)
+    if (len({proof["url"] for proof in proofs}) != len(proofs)
+            or any(proof["repo"] != primary["repo"] for proof in proofs)
+            or proofs[-1]["target"] != final_target):
+        raise Retain("published-stack-pr-chain-or-final-target-mismatch")
+    heads = [(proof.get("head_repo"), proof.get("head_ref"), proof["head"]) for proof in proofs]
+    if (any(not repo or not isinstance(ref, str) or not ref for repo, ref, _ in heads)
+            or len({(repo, ref) for repo, ref, _ in heads}) != len(heads)):
+        raise Retain("published-stack-heads-missing-or-repeated")
+    if any((child["repo"], child["target"], child.get("base_sha")) != parent_head
+           for child, parent_head in zip(proofs, heads[1:])):
+        raise Retain("published-stack-adjacent-edge-changed")
+    if (primary["repo"], final_target) in {(repo, ref) for repo, ref, _ in heads}:
+        raise Retain("published-stack-branch-cycle")
+    for repo, ref, head in heads:
+        name = f"refs/heads/{ref}"
+        git(owner, "check-ref-format", name, strict=True, deadline=deadline)
+        endpoint = f"repos/{repo}/git/ref/heads/{quote(ref, safe='/')}"
+        data = json.loads(run(["ghx", "--no-cache", "api", endpoint], deadline=deadline).stdout)
+        if (not isinstance(data, dict) or data.get("ref") != name
+                or not isinstance(data.get("object"), dict)
+                or data["object"].get("type") != "commit" or data["object"].get("sha") != head):
+            raise Retain("published-stack-head-ref-changed")
+    dependencies = [
+        {key: proof[key] for key in ("url", "head", "target", "repo", "head_repo", "head_ref")}
+        for proof in proofs[1:]
+    ]
+    # Keep the existing dependency-array format and record actual targets.
+    # The first edge also binds the primary's published branch and final target.
+    dependencies[0]["published_stack"] = {
+        "version": 1, "final_target": final_target,
+        "primary_head_repo": primary["head_repo"], "primary_head_ref": primary["head_ref"],
+    }
+    return dependencies
+
+
+def published_stack_dependencies(row):
+    dependencies = json.loads(row["dependencies"] or "[]")
+    marked = [entry for entry in dependencies if "published_stack" in entry]
+    if not marked:
+        return None
+    marker = marked[0]["published_stack"]
+    if (marked != dependencies[:1] or not isinstance(marker, dict)
+            or type(marker.get("version")) is not int or marker["version"] != 1
+            or any(not isinstance(marker.get(key), str) or not marker[key]
+                   for key in ("final_target", "primary_head_repo", "primary_head_ref"))):
+        raise Retain("published-stack-proof-format-unknown")
+    return dependencies
+
+
+def verify_published_stack(row, dependencies, owner, deadline):
+    primary = pr(row["primary_pr"], deadline=deadline)
+    if (not primary_matches_checkout(primary, json.loads(row["identity"])["repo"], row["finish_head"])
+            or primary["target"] != row["target"]):
+        raise Retain("primary-pr-proof-changed")
+    final_target = dependencies[0]["published_stack"]["final_target"]
+    current = published_stack(primary, [entry["url"] for entry in dependencies],
+                              final_target, owner, deadline)
+    if current != dependencies:
+        raise Retain("published-stack-proof-changed-repeat-finish")
 
 
 @diagnostic_phase("completion")
@@ -968,24 +1041,32 @@ def finish(db, row, args):
     if known is None:
         raise Retain("resume-before-finishing")
 
-    primary = pr(args.pr)
+    until = time.monotonic() + 30
+    primary = pr(args.pr, deadline=until) if args.stack_parent else pr(args.pr)
     if not primary_matches_checkout(primary, snap["repo"], snap["head"]):
         raise Retain("primary-pr-repository-or-head-mismatch")
-    target = args.target or default_target(primary["repo"])
-    if primary["target"] != target:
-        raise Retain("primary-pr-not-targeting-final-branch")
-    dependencies = []
-    for url in dict.fromkeys(args.wait_for):
-        dependency = pr(url)
-        if dependency["repo"] != primary["repo"] or dependency["url"] == primary["url"]:
-            raise Retain("invalid-stack-dependency")
-        if dependency["target"] != target:
-            raise Retain("stack-pr-not-targeting-final-branch")
-        dependencies.append({
-            "url": dependency["url"],
-            "head": dependency["head"],
-            "target": target,
-        })
+    if args.stack_parent:
+        if not json.loads(row["identity"]).get("lock_reason", "").startswith("gwt-finish.v2:"):
+            raise Retain("published-stack-needs-native-enrollment")
+        final_target = args.target or default_target(primary["repo"], deadline=until)
+        dependencies = published_stack(primary, args.stack_parent, final_target, snap["owner"], until)
+        target = primary["target"]
+    else:
+        target = args.target or default_target(primary["repo"])
+        if primary["target"] != target:
+            raise Retain("primary-pr-not-targeting-final-branch")
+        dependencies = []
+        for url in dict.fromkeys(args.wait_for):
+            dependency = pr(url)
+            if dependency["repo"] != primary["repo"] or dependency["url"] == primary["url"]:
+                raise Retain("invalid-stack-dependency")
+            if dependency["target"] != target:
+                raise Retain("stack-pr-not-targeting-final-branch")
+            dependencies.append({
+                "url": dependency["url"],
+                "head": dependency["head"],
+                "target": target,
+            })
     if revalidate(row)["head"] != snap["head"]:
         raise Retain("head-changed-during-finish")
 
@@ -1127,6 +1208,8 @@ def local_checks(row):
 
 
 def completion_pr_proofs(row):
+    if published_stack_dependencies(row):
+        raise Retain("published-stack-requires-foreground-closeout")
     primary = pr(row["primary_pr"])
     snap = json.loads(row["identity"])
     if (not primary_matches_checkout(primary, snap["repo"], row["finish_head"])
@@ -1145,7 +1228,8 @@ def completion_pr_proofs(row):
 
 
 def require_merged_pr(proof):
-    if not proof["merged"] or not SHA.fullmatch(proof["merge"] or ""):
+    merge = proof["merge"]
+    if not proof["merged"] or not isinstance(merge, str) or not SHA.fullmatch(merge):
         raise Retain("pr-closed-unmerged" if proof["state"] == "closed" else "pr-not-merged")
 
 
@@ -1216,9 +1300,9 @@ def semantic_inventory(contents, admin):
     return {"working": working, "admin": administrative}
 
 
-def release_refs(snap, target, until, *, branches=()):
+def release_refs(snap, target, until, *, branches=(), additional_targets=()):
     branches = {snap["branch"], *branches}
-    if target:
+    for target in sorted({target, *additional_targets} - {None, ""}):
         target_ref = "refs/remotes/origin/" + target
         if target_ref in git(snap["owner"], "for-each-ref", "--format=%(refname)", target_ref).splitlines():
             branches.add(target_ref)
@@ -1716,7 +1800,7 @@ def missing_finalized_snapshot(row, until, lock_reason):
     return snap
 
 
-def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=None):
+def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=None, check_custody=None):
     missing = row.get("missing_worktree", False)
     snap = (missing_finalized_snapshot(row, until, json.loads(row["identity"])["lock_reason"])
             if missing else revalidate(row))
@@ -1796,6 +1880,12 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         preserve_release_recovery({**snap, "path": snap["owner"]}, sorted({oid for value in admin.values()
                                                if len(value) == 3 for oid in value[2]}),
                                   preserved_oids, until)
+    if check_custody is not None:
+        try:
+            check_custody()
+        except (Retain, OSError, ValueError) as error:
+            reason = str(error) if isinstance(error, Retain) else "published-stack-proof-unavailable"
+            raise PublishedStackProofRefused(reason) from error
     holder_options = {"sudo_holder_scan_enabled": True} if args.sudo_holder_scan else {}
     with admission_deadline_phase("holder-scan"):
         manual_holders(snap, contents, admin, until, **holder_options)
@@ -1825,10 +1915,24 @@ def remove_finalized(db, row, args, *, completed=False):
     item = require_open_retirement(db, row)
     enrolled_branch = json.loads(row["identity"])["branch"]
     missing = not os.path.lexists(row["path"])
+    stack = published_stack_dependencies(row)
+    if (stack and not completed and not missing
+            and owner_id(args) not in {owner["owner"] for owner in owner_rows(db, row["id"])}):
+        raise Retain("published-stack-closeout-requires-recorded-owner")
+    terminal_head = terminal_cancellation_head(db, row) if not completed and (missing or stack) else None
+    # Terminal owner cancellation supersedes completion without erasing the
+    # sealed PR evidence. Missing cancellation still rechecks native custody.
+    if terminal_head is not None:
+        stack = None
+    if stack:
+        if completed or missing:
+            raise Retain("published-stack-requires-foreground-closeout")
+        completed_owners(db, row)
+        all_released(db, row, item)
     until = time.monotonic() + 120
     # A cancelled checkout has no finish proof; its owners' cancelled head
     # stands in for it, and admission adds the remote-preservation check.
-    cancelled_head = terminal_cancellation_head(db, row) if missing and not completed else None
+    cancelled_head = terminal_head if missing else None
     local_owner = owner_id(args) if args.keep_local_checkpoint is not None else None
     custody = checkpoint_custody(db, row, local_owner) if local_owner else None
     if args.keep_local_checkpoint is not None:
@@ -1849,10 +1953,14 @@ def remove_finalized(db, row, args, *, completed=False):
         source = missing_identity_source(source, args)
     with admission_deadline_phase("worktree-identity", before_intent="initial"):
         snap = (missing_finalized_snapshot(source, until, json.loads(row["identity"]).get("lock_reason"))
-                if missing else revalidate(row, allow_device_renumbering=not completed,
-                                           allow_branch_change=not completed))
+                if missing else revalidate(row, allow_device_renumbering=not completed and not stack,
+                                           allow_branch_change=not completed and not stack))
     if "lock_reason" not in snap:
         raise Retain("manual-closeout-needs-native-enrollment")
+    if stack and snap["head"] != row["finish_head"]:
+        raise Retain("unfinished-or-head-changed")
+    if terminal_head is not None and snap["head"] != terminal_head:
+        raise Retain("finalized-head-changed")
     # Manual closeout may rebind identity; completion keeps its recorded identity.
     # Keep the durable enrollment and automatic lifecycle qualification unchanged.
     row = {**dict(row), "identity": json.dumps(immutable(snap), sort_keys=True),
@@ -1870,16 +1978,25 @@ def remove_finalized(db, row, args, *, completed=False):
             selected = manual_preserved_branches(snap, [custody["ref"]] if custody else args.preserve_ref,
                                                  until)
             row["finalized_refs"], _ = release_refs(snap, row["target"], until,
-                                                   branches=(enrolled_branch, *selected))
+                                                   branches=(enrolled_branch, *selected),
+                                                   additional_targets=[entry["target"] for entry in stack or ()])
         def admit():
-            if completed:
+            if completed or stack:
                 current = get_row(db, snap["path"])
                 if any(current[key] != row[key] for key in (
                         "finish_head", "primary_pr", "target", "dependencies")):
                     raise Retain("completion-proof-changed")
-                completion_checks(db, current, local=False)
+                if completed:
+                    completion_checks(db, current, local=False)
+                else:
+                    completed_owners(db, current)
                 all_released(db, current, item)
             options = {"completed": True} if completed else {}
+            if stack:
+                # Reprove remote custody between the source scan and the final
+                # holder checks so network reads cannot age the holder proof.
+                options["check_custody"] = lambda: verify_published_stack(
+                    current, stack, snap["owner"], min(until, module.DEADLINE - 32))
             return finalized_admission(db, row, args, until, fetch_lease=fetch_lease, **options)
 
         with admission_deadline_phase("admission", before_intent="initial"):
@@ -1889,6 +2006,8 @@ def remove_finalized(db, row, args, *, completed=False):
         # Finish/release must keep their merge qualification distinct from the
         # owner's explicit finalized command when this intent needs recovery.
         mode = "completed-finalized-task" if completed else "explicit-finalized-task"
+        if stack:
+            mode = "explicit-published-stack"
         return remove_with_intent(
             db, row, item, before,
             admit,
@@ -2383,6 +2502,9 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
                                                        else "released-merged-worktree-removed"))
     except (Retain, OSError, ValueError) as error:
         outcome["reason"] = str(error) if isinstance(error, Retain) else "removal-readback-unknown"
+        if (isinstance(error, PublishedStackProofRefused) and outcome["native_attempted"] is False
+                and qualification.get("mode") == "explicit-published-stack"):
+            outcome["published_stack_proof_refused"] = True
     if restore_lock and outcome["checkout"] != "removed":
         try:
             outcome["native_lock_preserved"] = snapshotter(
@@ -2415,6 +2537,8 @@ def evaluate_release(db, row, args, *, apply):
     try:
         item = require_open_retirement(db, row)
         all_released(db, row, item)
+        if published_stack_dependencies(row):
+            raise Retain("published-stack-requires-foreground-closeout")
         if not apply:
             completion_checks(db, row)
             return "released-completion-confirmed-checkout-retained"
@@ -2547,7 +2671,8 @@ def removal_receipt(db, row):
                for key in ("intent", "result")},
             "qualification": {key: intent["qualification"].get(key) for key in ("mode", "operator")},
             "result": {**{key: outcome[key] for key in (
-                "checkout", "reason", "native_attempted", "native_lock_preserved") if key in outcome},
+                "checkout", "reason", "native_attempted", "native_lock_preserved",
+                "published_stack_proof_refused") if key in outcome},
                 **({"child": child} if "child" in outcome else {})}}
     refs = json.loads(item["fact"]).get("preserved_refs") if archived else None
     if refs is not None:
@@ -2595,19 +2720,23 @@ def reconcile_unstarted(db, row, args):
     expected = {"checkout", "reason", "child", "native_attempted", "native_lock_preserved", "resolve_undo"}
     # Ref drift can also be detected after unlock. Only modern receipts prove
     # both that unlock was never attempted and that the enrollment lock survived.
-    pre_unlock_ref_change = (outcome.get("reason") == "preserved-refs-changed"
-                             and outcome.get("native_attempted") is False
-                             and outcome.get("native_lock_preserved") is True
-                             and ("resolve_undo" in outcome) == ("resolve_undo" in before["contents"]))
+    pre_unlock_with_lock = (outcome.get("native_attempted") is False
+                            and outcome.get("native_lock_preserved") is True
+                            and ("resolve_undo" in outcome) == ("resolve_undo" in before["contents"]))
+    pre_unlock_ref_change = pre_unlock_with_lock and outcome.get("reason") == "preserved-refs-changed"
+    stack_proof_refusal = (pre_unlock_with_lock and mode == "explicit-published-stack"
+                           and outcome.get("published_stack_proof_refused") is True)
+    if stack_proof_refusal:
+        expected.add("published_stack_proof_refused")
     # Only the deadline producer had a known pre-dispatch legacy receipt shape.
     if (outcome.get("checkout") != "unknown"
-            or (outcome.get("reason") != "admission-deadline" and not pre_unlock_ref_change)
+            or (outcome.get("reason") != "admission-deadline" and not (pre_unlock_ref_change or stack_proof_refusal))
             or "child" not in outcome or outcome["child"] is not None
             or not set(outcome) <= expected
             or ("native_attempted" in outcome and outcome["native_attempted"] is not False)
             or ("native_lock_preserved" in outcome and type(outcome["native_lock_preserved"]) is not bool)
             or ("resolve_undo" in outcome and outcome["resolve_undo"] != before["contents"].get("resolve_undo"))
-            or mode not in ("explicit-finalized-task", "completed-finalized-task")
+            or mode not in ("explicit-finalized-task", "completed-finalized-task", "explicit-published-stack")
             or qualification.get("operator") != owner_id(args)
             or before["contents"].get("missing_worktree")):
         raise Retain("reconciliation-removal-was-not-proven-unstarted")
@@ -2616,7 +2745,7 @@ def reconcile_unstarted(db, row, args):
     if explicit_pr:
         # Historical receipts used the manual mode for both producers. An exact
         # current PR can reauthorize metadata recovery with proven pre-unlock facts.
-        if (mode != "explicit-finalized-task" or cancelled_head is not None
+        if (mode not in ("explicit-finalized-task", "explicit-published-stack") or cancelled_head is not None
                 or outcome.get("native_attempted") is not False
                 or outcome.get("native_lock_preserved") is not True):
             raise Retain("reconciliation-pr-needs-proven-unstarted-manual-removal")
@@ -2627,11 +2756,12 @@ def reconcile_unstarted(db, row, args):
         if (row["finish_head"] != intent["head"] or row["finish_head"] != before["snapshot"]["head"]
                 or intent["branch"] != before["snapshot"]["branch"]):
             raise Retain("reconciliation-pr-head-or-branch-changed")
-        primary, *dependencies = completion_pr_proofs(row)
-        if primary.get("ready_for_review") is not True:
-            require_merged_pr(primary)
-        for dependency in dependencies:
-            require_merged_pr(dependency)
+        if mode != "explicit-published-stack":
+            primary, *dependencies = completion_pr_proofs(row)
+            if primary.get("ready_for_review") is not True:
+                require_merged_pr(primary)
+            for dependency in dependencies:
+                require_merged_pr(dependency)
     elif cancelled_head is not None:
         if mode != "explicit-finalized-task":
             raise Retain("reconciliation-removal-was-not-proven-unstarted")
@@ -2659,9 +2789,15 @@ def reconcile_unstarted(db, row, args):
             # Bind admission to terminal cancellation without inventing durable
             # finish/PR proof or enabling completion's dependency-link exception.
             source["finish_head"] = cancelled_head
+        options = {}
+        if mode == "explicit-published-stack":
+            dependencies = published_stack_dependencies(row)
+            if not dependencies:
+                raise Retain("reconciliation-published-stack-proof-missing")
+            options["check_custody"] = lambda: verify_published_stack(row, dependencies, snap["owner"], until)
         observed = finalized_admission(db, source, disposal, until,
                                        completed=not explicit_pr and cancelled_head is None,
-                                       fetch_lease=fetch_lease)
+                                       fetch_lease=fetch_lease, **options)
         root_change = unstarted_preimage_change(
             {**before, "preserved_refs": refs}, observed, outcome.get("native_attempted"))
         # Freeze one full admission, then strictly recheck its smaller admin
@@ -3858,7 +3994,11 @@ def summary(db, row, reason=None):
             "owner_retry": ("resume-then-finish-from-owning-checkout" if baseline is None or (
                 semantic and baseline["baseline"] is None) else "repeat-finish-from-owning-checkout"),
         }
-        if not automatic_holder_contract(item):
+        if published_stack_dependencies(row):
+            result["automatic_handoff"].update(
+                blocker="published-stack-requires-foreground-closeout",
+                owner_retry="manual-finalized-closeout-from-owning-checkout")
+        elif not automatic_holder_contract(item):
             result["automatic_handoff"].update(
                 blocker="automatic-holder-contract-not-enrolled",
                 owner_retry="manual-finalized-closeout-from-owning-checkout")
@@ -4417,6 +4557,7 @@ def parser():
     result.add_argument("--pr")
     result.add_argument("--target")
     result.add_argument("--wait-for", action="append", default=[])
+    result.add_argument("--stack-parent", action="append", default=[])
     result.add_argument("--reason")
     result.add_argument("--policy")
     result.add_argument("--if-enrolled", action="store_true")
@@ -4533,7 +4674,7 @@ def process_one(db, row, args):
     if args.command == "release" or (args.command == "finish" and (
             args.release or retirement(db, current) is not None)):
         release(db, current, args)
-        if args.policy is not None:
+        if args.policy is not None and not published_stack_dependencies(current):
             capture_release_inventory(db, current, args)
     if args.command in ("finish", "release", "check") and retirement(db, current) is not None:
         reason = evaluate_release(db, current, args,
@@ -4542,7 +4683,7 @@ def process_one(db, row, args):
         # Only a retained, still-enrolled owner release hands off to the worker.
         item = retirement(db, current)
         if (args.command in ("finish", "release") and args.policy is None
-                and item["state"] == "enrolled"):
+                and item["state"] == "enrolled" and not published_stack_dependencies(current)):
             capture_release_inventory(db, current, args)
         with db:
             db.execute("UPDATE worktrees SET reason=?, checked_at=? WHERE id=?",
@@ -4554,6 +4695,8 @@ def process_one(db, row, args):
 @diagnostic_phase("dispatch")
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.stack_parent and (args.command != "finish" or args.wait_for):
+        raise Retain("stack-parent-requires-finish-without-wait-for")
     if args.inventory_json and not (args.command == "status" and args.all and args.read_only):
         raise Retain("inventory-json-requires-all-read-only-status")
     safety().DEADLINE = time.monotonic() + 238
@@ -4760,7 +4903,7 @@ def main(argv=None):
         raise Retain("all-is-only-valid-for-status-check-or-guard")
     if args.read_only and args.command != "status":
         raise Retain("read-only-is-only-valid-for-status")
-    if args.command == "finish" and (not args.pr or len(args.wait_for) > 16):
+    if args.command == "finish" and (not args.pr or len(args.wait_for or args.stack_parent) > 16):
         raise Retain("finish-requires-primary-pr-and-at-most-16-dependencies")
     if args.command == "holder-qualification":
         print(json.dumps(holder_qualification(), sort_keys=True))

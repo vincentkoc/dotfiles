@@ -10357,6 +10357,304 @@ class CancelledUnstartedRemovalTests(unittest.TestCase):
         self.assertEqual(self.disposition(), before)
 
 
+class PublishedStackTests(unittest.TestCase):
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+    remove = FinalizedRemovalTests.remove
+    expire_after_intent = UnstartedRemovalTests.expire_after_intent
+    receipt = UnstartedRemovalTests.receipt
+    arguments = UnstartedRemovalTests.arguments
+    recover = UnstartedRemovalTests.recover
+
+    def setUp(self):
+        ReleaseTests.setUp(self)
+        self.proof_patch.stop()
+        self.parent = "https://github.com/example/repo/pull/2"
+        self.options = ("--pr", self.url, "--target", "main", "--stack-parent", self.parent)
+        (self.legacy / "file").write_text("published parent\n")
+        git(self.legacy, "commit", "-am", "published parent")
+        self.parent_head = git(self.legacy, "rev-parse", "HEAD")
+        git(self.wt, "merge", "--ff-only", "feature")
+        (self.wt / "file").write_text("published child\n")
+        git(self.wt, "commit", "-am", "published child")
+        self.child_head = git(self.wt, "rev-parse", "HEAD")
+        self.child_ref = "released/feature"
+        self.parent_ref = "stack/feature"
+        self.repo_name = "example/repo"
+        self.api_path = self.base / "github.json"
+        self.responses = {
+            "pulls/1": self.pr_data(1, self.child_ref, self.child_head,
+                                    self.parent_ref, self.parent_head),
+            "pulls/2": self.pr_data(2, self.parent_ref, self.parent_head, "main", self.head),
+            "git/ref/heads/" + self.child_ref: self.ref_data(self.child_ref, self.child_head),
+            "git/ref/heads/" + self.parent_ref: self.ref_data(self.parent_ref, self.parent_head),
+        }
+        self.set_responses()
+        fake_bin = self.base / "bin"
+        fake_bin.mkdir()
+        ghx = fake_bin / "ghx"
+        ghx.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "assert len(sys.argv) == 4 and sys.argv[1:3] == ['--no-cache', 'api']\n"
+            "assert sys.argv[3].startswith('repos/example/repo/')\n"
+            "with Path(os.environ['GWT_TEST_GITHUB_RESPONSES']).open() as fixture:\n"
+            "    print(json.dumps(json.load(fixture)[sys.argv[3].split('/', 3)[3]]))\n"
+        )
+        ghx.chmod(0o700)
+        self.api_env = mock.patch.dict(os.environ, {
+            "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+            "GWT_TEST_GITHUB_RESPONSES": str(self.api_path),
+        })
+        self.api_env.start()
+
+    def tearDown(self):
+        self.api_env.stop()
+        ReleaseTests.tearDown(self)
+
+    def pr_data(self, number, ref, sha, base_ref, base_sha):
+        repo = {"full_name": self.repo_name}
+        return {"number": number, "draft": False, "state": "open", "merged": False,
+                "head": {"repo": repo, "ref": ref, "sha": sha},
+                "base": {"repo": repo, "ref": base_ref, "sha": base_sha}}
+
+    def ref_data(self, ref, sha):
+        return {"ref": "refs/heads/" + ref, "object": {"sha": sha, "type": "commit"}}
+
+    def set_responses(self, **updates):
+        self.api_path.write_text(json.dumps({**self.responses, **updates}))
+
+    def finish(self, *args):
+        return self.call("finish", *self.options, *args)[1][0]
+
+    def wrapper(self, *args):
+        env = dict(os.environ, DOTFILES_WORKTREES_ROOT=str(self.root),
+                   DOTFILES_GWT_FINISH_STATE=str(self.state), TMUX="")
+        script = 'source "$1"; cd "$2"; shift 2; gwt "$@"'
+        result = subprocess.run(
+            ["zsh", "-f", "-c", script, "fixture", str(ROOT / "functions/gwt/gwt.zsh"),
+             str(self.repo), *args], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return json.loads(result.stdout)[0]
+
+    @unittest.skipUnless(shutil.which("lsof"), "native lsof unavailable")
+    def test_real_wrapper_signoff_and_holder_free_removal_keep_both_branches(self):
+        signed_off = self.wrapper("finish", "--worktree", str(self.wt), *self.options)
+        self.assertEqual(signed_off["checkout"], "retained")
+        self.assertEqual(signed_off["released_owners"], ["owner-1"])
+        self.assertEqual(signed_off["reason"], "published-stack-requires-foreground-closeout")
+        terminal = self.responses["pulls/2"]
+        self.set_responses(**{"pulls/2": {**terminal, "base": {**terminal["base"], "sha": "a" * 40}}})
+        removed = self.wrapper("rm", str(self.wt), "--finalized")
+        self.assertEqual(removed["checkout"], "removed")
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertNotIn(str(self.wt), git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.child_head)
+        self.assertEqual(git(self.repo, "rev-parse", "feature"), self.parent_head)
+        self.assertTrue(self.legacy.exists())
+
+    def test_signoff_requires_an_ordered_distinct_chain_to_the_final_branch(self):
+        terminal_ref = "stack/start"
+        parent = self.responses["pulls/2"]
+        self.set_responses(**{
+            "pulls/2": {**parent, "base": {**parent["base"], "ref": terminal_ref}},
+            "pulls/3": self.pr_data(3, terminal_ref, self.head, "main", "d" * 40),
+            "git/ref/heads/" + terminal_ref: self.ref_data(terminal_ref, self.head),
+        })
+        terminal = "https://github.com/example/repo/pull/3"
+        for args, reason in (
+                ((), "final-target-mismatch"),
+                (("--stack-parent", self.parent), "final-target-mismatch"),
+                (("--wait-for", terminal), "without-wait-for")):
+            with self.subTest(args=args), self.assertRaisesRegex(FINISH.Retain, reason):
+                self.finish(*args)
+        result = self.finish("--stack-parent", terminal)
+        self.assertEqual(result["released_owners"], ["owner-1"])
+        self.assertEqual(result["checkout"], "retained")
+
+    def test_signoff_rejects_unpublished_or_mismatched_prs_and_refs(self):
+        child, parent = (self.responses[key] for key in ("pulls/1", "pulls/2"))
+        ref_endpoint = "git/ref/heads/" + self.parent_ref
+        ref = self.responses[ref_endpoint]
+        for key, invalid, reason in (
+                ("pulls/1", {**child, "draft": True}, "pr-not-merged"),
+                ("pulls/2", {**parent, "draft": True}, "pr-not-merged"),
+                ("pulls/2", {**parent, "state": "closed"}, "pr-closed-unmerged"),
+                ("pulls/2", {**parent, "state": "closed", "merged": True, "merged_at": "2026-01-01",
+                             "merge_commit_sha": 1}, "pr-closed-unmerged"),
+                ("pulls/1", {**child, "base": {**child["base"], "sha": "1" * 40}}, "adjacent-edge"),
+                ("pulls/2", {**parent, "head": {**parent["head"], "ref": "other"}}, "adjacent-edge"),
+                ("pulls/2", {**parent, "head": {**parent["head"], "repo": {"full_name": "fork/repo"}}},
+                 "adjacent-edge"),
+                ("pulls/2", {**parent, "head": {**parent["head"], "repo": None}}, "heads-missing"),
+                ("pulls/2", {**parent, "base": {**parent["base"], "ref": "dev"}}, "final-target-mismatch"),
+                (ref_endpoint, [], "head-ref-changed"),
+                (ref_endpoint, {**ref, "ref": "refs/heads/other"}, "head-ref-changed"),
+                (ref_endpoint, {**ref, "object": {"type": "tag", "sha": self.parent_head}}, "head-ref-changed"),
+                (ref_endpoint, self.ref_data(self.parent_ref, self.head), "head-ref-changed")):
+            with self.subTest(key=key, invalid=invalid), self.assertRaisesRegex(FINISH.Retain, reason):
+                self.set_responses(**{key: invalid})
+                self.finish()
+        self.assertEqual(self.call("status")[1][0]["state"], "active")
+        self.assertTrue((self.admin / "locked").is_file())
+
+    def test_present_stack_proof_stays_out_of_automatic_and_missing_routes(self):
+        result = self.finish()
+        self.assertEqual(result["automatic_handoff"]["blocker"], "published-stack-requires-foreground-closeout")
+        with mock.patch.object(FINISH, "qualified_policy") as policy, \
+                mock.patch.object(FINISH, "remove_with_intent") as remove:
+            self.assertEqual(self.call("release")[1][0]["reason"], result["reason"])
+            self.assertEqual(self.call("check")[1][0]["reason"], result["reason"])
+            policy.assert_not_called()
+            remove.assert_not_called()
+        self.wt.rename(self.root / "absent-fixture")
+        with self.assertRaisesRegex(FINISH.Retain, "published-stack-requires-foreground-closeout"):
+            self.remove()
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertIsNone(self.receipt()["intent"])
+
+    def test_merged_primary_and_parent_still_require_exact_published_branches(self):
+        merged = {key: {**self.responses[key], "state": "closed", "merged": True,
+                        "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "b" * 40}
+                  for key in ("pulls/1", "pulls/2")}
+        self.set_responses(**merged)
+        self.assertEqual(self.finish()["released_owners"], ["owner-1"])
+        for ref in (self.child_ref, self.parent_ref):
+            with self.subTest(ref=ref), self.assertRaisesRegex(FINISH.Retain, "published-stack-head-ref-changed"):
+                self.set_responses(**{**merged, "git/ref/heads/" + ref: None})
+                self.remove()
+            self.assertIsNone(self.receipt()["intent"])
+
+    def test_local_head_change_after_signoff_cannot_rebind_for_removal(self):
+        self.finish()
+        (self.wt / "file").write_text("new unpublished work\n")
+        git(self.wt, "commit", "-am", "new unpublished work")
+        with self.assertRaisesRegex(FINISH.Retain, "unfinished-or-head-changed"):
+            self.remove()
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertIsNone(self.receipt()["intent"])
+
+    def test_only_completed_released_owners_without_pins_can_close_out(self):
+        self.call("resume", "--owner", "owner-2")
+        signoff = self.finish()
+        self.assertEqual(signoff["owners"], [{"owner": "owner-1", "completed": 1},
+                                            {"owner": "owner-2", "completed": 0}])
+        with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner-release"):
+            self.remove()
+        self.finish("--owner", "owner-2")
+        with self.assertRaisesRegex(FINISH.Retain, "requires-recorded-owner"):
+            self.call("remove", "--finalized", "--owner", "stranger")
+        self.call("pin", "--reason", "active fixture consumer")
+        self.finish()
+        self.finish("--owner", "owner-2")
+        with self.assertRaisesRegex(FINISH.Retain, "recovery-pin-present"):
+            self.remove()
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertIsNone(self.receipt()["intent"])
+
+    def test_remote_branch_change_during_admission_retains_without_intent(self):
+        self.finish()
+        def move_parent(*args, **kwargs):
+            self.set_responses(**{"git/ref/heads/" + self.parent_ref:
+                                  self.ref_data(self.parent_ref, self.head)})
+        with mock.patch.object(FINISH, "manual_holders", side_effect=move_parent):
+            with self.assertRaisesRegex(FINISH.Retain, "published-stack-head-ref-changed"):
+                self.call("remove", "--finalized")
+        self.assertTrue(self.wt.exists())
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertIsNone(self.receipt()["intent"])
+
+    @unittest.skipUnless(shutil.which("lsof"), "native lsof unavailable")
+    def test_terminal_cancellation_keeps_stack_evidence_and_uses_native_closeout(self):
+        self.call("resume", "--owner", "owner-2")
+        self.finish()
+        before = ReleaseTests.row(self)["dependencies"]
+        self.call("cancel", "--reason", "fixture concluded")
+        self.set_responses(**{"git/ref/heads/" + self.parent_ref: None})
+        with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner-completion"):
+            self.remove()
+        self.call("cancel", "--owner", "owner-2", "--reason", "another fixture concluded")
+        removed = self.wrapper("rm", str(self.wt), "--finalized")
+        self.assertEqual(removed["checkout"], "removed")
+        self.assertEqual(ReleaseTests.row(self)["dependencies"], before)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.child_head)
+        self.assertEqual(git(self.repo, "rev-parse", "feature"), self.parent_head)
+
+    def test_proven_unstarted_closeout_reconciles_only_with_fresh_stack_and_exact_pr(self):
+        self.finish()
+        with self.expire_after_intent():
+            result = self.remove()[1][0]
+        self.assertEqual(result["retirement_state"], "incomplete")
+        original = self.receipt()
+        self.assertEqual(json.loads(original["intent"])["qualification"]["mode"], "explicit-published-stack")
+        with self.assertRaisesRegex(FINISH.Retain, "published-stack-requires-foreground-closeout"):
+            self.recover()
+        self.set_responses(**{"git/ref/heads/" + self.child_ref:
+                              self.ref_data(self.child_ref, self.head)})
+        with self.assertRaisesRegex(FINISH.Retain, "published-stack-head-ref-changed"):
+            self.recover("--pr", self.url)
+        self.assertEqual(self.receipt(), original)
+        self.set_responses()
+        recovered = self.recover("--pr", self.url)[1][0]
+        self.assertEqual(recovered["released_owners"], [])
+        self.assertEqual(recovered["generation"], original["generation"] + 1)
+        self.assertTrue((self.admin / "locked").is_file())
+        with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner-release"):
+            self.remove()
+
+    def test_failed_third_stack_proof_reconciles_only_after_exact_custody_returns(self):
+        self.finish()
+        checked = []
+
+        def lose_branch_after_two_admissions(*args, **kwargs):
+            checked.append(True)
+            if len(checked) == 2:
+                self.set_responses(**{"git/ref/heads/" + self.parent_ref: None})
+
+        with mock.patch.object(FINISH, "manual_holders", side_effect=lose_branch_after_two_admissions), \
+                mock.patch.object(FINISH, "git", wraps=FINISH.git) as native_git:
+            code, rows = self.call("remove", "--finalized")
+        self.assertEqual((code, rows[0]["checkout"], rows[0]["retirement_state"]), (1, "unknown", "incomplete"))
+        self.assertFalse(any("unlock" in call.args for call in native_git.call_args_list))
+        self.assertEqual(len(checked), 2)
+        self.assertTrue((self.admin / "locked").is_file())
+        intent = self.call("status", "--read-only", "--removal-receipt")[1][0]["removal_receipt"]
+        self.assertEqual(intent["qualification"]["mode"], "explicit-published-stack")
+        self.assertEqual(intent["result"], {
+            "checkout": "unknown", "reason": "published-stack-head-ref-changed", "child": None,
+            "native_attempted": False, "native_lock_preserved": True, "published_stack_proof_refused": True,
+        })
+        original = self.receipt()
+        with self.assertRaisesRegex(FINISH.Retain, "head-ref-changed"):
+            self.recover("--pr", self.url)
+        self.assertEqual(self.receipt(), original)
+        self.set_responses()
+        self.original = original
+        for flag, value in (("native_attempted", True), ("native_lock_preserved", False),
+                            ("published_stack_proof_refused", False)):
+            with self.subTest(flag=flag), self.assertRaisesRegex(FINISH.Retain, "not-proven-unstarted"):
+                UnstartedRemovalTests.rewrite_result(self, {**json.loads(original["result"]), flag: value})
+                self.recover("--pr", self.url)
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE retirement SET result=? WHERE worktree_id=?",
+                       (original["result"], original["worktree_id"]))
+        recovered = self.recover("--pr", self.url)[1][0]
+        self.assertEqual(recovered["generation"], original["generation"] + 1)
+        self.assertEqual(recovered["released_owners"], [])
+        archive = self.call("status", "--read-only", "--removal-receipt")[1][0]["removal_receipt"]
+        self.assertTrue(archive["reconciled"])
+        self.assertEqual(archive["intent_sha256"], intent["intent_sha256"])
+        self.assertEqual(archive["result_sha256"], intent["result_sha256"])
+        self.assertFalse(archive["result"]["native_attempted"])
+        self.assertTrue(self.wt.exists())
+        self.finish()
+        self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+
+
 class UnstartedAdminPreimageTests(unittest.TestCase):
     def preimage(self):
         directory = [1, 2, stat.S_IFDIR | 0o700, 501, 20, 4, 256, 100, 200, 0, []]
