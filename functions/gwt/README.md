@@ -904,6 +904,13 @@ already absent and unaudited; it does not establish that missing submodule
 contents were clean or preserved. Recovery and local-only checkpoint custody
 keep their existing gitlink restrictions.
 
+Manual closeout of an absent checkout requires safe, non-writable ancestry for
+its surviving parent, which may be owner-owned and traversable (`0755`). Sticky
+ancestry still needs a private component. The surviving admin directory
+keeps its private-boundary requirement. Both boundary proofs, target absence and
+holder checks are repeated before removal. Foreground completion, automatic
+removal and recovery retain their existing private-boundary requirements.
+
 Manual closeout filters one bounded native `lsof` scan to checkout/admin paths
 and file identities, with the operator's explicit finalized-task declaration.
 An exit-zero scan is not sufficient: error or unrecognized descriptors, missing

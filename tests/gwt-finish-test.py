@@ -2299,6 +2299,18 @@ class MissingRecoveryTests(unittest.TestCase):
     def plan(self):
         return self.recover()["recovery_sha256"]
 
+    def test_recovery_keeps_private_boundary_requirement(self):
+        def boundary(path, until, *, require_private=True):
+            self.assertTrue(require_private)
+            raise FINISH.Retain("owner-private-access-boundary-required")
+
+        with mock.patch.object(FINISH.safety(), "access_boundary", side_effect=boundary):
+            with self.assertRaisesRegex(FINISH.Retain, "owner-private-access-boundary-required"):
+                self.recover()
+        self.assertFalse(self.wt.exists())
+        self.assertEqual((self.admin / "index").read_bytes(), self.before_index)
+        self.assertIsNone(self.record()[0])
+
     def disappear_again(self):
         self.head = git(self.wt, "rev-parse", "HEAD")
         self.index_sha = hashlib.sha256((self.admin / "index").read_bytes()).hexdigest()
@@ -7120,6 +7132,78 @@ class MissingFinalizedRemovalTests(unittest.TestCase):
                              ("unlock" in call.args[0] or "remove" in call.args[0])
                              for call in native.call_args_list))
         self.assertEqual((self.wt / "keep").read_text(), "appeared source\n")
+        self.assertEqual((self.admin / "locked").read_bytes(), self.before_lock)
+
+    def test_missing_manual_closeout_separates_parent_namespace_from_admin_privacy(self):
+        self.disappear()
+        checks = []
+
+        def boundary(path, until, *, require_private=True):
+            is_admin = path == str(self.admin)
+            self.assertEqual(require_private, is_admin)
+            checks.append((path, require_private))
+            return [[path, "private" if require_private else "namespace"]]
+
+        with mock.patch.object(FINISH.safety(), "access_boundary", side_effect=boundary):
+            self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        self.assertGreaterEqual(sum(not private for _, private in checks), 3)
+        self.assertEqual(sum(private for _, private in checks), sum(not private for _, private in checks))
+        self.assertFalse(self.admin.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def test_missing_manual_closeout_rejects_nonprivate_admin(self):
+        self.disappear()
+
+        def boundary(path, until, *, require_private=True):
+            if require_private:
+                self.assertEqual(path, str(self.admin))
+                raise FINISH.Retain("owner-private-access-boundary-required")
+            return [[path, "namespace"]]
+
+        with mock.patch.object(FINISH.safety(), "access_boundary", side_effect=boundary):
+            self.assert_retained("owner-private-access-boundary-required")
+
+    def test_missing_foreground_completion_keeps_private_parent_requirement(self):
+        self.disappear()
+        admit = FINISH.finalized_admission
+
+        def completed(*args, **kwargs):
+            return admit(*args, **kwargs, completed=True)
+
+        def boundary(path, until, *, require_private=True):
+            self.assertTrue(require_private)
+            self.assertNotEqual(path, str(self.admin))
+            raise FINISH.Retain("owner-private-access-boundary-required")
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=completed), \
+                mock.patch.object(FINISH.safety(), "access_boundary", side_effect=boundary):
+            self.assert_retained("owner-private-access-boundary-required")
+
+    def test_missing_parent_replacement_between_admissions_keeps_both_namespaces(self):
+        self.disappear()
+        parent = next(path for path in self.wt.parents if path.exists())
+        moved = self.base / "prior-parent"
+        admit = FINISH.finalized_admission
+        calls = 0
+
+        def replace(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                parent.rename(moved)
+                parent.mkdir(mode=0o755)
+                (parent / "keep").write_text("replacement namespace\n")
+            return admit(*args, **kwargs)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=replace), \
+                mock.patch.object(FINISH.safety(), "supervise", wraps=FINISH.safety().supervise) as native:
+            with self.assertRaisesRegex(FINISH.Retain, "removal-preimage-changed"):
+                self.remove()
+        self.assertFalse(any("worktree" in call.args[0] and
+                             ("unlock" in call.args[0] or "remove" in call.args[0])
+                             for call in native.call_args_list))
+        self.assertEqual((parent / "keep").read_text(), "replacement namespace\n")
+        self.assertEqual((moved / self.legacy.name / "file").read_text(), "original\n")
         self.assertEqual((self.admin / "locked").read_bytes(), self.before_lock)
 
     def test_missing_container_is_not_recreated(self):

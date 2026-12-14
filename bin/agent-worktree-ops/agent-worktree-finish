@@ -1817,7 +1817,8 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
     for name, proof in contents.get("gitlinks", {}).items():
         if module.empty_gitlink(snap, name, until) != proof:
             raise Retain("gitlink-state-changed")
-    boundaries = ([module.access_boundary(snap["path_absence"]["parent"], until),
+    boundaries = ([module.access_boundary(snap["path_absence"]["parent"], until,
+                                          require_private=completed),
                    module.access_boundary(snap["gitdir"], until)] if missing else [])
     if missing and sibling_absence(snap["path"], until) != snap["path_absence"]:
         raise Retain("missing-closeout-target-changed")
