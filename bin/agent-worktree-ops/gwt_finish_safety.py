@@ -598,6 +598,315 @@ def empty_gitlink(snap, name, until):
         return result
 
 
+class SubmoduleDisposal:
+    """One byte-bound representation for explicitly discarded private clones."""
+
+    def __init__(self, snap, until):
+        self.snap, self.until = snap, until
+        self.count = self.bytes = 0
+
+    @staticmethod
+    def stable(identity):
+        return identity[:5] + identity[9:]
+
+    @staticmethod
+    def endpoint(base, value, expected):
+        path = base / value
+        try:
+            return os.path.abspath(path) == str(expected) and path.resolve(strict=True) == expected
+        except (OSError, RuntimeError):
+            return False
+
+    def leaf(self, parent, name, path, details, *, admin, pinned=None):
+        tick(self.until)
+        identity = list(file_identity(details))
+        if getattr(details, "st_flags", 0):
+            raise Retain("disposal-file-flags-present")
+        if details.st_uid != os.getuid():
+            raise Retain("disposal-entry-not-owned")
+        result = {"identity": identity, "metadata": disposable_metadata(path, self.until)}
+        if stat.S_ISREG(details.st_mode):
+            if details.st_nlink != 1 or details.st_size > SOURCE_LIMIT - self.bytes:
+                raise Retain("disposal-shared-file-or-byte-limit")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            if pinned is not None:
+                pinned.callback(os.close, fd)
+            try:
+                digest, size = hashlib.sha256(), 0
+                if list(file_identity(os.fstat(fd))) != identity:
+                    raise Retain("disposal-entry-changed")
+                while True:
+                    tick(self.until)
+                    data = os.read(fd, min(65536, details.st_size + 1 - size))
+                    if not data:
+                        break
+                    size += len(data)
+                    if size > details.st_size:
+                        raise Retain("disposal-entry-changed")
+                    digest.update(data)
+                if size != details.st_size or list(file_identity(os.fstat(fd))) != identity:
+                    raise Retain("disposal-entry-changed")
+                result["sha256"] = digest.hexdigest()
+                self.bytes += size
+            finally:
+                if pinned is None:
+                    os.close(fd)
+        elif stat.S_ISLNK(details.st_mode) and not admin:
+            result["link"] = os.readlink(name, dir_fd=parent)
+        elif not stat.S_ISDIR(details.st_mode):
+            raise Retain("disposal-linked-admin-or-file-type")
+        if list(file_identity(os.stat(name, dir_fd=parent, follow_symlinks=False))) != identity:
+            raise Retain("disposal-entry-changed")
+        return result
+
+    def scan(self, domain, relative, *, admin):
+        base = Path(self.snap[domain])
+        root = base / relative
+        if str(root.resolve(strict=True)) != str(root):
+            raise Retain("disposal-linked-root")
+        rows = {}
+        base_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mount = directory_mount_id(base_fd, self.until)
+        finally:
+            os.close(base_fd)
+
+        def visit(parent, name, rel):
+            tick(self.until)
+            self.count += 1
+            if self.count > DISCARDED_ENTRY_LIMIT:
+                raise Retain("disposal-entry-limit")
+            parts = Path(rel).parts
+            if any(part in (".codex", ".claude") for part in parts) or (
+                    ".git" in parts and rel != relative + "/.git"):
+                raise Retain("disposal-protected-history-or-nested-repository")
+            path = base / rel
+            details = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if details.st_dev != self.snap[domain + "_id"][0]:
+                raise Retain("disposal-nested-mount")
+            row = self.leaf(parent, name, path, details, admin=admin)
+            rows[rel] = row
+            if not stat.S_ISDIR(details.st_mode):
+                return
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                current_mount = directory_mount_id(fd, self.until)
+                if (current_mount != mount or os.path.ismount(path)
+                        or list(file_identity(os.fstat(fd))) != row["identity"]):
+                    raise Retain("disposal-nested-mount-or-replaced-directory")
+                names = sorted(os.listdir(fd))
+                if not admin and rel != relative and {"HEAD", "objects"} <= set(names) and (
+                        "refs" in names or "config" in names):
+                    head, _ = read_file(path / "HEAD", self.until, 4096)
+                    if re.fullmatch(rb"(?:ref: refs/[^\0\r\n]+|[0-9a-f]{40}(?:[0-9a-f]{24})?)\n?", head):
+                        raise Retain("disposal-nested-repository")
+                for child in names:
+                    visit(fd, child, rel + "/" + child)
+                if (list(file_identity(os.fstat(fd))) != row["identity"]
+                        or list(file_identity(path.lstat())) != row["identity"]):
+                    raise Retain("disposal-directory-changed")
+            finally:
+                os.close(fd)
+
+        visit(None, str(root), relative)
+        return rows
+
+    def inventory(self, selected, git):
+        selected = sorted(selected)
+        proof = {"selected": selected, "path": {}, "gitdir": {}, "anchors": {},
+                 "boundaries": [], "root_boundaries": [], "mounts": {}}
+        configs = {}
+        for domain in ("path", "gitdir"):
+            proof["root_boundaries"].append(access_boundary(self.snap[domain], self.until))
+            proof["anchors"][domain] = {"": list(file_identity(Path(self.snap[domain]).lstat()))}
+            if proof["anchors"][domain][""][9]:
+                raise Retain("disposal-file-flags-present")
+            descriptor = os.open(self.snap[domain], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                proof["mounts"][domain] = directory_mount_id(descriptor, self.until)
+            finally:
+                os.close(descriptor)
+        for name in selected:
+            root = Path(self.snap["path"]) / name
+            admin = Path(self.snap["gitdir"]) / "modules" / name
+            for domain, relative in (("path", name), ("gitdir", "modules/" + name)):
+                for part in Path(relative).parents:
+                    if str(part) != ".":
+                        parent = Path(self.snap[domain]) / part
+                        if str(parent.resolve(strict=True)) != str(parent):
+                            raise Retain("disposal-linked-parent")
+                        proof["anchors"][domain][str(part)] = list(file_identity(parent.lstat()))
+                        if proof["anchors"][domain][str(part)][9]:
+                            raise Retain("disposal-file-flags-present")
+            proof["path"].update(self.scan("path", name, admin=False))
+            marker, _ = read_file(root / ".git", self.until, 4096)
+            match = re.fullmatch(rb"gitdir: ([^\0\r\n]+)\n", marker)
+            if (match is None or not self.endpoint(root, os.fsdecode(match[1]), admin)
+                    or proof["path"][name + "/.git"].get("sha256") != hashlib.sha256(marker).hexdigest()):
+                raise Retain("disposal-admin-pointer-not-private")
+            proof["boundaries"].extend((access_boundary(root, self.until), access_boundary(admin, self.until)))
+            config_bytes, config_id = read_file(admin / "config", self.until)
+            config = git(self.snap["path"], "config", "--no-includes", "--file", str(admin / "config"),
+                         "--null", "--list", strict=True, deadline=self.until)
+            if read_file(admin / "config", self.until) != (config_bytes, config_id):
+                raise Retain("disposal-admin-config-changed")
+            configs["modules/" + name + "/config"] = hashlib.sha256(config_bytes).hexdigest()
+            values = {}
+            for item in config.split("\0"):
+                if item:
+                    key, separator, value = item.partition("\n")
+                    if not separator or key.startswith(("include.", "includeif.")):
+                        raise Retain("disposal-admin-config-unsupported")
+                    values.setdefault(key, []).append(value)
+            worktree = values.get("core.worktree", [])
+            if (len(worktree) != 1 or not self.endpoint(admin, worktree[0], root)
+                    or values.get("core.bare") != ["false"]):
+                raise Retain("disposal-admin-worktree-mismatch")
+        proof["gitdir"] = self.scan("gitdir", "modules", admin=True)
+        if any(proof["gitdir"][name].get("sha256") != digest for name, digest in configs.items()):
+            raise Retain("disposal-admin-config-changed")
+        admin_roots = ["modules/" + name for name in selected]
+        for name, entry in proof["gitdir"].items():
+            matching = [root for root in admin_roots if name == root or name.startswith(root + "/")]
+            if not matching:
+                if not any(root.startswith(name + "/") for root in admin_roots) or not stat.S_ISDIR(entry["identity"][2]):
+                    raise Retain("disposal-unselected-modules-state")
+                continue
+            local = name[len(matching[0]):].lstrip("/")
+            if (local in ("commondir", "objects/info/alternates", "objects/info/http-alternates")
+                    or local.split("/", 1)[0] in ("worktrees", "modules") or name.endswith(".lock")):
+                raise Retain("disposal-shared-admin-or-lock")
+        proof["entries"], proof["bytes"] = self.count, self.bytes
+        return proof
+
+    def replay(self, proof, progress):
+        """Unlink only inventoried names through pinned no-follow descriptors."""
+        deleted = 0
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+        def tree(domain, relative, keep):
+            nonlocal deleted
+            base = Path(self.snap[domain])
+            rows = proof[domain]
+            access_boundary(base / relative, self.until)
+            children = {}
+            for name in rows:
+                children.setdefault(str(Path(name).parent), []).append(Path(name).name)
+            with contextlib.ExitStack() as cleanup:
+                fd = os.open(base, flags)
+                cleanup.callback(os.close, fd)
+                chain = [(None, str(base), fd, proof["anchors"][domain][""])]
+
+                def anchors():
+                    if base.resolve(strict=True) != base:
+                        raise Retain("disposal-parent-replaced")
+                    for parent, name, descriptor, expected in chain:
+                        if (self.stable(list(file_identity(os.fstat(descriptor)))) != self.stable(expected)
+                                or self.stable(list(file_identity(os.stat(name, dir_fd=parent, follow_symlinks=False))))
+                                != self.stable(expected)):
+                            raise Retain("disposal-parent-replaced")
+                        if directory_mount_id(descriptor, self.until) != proof["mounts"][domain]:
+                            raise Retain("disposal-nested-mount")
+
+                parts = relative.split("/")
+                for index, name in enumerate(parts):
+                    rel = "/".join(parts[:index + 1])
+                    expected = rows[rel]["identity"] if rel in rows else proof["anchors"][domain][rel]
+                    child = os.open(name, flags, dir_fd=fd)
+                    cleanup.callback(os.close, child)
+                    chain.append((fd, name, child, expected))
+                    fd = child
+                anchors()
+
+                def remove_children(descriptor, rel):
+                    nonlocal deleted
+                    anchors()
+                    if disposable_metadata(base / rel, self.until) != rows[rel]["metadata"]:
+                        raise Retain("disposal-directory-metadata-changed")
+                    planned = sorted(children.get(rel, []))
+                    if sorted(os.listdir(descriptor)) != planned:
+                        raise Retain("disposal-directory-population-changed")
+                    for name in planned:
+                        tick(self.until)
+                        path = rel + "/" + name
+                        expected = rows[path]
+                        details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                        if stat.S_ISDIR(expected["identity"][2]):
+                            if list(file_identity(details)) != expected["identity"]:
+                                raise Retain("disposal-entry-changed")
+                            child = os.open(name, flags, dir_fd=descriptor)
+                            chain.append((descriptor, name, child, expected["identity"]))
+                            try:
+                                remove_children(child, path)
+                                anchors()
+                            finally:
+                                chain.pop()
+                                os.close(child)
+                            if disposable_metadata(base / path, self.until) != expected["metadata"]:
+                                raise Retain("disposal-directory-metadata-changed")
+                            os.rmdir(name, dir_fd=descriptor)
+                        else:
+                            with contextlib.ExitStack() as pinned:
+                                if self.leaf(descriptor, name, base / path, details,
+                                             admin=domain == "gitdir", pinned=pinned) != expected:
+                                    raise Retain("disposal-entry-changed")
+                                anchors()
+                                if list(file_identity(os.stat(name, dir_fd=descriptor, follow_symlinks=False))) != expected["identity"]:
+                                    raise Retain("disposal-entry-changed")
+                                if "link" in expected and os.readlink(name, dir_fd=descriptor) != expected["link"]:
+                                    raise Retain("disposal-entry-changed")
+                                os.unlink(name, dir_fd=descriptor)
+                        deleted += 1
+                    anchors()
+                    if os.listdir(descriptor):
+                        raise Retain("disposal-directory-population-changed")
+                    if disposable_metadata(base / rel, self.until) != rows[rel]["metadata"]:
+                        raise Retain("disposal-directory-metadata-changed")
+
+                remove_children(fd, relative)
+                if not keep:
+                    parent, name, _, _ = chain[-1]
+                    anchors()
+                    if disposable_metadata(base / relative, self.until) != rows[relative]["metadata"]:
+                        raise Retain("disposal-directory-metadata-changed")
+                    os.rmdir(name, dir_fd=parent)
+                    deleted += 1
+            progress(relative, deleted)
+
+        for name in proof["selected"]:
+            progress(name, deleted)
+            tree("path", name, True)
+        progress("modules", deleted)
+        tree("gitdir", "modules", False)
+        return deleted
+
+    def compare_survivors(self, before, after):
+        original, current = json.loads(json.dumps(before)), json.loads(json.dumps(after))
+        proof = original.pop("submodule_disposal")
+        if [access_boundary(self.snap[domain], self.until) for domain in ("path", "gitdir")] != proof["root_boundaries"]:
+            raise Retain("disposal-surviving-boundary-changed")
+        disposed_inodes = {tuple(row["identity"][:2]) for domain in ("path", "gitdir")
+                           for row in proof[domain].values()}
+        original["contents"]["discarded_inodes"] = [inode for inode in original["contents"]["discarded_inodes"]
+                                                     if tuple(inode) not in disposed_inodes]
+        for name in proof["selected"]:
+            for value in (original, current):
+                row = value["contents"]["entries"].get(name)
+                if row is None:
+                    raise Retain("disposal-gitlink-root-missing")
+                value["contents"]["entries"][name] = self.stable(row)
+            link = current["contents"].get("gitlinks", {}).pop(name, None)
+            if link is None or link["state"] != "empty":
+                raise Retain("disposal-gitlink-not-empty")
+        if not current["contents"].get("gitlinks"):
+            current["contents"].pop("gitlinks", None)
+        original["admin"].pop("modules")
+        for value in (original, current):
+            value["admin"][""][0] = self.stable(value["admin"][""][0])
+        if original != current:
+            raise Retain("disposal-surviving-proof-changed")
+
+
 def index_inventory(snap, git, until, *, allow_empty_gitlinks=False, preserved_oids=None,
                     revision="HEAD"):
     index, index_id = read_file(Path(snap["gitdir"]) / "index", until, INDEX_LIMIT)
@@ -617,21 +926,24 @@ def index_inventory(snap, git, until, *, allow_empty_gitlinks=False, preserved_o
 
 def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
               allow_empty_gitlinks=False, preserved_oids=None, logical_index=False,
-              allow_committed_crlf=False):
+              allow_committed_crlf=False, discard_submodules=()):
     index_proof, entries, head = index_inventory(snap, git, until,
                                          allow_empty_gitlinks=allow_empty_gitlinks,
                                          preserved_oids=preserved_oids)
     if any(name == root or name.startswith(root + "/") for name in head for root in discard_ignored):
         raise Retain("discarded-artifact-overlaps-tracked-source")
     gitlinks = {name for name, entry in head.items() if entry[0] == 0o160000}
-    if gitlinks:
+    selected = set(discard_submodules)
+    if not selected <= gitlinks:
+        raise Retain("disposal-selection-is-not-gitlinks")
+    if gitlinks and not selected:
         try:
             os.lstat(Path(snap["gitdir"]) / "modules")
         except FileNotFoundError:
             pass
         else:
             raise Retain("submodule-admin-present")
-    gitlink_proof = {name: empty_gitlink(snap, name, until) for name in sorted(gitlinks)}
+    gitlink_proof = {name: empty_gitlink(snap, name, until) for name in sorted(gitlinks - selected)}
     expected_dirs = {""}
     for name in head:
         expected_dirs.update(str(p) for p in Path(name).parents if str(p) != ".")
@@ -714,6 +1026,10 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                 if data != ("gitdir: " + snap["gitdir"] + "\n").encode():
                     raise Retain("worktree-pointer-changed")
             elif name in gitlinks:
+                if name in selected:
+                    if not stat.S_ISDIR(details.st_mode):
+                        raise Retain("disposal-linked-root")
+                    continue
                 proof = gitlink_proof[name]
                 if proof["state"] != "empty" or list(file_identity(details)) != proof["directories"][name]:
                     raise Retain("gitlink-directory-changed")
@@ -773,7 +1089,7 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
     result = {**index_proof, "entries": rows, "dependency": dependency}
     if logical_index:
         result["logical_index"] = {name: list(entry) for name, entry in entries.items()}
-    if gitlinks:
+    if gitlink_proof:
         result["gitlinks"] = gitlink_proof
     if discard_ignored:
         result["discarded_links"] = discarded_links
@@ -1079,8 +1395,9 @@ def access_boundary(path, until):
     return result
 
 
-def admin_inventory(snap, git, until, *, preserved_oids=None):
-    return _admin_inventory(snap, git, until, preserved_oids=preserved_oids, retained=False)
+def admin_inventory(snap, git, until, *, preserved_oids=None, discard_modules=False):
+    return _admin_inventory(snap, git, until, preserved_oids=preserved_oids, retained=False,
+                            discard_modules=discard_modules)
 
 
 def recovery_admin_inventory(snap, git, until):
@@ -1089,7 +1406,7 @@ def recovery_admin_inventory(snap, git, until):
     return _admin_inventory(snap, git, until, preserved_oids={snap["head"]}, retained=True)
 
 
-def _admin_inventory(snap, git, until, *, preserved_oids, retained):
+def _admin_inventory(snap, git, until, *, preserved_oids, retained, discard_modules=False):
     root = Path(snap["gitdir"])
     rows = {"": [[*file_identity(root.lstat()), disposable_metadata(root, until)], None]}
     used = 0
@@ -1117,6 +1434,9 @@ def _admin_inventory(snap, git, until, *, preserved_oids, retained):
             if len(rows) >= 1024 or path.name.endswith(".lock") or s.st_dev != snap["gitdir_id"][0]:
                 raise Retain("admin-lock-or-population-unsupported")
             if stat.S_ISDIR(s.st_mode):
+                if discard_modules and name == "modules":
+                    rows[name] = [[*file_identity(s), attrs], None]
+                    continue
                 if name not in ("logs", "refs", "info"):
                     raise Retain("admin-recovery-directory-present")
                 stack.append(path)

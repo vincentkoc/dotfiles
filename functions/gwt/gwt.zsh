@@ -1275,6 +1275,10 @@ Commands:
   gwt rm <branch|name|path> [--force] Remove a worktree safely
   gwt rm <absolute-path> --finalized [--discard-ignored <relative-root> ...] [--sudo-holder-scan]
                                     Manually close one finalized managed task
+  gwt rm <absolute-path> --finalized --discard-submodule <relative-gitlink> ...
+                                    Plan exact private-clone disposal without mutation
+  gwt rm <absolute-path> --finalized --discard-submodule <relative-gitlink> ... --disposal-sha256 <sha256>
+                                    Apply the reviewed disposal preimage and close the task
   gwt rm <absolute-path> --finalized [--preserve-ref refs/heads/<branch> ...]
                                     Bind additional local recovery branches
   gwt rm <absolute-path> --finalized --keep-local-checkpoint refs/heads/<branch>
@@ -1946,7 +1950,7 @@ gwt() {
                         discard_args+=(--acknowledge-repository-rename "$2")
                         shift
                         ;;
-                    --discard-ignored|--preserve-ref|--keep-local-checkpoint)
+                    --discard-ignored|--preserve-ref|--keep-local-checkpoint|--discard-submodule|--disposal-sha256)
                         [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || return 1
                         discard_args+=("$1" "$2")
                         shift
