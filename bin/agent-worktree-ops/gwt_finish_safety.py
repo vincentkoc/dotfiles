@@ -605,8 +605,11 @@ def index_inventory(snap, git, until, *, allow_empty_gitlinks=False, preserved_o
         index, allow_empty_gitlinks=allow_empty_gitlinks, allow_resolve_undo=preserved_oids is not None)
     if resolve_undo is not None:
         preserved_resolve_undo(snap, git, until, resolve_undo, preserved_oids)
-    head = tree_entries(git(snap["path"], "ls-tree", "-rz", "--full-tree", revision),
-                        allow_empty_gitlinks=allow_empty_gitlinks)
+    head = tree_entries(
+        git(snap["path"], "--no-replace-objects", "ls-tree", "-rz", "--full-tree", revision,
+            deadline=until, capture_limit=32 * 1024 * 1024),
+        allow_empty_gitlinks=allow_empty_gitlinks,
+    )
     if {name: entry[:2] for name, entry in entries.items()} != head:
         raise Retain("staged-or-index-only-changes")
     proof = {"index": list(index_id), "index_sha256": hashlib.sha256(index).hexdigest()}

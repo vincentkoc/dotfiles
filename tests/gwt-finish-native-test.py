@@ -37,6 +37,23 @@ class ReaderTests(unittest.TestCase):
         NATIVE.DEADLINE = float("inf")
         self.temp.cleanup()
 
+    def test_index_inventory_reads_exact_recorded_tree(self):
+        revision = "a" * 40
+        linked_commit = "b" * 40
+        until = time.monotonic() + 1
+        snap = {"path": self.root / "owner", "gitdir": self.root / "admin"}
+        entry = (0o160000, linked_commit)
+        git = mock.Mock(return_value=f"160000 commit {linked_commit}\tmodule\0")
+        with mock.patch.object(NATIVE, "read_file", return_value=(b"index", (1, 2))), \
+                mock.patch.object(NATIVE, "index_entries", return_value=({"module": entry}, None)):
+            _, _, tree = NATIVE.index_inventory(
+                snap, git, until, allow_empty_gitlinks=True, revision=revision)
+
+        self.assertEqual(tree, {"module": entry})
+        git.assert_called_once_with(
+            snap["path"], "--no-replace-objects", "ls-tree", "-rz", "--full-tree", revision,
+            deadline=until, capture_limit=32 * 1024 * 1024)
+
     def test_oversized_leaf_is_rejected_before_open(self):
         with mock.patch.object(NATIVE.os, "open") as opened:
             with self.assertRaisesRegex(NATIVE.Retain, "size"):
