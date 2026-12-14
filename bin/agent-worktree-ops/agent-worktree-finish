@@ -1614,7 +1614,8 @@ def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=Fal
         observed = run([executable, "-nP", "+w", "-F0pfnDi"], limit=32 * 1024 * 1024)
     if observed.stderr or not observed.stdout.endswith(b"\0\n"):
         raise Retain("manual-holder-visibility-unknown")
-    processes = files = 0
+    pid = None
+    has_file_set = False
     held = False
     # lsof -F0 terminates fields with NUL, then each process/file set with LF.
     # Split sets first so embedded newlines in names remain ordinary filename bytes.
@@ -1628,14 +1629,16 @@ def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=Fal
                 raise Retain("manual-holder-visibility-unknown")
             fields[key] = value
         if record.startswith(b"p"):
+            if pid is not None and not has_file_set:
+                raise Retain("manual-holder-visibility-unknown")
             if set(fields) != {b"p"} or not re.fullmatch(rb"[1-9][0-9]*", fields[b"p"]):
                 raise Retain("manual-holder-visibility-unknown")
             pid = fields[b"p"]
-            processes += 1
+            has_file_set = False
             continue
-        if not processes or not record.startswith(b"f") or b"p" in fields:
+        if pid is None or not record.startswith(b"f") or b"p" in fields:
             raise Retain("manual-holder-visibility-unknown")
-        files += 1
+        has_file_set = True
         device, inode, name = fields.get(b"D"), fields.get(b"i"), fields.get(b"n", b"")
         if ((device is not None and not re.fullmatch(rb"0x[0-9a-fA-F]+", device))
                 or (inode is not None and not re.fullmatch(rb"[0-9]+", inode))):
@@ -1672,7 +1675,7 @@ def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=Fal
         held |= (device is not None and inode is not None
                  and (int(device, 16), int(inode)) in inodes)
         held |= name in paths or any(name == root or name.startswith(root + b"/") for root in roots)
-    if not processes or not files:
+    if not has_file_set:
         raise Retain("manual-holder-visibility-unknown")
     if held:
         raise Retain("pending-departure")
