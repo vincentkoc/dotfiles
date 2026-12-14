@@ -1285,6 +1285,8 @@ Commands:
                                     Recorded owner: missing checkout after a GitHub repo rename
   gwt finish --pr <URL> [--worktree <path>] [--target <branch>] [--wait-for <URL>...] [--release]
                                     Complete and sign off this owner's checkout use
+  gwt finish --pr <URL> --stack-parent <URL>... [--worktree <path>] [--target <branch>]
+                                    Sign off an exact published stack for foreground closeout
   gwt release [--worktree <path>]   Release this already-completed owner
   gwt cancel --reason <text> [--worktree <path>]
                                     End this owner's work without PR proof or removal

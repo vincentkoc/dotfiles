@@ -144,6 +144,7 @@ for test_case in "${cases[@]}"; do
   grep -Fq -- 'gwt prune --orphan-locks [--apply]' "$output"
   grep -Fq -- '--acknowledge-repository-rename <old>=<new>' "$output"
   grep -Fq -- '--preserve-ref refs/heads/<branch>' "$output"
+  grep -Fq -- '--stack-parent <URL>' "$output"
   if [[ -e "$reference_output" ]]; then
     cmp -s "$reference_output" "$output"
   else
