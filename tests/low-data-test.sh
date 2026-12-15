@@ -60,8 +60,8 @@ expect_status 0 env TEST_COST=constrained low-data status
 grep -Fq constrained "$temporary/stdout"
 expect_status 0 low-data on
 
-[[ ! -e "$root/bin/curl" ]]
-expect_status 0 curl -q file:///dev/null
+expect_status 0 curl -q --silent --show-error --write-out '%{size_download}\n' file:///dev/null
+grep -Fxq '0' "$temporary/stdout"
 
 repo="$temporary/repo"
 expect_status 0 git init -b main "$repo"
