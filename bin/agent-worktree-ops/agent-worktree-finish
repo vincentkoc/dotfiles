@@ -1802,6 +1802,9 @@ def missing_finalized_snapshot(row, until, lock_reason):
 
 def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=None, check_custody=None):
     missing = row.get("missing_worktree", False)
+    selected = getattr(args, "plan_submodule", ())
+    if selected and (missing or completed):
+        raise Retain("submodule-disposal-requires-present-manual-closeout")
     snap = (missing_finalized_snapshot(row, until, json.loads(row["identity"])["lock_reason"])
             if missing else revalidate(row))
     if snap["head"] != row["finish_head"]:
@@ -1848,8 +1851,9 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         keys = git(snap["path"], "config", "--includes", "--null", "--name-only", "--list")
         if any(key.lower().startswith("filter.") for key in keys.split("\0")):
             raise Retain("git-conversion-filter-unqualified")
+        status_paths = ("--", ".", *(":(top,literal,exclude)" + name for name in selected)) if selected else ()
         if git(snap["path"], "status", "--porcelain=v1", "-z",
-               "--untracked-files=all", "--ignore-submodules=none"):
+               "--untracked-files=all", "--ignore-submodules=none", *status_paths):
             raise Retain("dirty-or-untracked-worktree")
         ignored = {name.rstrip("/") for name in git(
             snap["path"], "ls-files", "--others", "--ignored", "--exclude-standard",
@@ -1863,6 +1867,13 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
     for proof in row["finalized_refs"].values():
         if proof["reflog"] is not None:
             preserved_oids.update(proof["reflog"]["oids"])
+    disposal = None
+    if selected:
+        _, _, head = module.index_inventory(snap, git, until, allow_empty_gitlinks=True,
+                                             preserved_oids=preserved_oids)
+        if any(head.get(name, (None,))[0] != 0o160000 for name in selected):
+            raise Retain("disposal-selection-is-not-gitlinks")
+        disposal = module.SubmoduleInventory(snap, until).inventory(selected, git)
     with admission_deadline_phase("checkout-inventory"):
         if missing:
             # Only surviving index/HEAD tuples are auditable here. Do not inspect
@@ -1876,10 +1887,15 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         else:
             contents = module.inventory(snap, git, until, discard_ignored=disposable, compact_discarded=True,
                                         allow_empty_gitlinks=True, preserved_oids=preserved_oids,
-                                        allow_committed_crlf=True)
+                                        allow_committed_crlf=True, planned_submodules=selected)
+            if disposal is not None:
+                contents["discarded_inodes"] = sorted({tuple(inode) for inode in contents["discarded_inodes"]} | {
+                    tuple(entry["identity"][:2]) for domain in ("path", "gitdir")
+                    for entry in disposal[domain].values() if not stat.S_ISLNK(entry["identity"][2])})
+                contents["discarded_inodes"] = [list(inode) for inode in contents["discarded_inodes"]]
     with admission_deadline_phase("admin-inventory"):
         admin = module.admin_inventory({**snap, "path": snap["owner"]} if missing else snap,
-                                       git, until, preserved_oids=preserved_oids)
+                                       git, until, preserved_oids=preserved_oids, discard_modules=bool(selected))
     if missing:
         index = admin.get("index")
         if (index is None or index[0][:-1] != contents["index"]
@@ -1916,15 +1932,49 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
                    module.access_boundary(snap["gitdir"], until)] if missing else [])
     if missing and sibling_absence(snap["path"], until) != snap["path_absence"]:
         raise Retain("missing-closeout-target-changed")
-    return {"snapshot": snap, "boundaries": boundaries, "contents": contents, "admin": admin,
-            "branch_reflog": refs[snap["branch"]]["reflog"], "preserved_refs": refs}
+    result = {"snapshot": snap, "boundaries": boundaries, "contents": contents, "admin": admin,
+              "branch_reflog": refs[snap["branch"]]["reflog"], "preserved_refs": refs}
+    if disposal is not None:
+        result["submodule_disposal"] = disposal
+    return result
+
+
+def submodule_plan(before, operator, generation):
+    proof = before["submodule_disposal"]
+    binding = {"schema": "gwt-submodule-disposal.v1", "before": before,
+               "operator": operator, "generation": generation}
+    digest = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def census(domain, root):
+        entries = [entry for name, entry in proof[domain].items() if name.startswith(root + "/")]
+        return {"identity": proof[domain][root]["identity"][:2],
+                "directories": sum(stat.S_ISDIR(entry["identity"][2]) for entry in entries),
+                "files": sum("sha256" in entry for entry in entries),
+                "bytes": sum(entry["identity"][6] for entry in entries if "sha256" in entry),
+                "symlinks": sum("link" in entry for entry in entries),
+                "link_bytes": sum(len(os.fsencode(entry["link"])) for entry in entries if "link" in entry)}
+
+    residue = [{"path": name, "bytes": entry["identity"][6], "sha256": entry["sha256"],
+                "identity": entry["identity"][:2]}
+               for name, entry in proof["gitdir"].items()
+               if "/lfs/incomplete/" in name and "sha256" in entry]
+    return {"checkout": "retained", "disposal_plan": True, "disposal_sha256": digest,
+            "selected": proof["selected"], "entries": proof["entries"], "bytes": proof["bytes"],
+            "roots": [{"path": name, "working": census("path", name),
+                       "admin": census("gitdir", "modules/" + name)} for name in proof["selected"]],
+            "lfs_incomplete": residue, "worktree": before["snapshot"]["path"]}
 
 
 def remove_finalized(db, row, args, *, completed=False):
     item = require_open_retirement(db, row)
-    enrolled_branch = json.loads(row["identity"])["branch"]
-    missing = not os.path.lexists(row["path"])
     stack = published_stack_dependencies(row)
+    submodules = getattr(args, "plan_submodule", ())
+    missing = not os.path.lexists(row["path"])
+    if submodules and (missing or completed):
+        raise Retain("submodule-disposal-requires-present-manual-closeout")
+    if submodules and stack:
+        raise Retain("submodule-disposal-with-published-stack-unsupported")
+    enrolled_branch = json.loads(row["identity"])["branch"]
     if (stack and not completed and not missing
             and owner_id(args) not in {owner["owner"] for owner in owner_rows(db, row["id"])}):
         raise Retain("published-stack-closeout-requires-recorded-owner")
@@ -1979,8 +2029,9 @@ def remove_finalized(db, row, args, *, completed=False):
     storage_guard()
     module = safety()
     until = time.monotonic() + 120
-    with module.maintainer_lock(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))), \
-            QualificationFetchLease(snap) as fetch_lease:
+    codex_home = os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))
+    coordination = module.observe_maintenance if submodules else module.maintainer_lock
+    with coordination(codex_home), QualificationFetchLease(snap) as fetch_lease:
         # A fetched target may retain history absent from either task branch.
         # Reuse release roots so manual closeout binds that ref to the same drift checks.
         with admission_deadline_phase("preserved-refs", before_intent="initial"):
@@ -2010,6 +2061,8 @@ def remove_finalized(db, row, args, *, completed=False):
 
         with admission_deadline_phase("admission", before_intent="initial"):
             before = admit()
+        if submodules:
+            return submodule_plan(before, owner_id(args), item["generation"])
         def observe(path, root, lock_reason=None):
             return missing_finalized_snapshot(row, until, lock_reason)
         # Finish/release must keep their merge qualification distinct from the
@@ -4581,6 +4634,7 @@ def parser():
     result.add_argument("--finalized", action="store_true")
     result.add_argument("--sudo-holder-scan", action="store_true")
     result.add_argument("--discard-ignored", action="append", default=[])
+    result.add_argument("--plan-submodule", action="append", default=[])
     result.add_argument("--preserve-ref", action="append", default=[])
     result.add_argument("--keep-local-checkpoint")
     result.add_argument("--acknowledge-device-renumbering", action="store_true")
@@ -4704,6 +4758,16 @@ def process_one(db, row, args):
 @diagnostic_phase("dispatch")
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.plan_submodule:
+        if (args.command != "remove" or not args.finalized
+                or args.keep_local_checkpoint or args.acknowledge_device_renumbering
+                or args.acknowledge_repository_rename or args.owner is not None):
+            raise Retain("submodule-disposal-needs-explicit-current-operator-finalized-remove")
+        if (len(args.plan_submodule) != len(set(args.plan_submodule)) or any(
+                not value or value.startswith("/") or any(part in ("", ".", "..", ".git")
+                for part in value.split("/")) for value in args.plan_submodule)
+                or any(a != b and b.startswith(a + "/") for a in args.plan_submodule for b in args.plan_submodule)):
+            raise Retain("submodule-plan-needs-literal-distinct-roots")
     if args.stack_parent and (args.command != "finish" or args.wait_for):
         raise Retain("stack-parent-requires-finish-without-wait-for")
     if args.inventory_json and not (args.command == "status" and args.all and args.read_only):
@@ -4916,6 +4980,13 @@ def main(argv=None):
         raise Retain("finish-requires-primary-pr-and-at-most-16-dependencies")
     if args.command == "holder-qualification":
         print(json.dumps(holder_qualification(), sort_keys=True))
+        return 0
+    if args.plan_submodule:
+        with diagnostic_phase("state-session"), read_only_ledger(args.state_dir) as db:
+            if db is None:
+                raise Retain("not-enrolled")
+            result = remove_finalized(db, get_row(db, args.worktree), args)
+        print(json.dumps([result], sort_keys=True))
         return 0
 
     allowed = None

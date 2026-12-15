@@ -911,6 +911,26 @@ removal. The normal dirty-tree check still applies: missing non-sparse gitlinks
 reported as deletions by Git are not eligible. Automatic inventories continue
 to reject gitlinks.
 
+To inspect private submodule clones before closing a finalized worktree, select
+each clone by its literal tracked gitlink path:
+
+```sh
+gwt rm /absolute/task/path --finalized \
+  --plan-submodule vendor/first --plan-submodule vendor/second
+```
+
+The command returns a read-only inventory and retains the checkout. It reports
+working and Git admin entry counts, byte totals, incomplete LFS transfers, and a
+`disposal_sha256` for comparing plans. The digest covers the observed source,
+metadata, symlink text, retained refs, operator and enrollment generation.
+A new plan reflects changes observed since the previous scan.
+
+Planning requires a present, enrolled worktree and private clones whose
+tracked gitlinks, admin pointers and working directories agree. The selected
+clones must cover the worktree’s `modules` admin subtree. Shared object stores,
+nested repositories, protected agent history and open holders block planning.
+Published-stack closeout uses its own admission workflow.
+
 Manual closeout filters one bounded native `lsof` scan to checkout/admin paths
 and file identities, with the operator's explicit finalized-task declaration.
 An exit-zero scan is not sufficient: error or unrecognized descriptors, missing
