@@ -1,8 +1,8 @@
 #!/bin/bash
 set -u
 
-mode_file="${XDG_CONFIG_HOME:-$HOME/.config}/low-data/mode"
-detector="$HOME/.local/libexec/low-data/network-cost"
+mode_file="${XDG_CONFIG_HOME:-${HOME:-}/.config}/low-data/mode"
+detector="${HOME:-}/.local/libexec/low-data/network-cost"
 mode=auto
 reason=
 
@@ -21,6 +21,10 @@ read_mode() {
 }
 
 is_active() {
+  if [[ -z "${HOME:-}" ]]; then
+    reason="home unavailable"
+    return 0
+  fi
   # Publishing the bin directory must not enroll another machine. Either local
   # enrollment path, including a dangling link, retains the fail-closed policy.
   if [[ ! -e "$mode_file" && ! -L "$mode_file" &&
@@ -58,6 +62,7 @@ is_active() {
 case "${1:-status}" in
   on|off|auto)
     [[ $# == 1 ]] || exit 2
+    [[ -n "${HOME:-}" ]] || { printf 'low-data: home unavailable; cannot set mode\n' >&2; exit 1; }
     mkdir -p "${mode_file%/*}" || exit 1
     (umask 077; printf '%s\n' "$1" > "$mode_file") || exit 1
     exec "$0" status
