@@ -132,6 +132,21 @@ every owner is completed or cancelled at that HEAD, the literal
 registration without PR or release proof; it rechecks the remote, owners and
 pins. Unpushed commits, an appeared directory or a changed registration refuse.
 
+For an already absent enrolled checkout, manual finalized admission accepts
+matching index/HEAD gitlink tuples without inspecting paths in the owning
+checkout or resolving the gitlink commits. The surviving admin inventory must
+still contain no `modules` entry. The receipt describes the working tree as
+already absent and unaudited; it does not establish that missing submodule
+contents were clean or preserved. Recovery and local-only checkpoint custody
+keep their existing gitlink restrictions.
+
+Manual closeout of an absent checkout requires safe, non-writable ancestry for
+its surviving parent, which may be owner-owned and traversable (`0755`). Sticky
+ancestry still needs a private component. The surviving admin directory
+keeps its private-boundary requirement. Both boundary proofs, target absence and
+holder checks are repeated before removal. Foreground completion, automatic
+removal and recovery retain their existing private-boundary requirements.
+
 For a missing, local-only checkpoint with one recorded owner, retain the
 enrolled branch instead of publishing an obsolete commit. The original owner
 can explicitly run `gwt cancel --worktree /absolute/task/path --reason <reason>

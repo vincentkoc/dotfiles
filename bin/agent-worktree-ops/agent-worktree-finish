@@ -1876,7 +1876,11 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         disposal = module.SubmoduleDisposal(snap, until).inventory(selected, git)
     with admission_deadline_phase("checkout-inventory"):
         if missing:
+            # Only surviving index/HEAD tuples are auditable here. Do not inspect
+            # gitlink paths through the substituted owner checkout; the admin
+            # inventory below still rejects any surviving modules entry.
             proof, _, _ = module.index_inventory({**snap, "path": snap["owner"]}, git, until,
+                                                 allow_empty_gitlinks=not completed,
                                                  preserved_oids=preserved_oids, revision=snap["head"])
             contents = {**proof, "entries": {}, "dependency": None, "missing_worktree": True,
                         "discarded_inodes": [snap["path_id"]]}
@@ -1893,6 +1897,10 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         admin = module.admin_inventory({**snap, "path": snap["owner"]} if missing else snap,
                                        git, until, preserved_oids=preserved_oids, discard_modules=bool(selected))
     if missing:
+        index = admin.get("index")
+        if (index is None or index[0][:-1] != contents["index"]
+                or index[1] != contents["index_sha256"]):
+            raise Retain("missing-closeout-index-changed")
         preserve_release_recovery({**snap, "path": snap["owner"]}, sorted({oid for value in admin.values()
                                                if len(value) == 3 for oid in value[2]}),
                                   preserved_oids, until)
@@ -1919,7 +1927,8 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
     for name, proof in contents.get("gitlinks", {}).items():
         if module.empty_gitlink(snap, name, until) != proof:
             raise Retain("gitlink-state-changed")
-    boundaries = ([module.access_boundary(snap["path_absence"]["parent"], until),
+    boundaries = ([module.access_boundary(snap["path_absence"]["parent"], until,
+                                          require_private=completed),
                    module.access_boundary(snap["gitdir"], until)] if missing else [])
     if missing and sibling_absence(snap["path"], until) != snap["path_absence"]:
         raise Retain("missing-closeout-target-changed")

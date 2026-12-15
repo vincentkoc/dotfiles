@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
@@ -35,6 +36,23 @@ class ReaderTests(unittest.TestCase):
     def tearDown(self):
         NATIVE.DEADLINE = float("inf")
         self.temp.cleanup()
+
+    def test_index_inventory_reads_exact_recorded_tree(self):
+        revision = "a" * 40
+        linked_commit = "b" * 40
+        until = time.monotonic() + 1
+        snap = {"path": self.root / "owner", "gitdir": self.root / "admin"}
+        entry = (0o160000, linked_commit)
+        git = mock.Mock(return_value=f"160000 commit {linked_commit}\tmodule\0")
+        with mock.patch.object(NATIVE, "read_file", return_value=(b"index", (1, 2))), \
+                mock.patch.object(NATIVE, "index_entries", return_value=({"module": entry}, None)):
+            _, _, tree = NATIVE.index_inventory(
+                snap, git, until, allow_empty_gitlinks=True, revision=revision)
+
+        self.assertEqual(tree, {"module": entry})
+        git.assert_called_once_with(
+            snap["path"], "--no-replace-objects", "ls-tree", "-rz", "--full-tree", revision,
+            deadline=until, capture_limit=32 * 1024 * 1024)
 
     def test_oversized_leaf_is_rejected_before_open(self):
         with mock.patch.object(NATIVE.os, "open") as opened:
@@ -653,6 +671,65 @@ class RegionCursorTests(unittest.TestCase):
                             list(references)
                     else:
                         self.assertEqual([label for label, _ in references], ["cwd", "root"])
+
+
+class AccessBoundaryTests(unittest.TestCase):
+    def inspect(self, *, changes=None, linked=False, acl_error=False, **options):
+        path = Path("/gwt-fixture/parent")
+        facts = {
+            str(current): types.SimpleNamespace(
+                st_dev=1, st_ino=index + 1, st_mode=stat.S_IFDIR | 0o755,
+                st_uid=0 if str(current) == "/" else os.getuid(),
+                st_gid=0, st_flags=index)
+            for index, current in enumerate(reversed((path, *path.parents)))
+        }
+        for name, values in (changes or {}).items():
+            for key, value in values.items():
+                setattr(facts[name], key, value)
+        with mock.patch.object(Path, "resolve", return_value=Path("/elsewhere") if linked else path), \
+                mock.patch.object(Path, "lstat", autospec=True, side_effect=lambda current: facts[str(current)]), \
+                mock.patch.object(NATIVE, "non_granting_acl", side_effect=(
+                    NATIVE.Retain("native-acl-grants-or-unknown") if acl_error else None),
+                    return_value="acl-proof"):
+            return NATIVE.access_boundary(path, time.monotonic() + 3, **options)
+
+    def test_traversable_namespace_binds_metadata_but_default_requires_privacy(self):
+        proof = self.inspect(require_private=False)
+        self.assertEqual([row[0] for row in proof], ["/", "/gwt-fixture", "/gwt-fixture/parent"])
+        self.assertEqual([row[1][2] for row in proof], [stat.S_IFDIR | 0o755] * 3)
+        self.assertEqual([row[1][-1] for row in proof], [0, 1, 2])
+        self.assertEqual([row[2] for row in proof], ["acl-proof"] * 3)
+        with self.assertRaisesRegex(NATIVE.Retain, "owner-private-access-boundary-required"):
+            self.inspect()
+
+    def test_private_content_boundary_remains_admitted(self):
+        self.assertTrue(self.inspect(changes={
+            "/gwt-fixture/parent": {"st_mode": stat.S_IFDIR | 0o700}}))
+
+    def test_namespace_rejects_writable_foreign_and_nondirectory_ancestry(self):
+        for values in ({"st_mode": stat.S_IFDIR | 0o777},
+                       {"st_mode": stat.S_IFDIR | 0o775},
+                       {"st_uid": os.getuid() + 1},
+                       {"st_mode": stat.S_IFREG | 0o755}):
+            with self.subTest(values=values):
+                with self.assertRaisesRegex(NATIVE.Retain, "access-boundary-writable"):
+                    self.inspect(changes={"/gwt-fixture": values}, require_private=False)
+
+    def test_sticky_ancestry_still_requires_a_private_component(self):
+        for mode in (0o1777, 0o1755):
+            changes = {"/": {"st_mode": stat.S_IFDIR | mode}}
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(NATIVE.Retain, "owner-private-access-boundary-required"):
+                    self.inspect(changes=changes, require_private=False)
+                changes["/gwt-fixture/parent"] = {"st_mode": stat.S_IFDIR | 0o700}
+                self.assertTrue(self.inspect(changes=changes, require_private=False))
+
+    def test_namespace_rejects_linked_path_and_granting_acl(self):
+        for options, reason in (({"linked": True}, "access-boundary-linked"),
+                                ({"acl_error": True}, "native-acl-grants-or-unknown")):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(NATIVE.Retain, reason):
+                    self.inspect(require_private=False, **options)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Darwin ACL fixture")
