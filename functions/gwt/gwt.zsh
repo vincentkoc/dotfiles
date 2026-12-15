@@ -1275,10 +1275,8 @@ Commands:
   gwt rm <branch|name|path> [--force] Remove a worktree safely
   gwt rm <absolute-path> --finalized [--discard-ignored <relative-root> ...] [--sudo-holder-scan]
                                     Manually close one finalized managed task
-  gwt rm <absolute-path> --finalized --discard-submodule <relative-gitlink> ...
-                                    Plan exact private-clone disposal without mutation
-  gwt rm <absolute-path> --finalized --discard-submodule <relative-gitlink> ... --disposal-sha256 <sha256>
-                                    Apply the reviewed disposal preimage and close the task
+  gwt rm <absolute-path> --finalized --plan-submodule <relative-gitlink> ...
+                                    Inspect selected private clones and retain the checkout
   gwt rm <absolute-path> --finalized [--preserve-ref refs/heads/<branch> ...]
                                     Bind additional local recovery branches
   gwt rm <absolute-path> --finalized --keep-local-checkpoint refs/heads/<branch>
@@ -1930,6 +1928,7 @@ gwt() {
             local target=""
             local force_remove=false
             local finalized_remove=false
+            local plan_submodules=false
             local sudo_holder_scan=false
             local -a discard_args
             local arg target_path main_worktree repo_root current_path worktree_status
@@ -1950,7 +1949,8 @@ gwt() {
                         discard_args+=(--acknowledge-repository-rename "$2")
                         shift
                         ;;
-                    --discard-ignored|--preserve-ref|--keep-local-checkpoint|--discard-submodule|--disposal-sha256)
+                    --discard-ignored|--preserve-ref|--keep-local-checkpoint|--plan-submodule)
+                        [[ "$1" != --plan-submodule ]] || plan_submodules=true
                         [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || return 1
                         discard_args+=("$1" "$2")
                         shift
@@ -2021,7 +2021,7 @@ gwt() {
             if $finalized_remove; then
                 $sudo_holder_scan && discard_args+=(--sudo-holder-scan)
                 _gwt_finish_tool remove --worktree "$target_path" --finalized "${discard_args[@]}" || return
-                _gwt_tmux_sync_context
+                $plan_submodules || _gwt_tmux_sync_context
                 return 0
             fi
 

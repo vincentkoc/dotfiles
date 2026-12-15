@@ -598,16 +598,12 @@ def empty_gitlink(snap, name, until):
         return result
 
 
-class SubmoduleDisposal:
-    """One byte-bound representation for explicitly discarded private clones."""
+class SubmoduleInventory:
+    """Inventory the working and administrative contents of selected private clones."""
 
     def __init__(self, snap, until):
         self.snap, self.until = snap, until
         self.count = self.bytes = 0
-
-    @staticmethod
-    def stable(identity):
-        return identity[:5] + identity[9:]
 
     @staticmethod
     def endpoint(base, value, expected):
@@ -617,7 +613,7 @@ class SubmoduleDisposal:
         except (OSError, RuntimeError):
             return False
 
-    def leaf(self, parent, name, path, details, *, admin, pinned=None):
+    def leaf(self, parent, name, path, details, *, admin):
         tick(self.until)
         identity = list(file_identity(details))
         if getattr(details, "st_flags", 0):
@@ -629,8 +625,6 @@ class SubmoduleDisposal:
             if details.st_nlink != 1 or details.st_size > SOURCE_LIMIT - self.bytes:
                 raise Retain("disposal-shared-file-or-byte-limit")
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            if pinned is not None:
-                pinned.callback(os.close, fd)
             try:
                 digest, size = hashlib.sha256(), 0
                 if list(file_identity(os.fstat(fd))) != identity:
@@ -649,8 +643,7 @@ class SubmoduleDisposal:
                 result["sha256"] = digest.hexdigest()
                 self.bytes += size
             finally:
-                if pinned is None:
-                    os.close(fd)
+                os.close(fd)
         elif stat.S_ISLNK(details.st_mode) and not admin:
             result["link"] = os.readlink(name, dir_fd=parent)
         elif not stat.S_ISDIR(details.st_mode):
@@ -779,133 +772,6 @@ class SubmoduleDisposal:
         proof["entries"], proof["bytes"] = self.count, self.bytes
         return proof
 
-    def replay(self, proof, progress):
-        """Unlink only inventoried names through pinned no-follow descriptors."""
-        deleted = 0
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-        def tree(domain, relative, keep):
-            nonlocal deleted
-            base = Path(self.snap[domain])
-            rows = proof[domain]
-            access_boundary(base / relative, self.until)
-            children = {}
-            for name in rows:
-                children.setdefault(str(Path(name).parent), []).append(Path(name).name)
-            with contextlib.ExitStack() as cleanup:
-                fd = os.open(base, flags)
-                cleanup.callback(os.close, fd)
-                chain = [(None, str(base), fd, proof["anchors"][domain][""])]
-
-                def anchors():
-                    if base.resolve(strict=True) != base:
-                        raise Retain("disposal-parent-replaced")
-                    for parent, name, descriptor, expected in chain:
-                        if (self.stable(list(file_identity(os.fstat(descriptor)))) != self.stable(expected)
-                                or self.stable(list(file_identity(os.stat(name, dir_fd=parent, follow_symlinks=False))))
-                                != self.stable(expected)):
-                            raise Retain("disposal-parent-replaced")
-                        if directory_mount_id(descriptor, self.until) != proof["mounts"][domain]:
-                            raise Retain("disposal-nested-mount")
-
-                parts = relative.split("/")
-                for index, name in enumerate(parts):
-                    rel = "/".join(parts[:index + 1])
-                    expected = rows[rel]["identity"] if rel in rows else proof["anchors"][domain][rel]
-                    child = os.open(name, flags, dir_fd=fd)
-                    cleanup.callback(os.close, child)
-                    chain.append((fd, name, child, expected))
-                    fd = child
-                anchors()
-
-                def remove_children(descriptor, rel):
-                    nonlocal deleted
-                    anchors()
-                    if disposable_metadata(base / rel, self.until) != rows[rel]["metadata"]:
-                        raise Retain("disposal-directory-metadata-changed")
-                    planned = sorted(children.get(rel, []))
-                    if sorted(os.listdir(descriptor)) != planned:
-                        raise Retain("disposal-directory-population-changed")
-                    for name in planned:
-                        tick(self.until)
-                        path = rel + "/" + name
-                        expected = rows[path]
-                        details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                        if stat.S_ISDIR(expected["identity"][2]):
-                            if list(file_identity(details)) != expected["identity"]:
-                                raise Retain("disposal-entry-changed")
-                            child = os.open(name, flags, dir_fd=descriptor)
-                            chain.append((descriptor, name, child, expected["identity"]))
-                            try:
-                                remove_children(child, path)
-                                anchors()
-                            finally:
-                                chain.pop()
-                                os.close(child)
-                            if disposable_metadata(base / path, self.until) != expected["metadata"]:
-                                raise Retain("disposal-directory-metadata-changed")
-                            os.rmdir(name, dir_fd=descriptor)
-                        else:
-                            with contextlib.ExitStack() as pinned:
-                                if self.leaf(descriptor, name, base / path, details,
-                                             admin=domain == "gitdir", pinned=pinned) != expected:
-                                    raise Retain("disposal-entry-changed")
-                                anchors()
-                                if list(file_identity(os.stat(name, dir_fd=descriptor, follow_symlinks=False))) != expected["identity"]:
-                                    raise Retain("disposal-entry-changed")
-                                if "link" in expected and os.readlink(name, dir_fd=descriptor) != expected["link"]:
-                                    raise Retain("disposal-entry-changed")
-                                os.unlink(name, dir_fd=descriptor)
-                        deleted += 1
-                    anchors()
-                    if os.listdir(descriptor):
-                        raise Retain("disposal-directory-population-changed")
-                    if disposable_metadata(base / rel, self.until) != rows[rel]["metadata"]:
-                        raise Retain("disposal-directory-metadata-changed")
-
-                remove_children(fd, relative)
-                if not keep:
-                    parent, name, _, _ = chain[-1]
-                    anchors()
-                    if disposable_metadata(base / relative, self.until) != rows[relative]["metadata"]:
-                        raise Retain("disposal-directory-metadata-changed")
-                    os.rmdir(name, dir_fd=parent)
-                    deleted += 1
-            progress(relative, deleted)
-
-        for name in proof["selected"]:
-            progress(name, deleted)
-            tree("path", name, True)
-        progress("modules", deleted)
-        tree("gitdir", "modules", False)
-        return deleted
-
-    def compare_survivors(self, before, after):
-        original, current = json.loads(json.dumps(before)), json.loads(json.dumps(after))
-        proof = original.pop("submodule_disposal")
-        if [access_boundary(self.snap[domain], self.until) for domain in ("path", "gitdir")] != proof["root_boundaries"]:
-            raise Retain("disposal-surviving-boundary-changed")
-        disposed_inodes = {tuple(row["identity"][:2]) for domain in ("path", "gitdir")
-                           for row in proof[domain].values()}
-        original["contents"]["discarded_inodes"] = [inode for inode in original["contents"]["discarded_inodes"]
-                                                     if tuple(inode) not in disposed_inodes]
-        for name in proof["selected"]:
-            for value in (original, current):
-                row = value["contents"]["entries"].get(name)
-                if row is None:
-                    raise Retain("disposal-gitlink-root-missing")
-                value["contents"]["entries"][name] = self.stable(row)
-            link = current["contents"].get("gitlinks", {}).pop(name, None)
-            if link is None or link["state"] != "empty":
-                raise Retain("disposal-gitlink-not-empty")
-        if not current["contents"].get("gitlinks"):
-            current["contents"].pop("gitlinks", None)
-        original["admin"].pop("modules")
-        for value in (original, current):
-            value["admin"][""][0] = self.stable(value["admin"][""][0])
-        if original != current:
-            raise Retain("disposal-surviving-proof-changed")
-
 
 def index_inventory(snap, git, until, *, allow_empty_gitlinks=False, preserved_oids=None,
                     revision="HEAD"):
@@ -929,14 +795,14 @@ def index_inventory(snap, git, until, *, allow_empty_gitlinks=False, preserved_o
 
 def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
               allow_empty_gitlinks=False, preserved_oids=None, logical_index=False,
-              allow_committed_crlf=False, discard_submodules=()):
+              allow_committed_crlf=False, planned_submodules=()):
     index_proof, entries, head = index_inventory(snap, git, until,
                                          allow_empty_gitlinks=allow_empty_gitlinks,
                                          preserved_oids=preserved_oids)
     if any(name == root or name.startswith(root + "/") for name in head for root in discard_ignored):
         raise Retain("discarded-artifact-overlaps-tracked-source")
     gitlinks = {name for name, entry in head.items() if entry[0] == 0o160000}
-    selected = set(discard_submodules)
+    selected = set(planned_submodules)
     if not selected <= gitlinks:
         raise Retain("disposal-selection-is-not-gitlinks")
     if gitlinks and not selected:
@@ -1583,16 +1449,36 @@ def _admin_inventory(snap, git, until, *, preserved_oids, retained, discard_modu
     return rows
 
 
+def maintainer_lock_path(parent):
+    s = parent.lstat()
+    if (not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o022
+            or str(parent.resolve()) != str(parent)):
+        raise Retain("maintainer-coordination-path-unsafe")
+    return parent / "agent-worktree-maintain.lock"
+
+
+@contextlib.contextmanager
+def observe_maintenance(codex_home):
+    parent = Path(codex_home) / "locks"
+
+    def check():
+        try:
+            maintainer_lock_path(parent).lstat()
+        except FileNotFoundError:
+            return
+        raise Retain("maintainer-lock-present")
+
+    check()
+    yield
+    check()
+
+
 @contextlib.contextmanager
 def maintainer_lock(codex_home):
     parent = Path(codex_home) / "locks"
     if not parent.exists():
         parent.mkdir(mode=0o700)
-    s = parent.lstat()
-    if (not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o022
-            or str(parent.resolve()) != str(parent)):
-        raise Retain("maintainer-coordination-path-unsafe")
-    lock = parent / "agent-worktree-maintain.lock"
+    lock = maintainer_lock_path(parent)
     try:
         lock.mkdir(mode=0o700)
     except FileExistsError as error:

@@ -6961,43 +6961,39 @@ class PublishedStackDisposalBoundaryTests(unittest.TestCase):
             },
         }]
         for cancelled in (False, True):
-            for digest in (None, "d" * 64):
-                with self.subTest(cancelled=cancelled, apply=digest is not None):
-                    row = {"id": "fixture", "path": "/fixture/task", "finish_head": head,
-                           "primary_pr": "https://github.com/example/repo/pull/1",
-                           "target": "stack/parent", "state": "cancelled" if cancelled else "finished",
-                           "identity": json.dumps({"branch": "refs/heads/feature", "repo": "example/repo"}),
-                           "dependencies": json.dumps(dependencies)}
-                    before = dict(row)
-                    db = mock.Mock()
-                    options = ["remove", "--finalized", "--worktree", row["path"],
-                               "--discard-submodule", "vendor/fixture"]
-                    if digest is not None:
-                        options.extend(("--disposal-sha256", digest))
-                    args = FINISH.parser().parse_args(options)
-                    self.assertEqual(FINISH.published_stack_dependencies(row), dependencies)
-                    with contextlib.ExitStack() as patches:
-                        retirement = patches.enter_context(mock.patch.object(
-                            FINISH, "require_open_retirement", return_value={"generation": 0}))
-                        patches.enter_context(mock.patch.object(FINISH.os.path, "lexists", return_value=True))
-                        terminal = patches.enter_context(mock.patch.object(
-                            FINISH, "terminal_cancellation_head", return_value=head if cancelled else None))
-                        forbidden = [patches.enter_context(mock.patch.object(FINISH, name)) for name in (
-                            "owner_rows", "revalidate", "missing_identity_source", "storage_guard",
-                            "finalized_admission", "manual_holders", "verify_published_stack", "remove_with_intent",
-                        )]
-                        replay = patches.enter_context(mock.patch.object(FINISH.safety().SubmoduleDisposal, "replay"))
-                        with self.assertRaisesRegex(
-                                FINISH.Retain, "^submodule-disposal-with-published-stack-unsupported$"):
-                            FINISH.remove_finalized(db, row, args)
-                        retirement.assert_called_once_with(db, row)
-                        for operation in (terminal, replay, *forbidden):
-                            operation.assert_not_called()
-                    self.assertEqual(row, before)
-                    self.assertEqual(db.mock_calls, [])
+            with self.subTest(cancelled=cancelled):
+                row = {"id": "fixture", "path": "/fixture/task", "finish_head": head,
+                       "primary_pr": "https://github.com/example/repo/pull/1",
+                       "target": "stack/parent", "state": "cancelled" if cancelled else "finished",
+                       "identity": json.dumps({"branch": "refs/heads/feature", "repo": "example/repo"}),
+                       "dependencies": json.dumps(dependencies)}
+                before = dict(row)
+                db = mock.Mock()
+                options = ["remove", "--finalized", "--worktree", row["path"],
+                           "--plan-submodule", "vendor/fixture"]
+                args = FINISH.parser().parse_args(options)
+                self.assertEqual(FINISH.published_stack_dependencies(row), dependencies)
+                with contextlib.ExitStack() as patches:
+                    retirement = patches.enter_context(mock.patch.object(
+                        FINISH, "require_open_retirement", return_value={"generation": 0}))
+                    patches.enter_context(mock.patch.object(FINISH.os.path, "lexists", return_value=True))
+                    terminal = patches.enter_context(mock.patch.object(
+                        FINISH, "terminal_cancellation_head", return_value=head if cancelled else None))
+                    forbidden = [patches.enter_context(mock.patch.object(FINISH, name)) for name in (
+                        "owner_rows", "revalidate", "missing_identity_source", "storage_guard",
+                        "finalized_admission", "manual_holders", "verify_published_stack", "remove_with_intent",
+                    )]
+                    with self.assertRaisesRegex(
+                            FINISH.Retain, "^submodule-disposal-with-published-stack-unsupported$"):
+                        FINISH.remove_finalized(db, row, args)
+                    retirement.assert_called_once_with(db, row)
+                    for operation in (terminal, *forbidden):
+                        operation.assert_not_called()
+                self.assertEqual(row, before)
+                self.assertEqual(db.mock_calls, [])
 
 
-class SubmoduleDisposalTests(unittest.TestCase):
+class SubmodulePlanTests(unittest.TestCase):
     proof = LifecycleTests.proof
     call = LifecycleTests.call
     tearDown = ReleaseTests.tearDown
@@ -7027,17 +7023,15 @@ class SubmoduleDisposalTests(unittest.TestCase):
         self.original_config = (self.repo / ".git/config").read_bytes()
         self.original_lock = (self.admin / "locked").read_bytes()
 
-    def dispose(self, digest=None, names=None, holder=None):
+    def request_plan(self, names=None, holder=None):
         args = ["--finalized"]
         for name in self.names if names is None else names:
-            args.extend(("--discard-submodule", name))
-        if digest is not None:
-            args.extend(("--disposal-sha256", digest))
+            args.extend(("--plan-submodule", name))
         with mock.patch.object(FINISH, "manual_holders", side_effect=holder):
             return self.call("remove", *args)
 
     def plan(self):
-        code, result = self.dispose()
+        code, result = self.request_plan()
         self.assertEqual(code, 0)
         self.assertTrue(result[0]["disposal_plan"])
         return result[0]
@@ -7048,7 +7042,7 @@ class SubmoduleDisposalTests(unittest.TestCase):
         self.assertEqual((self.repo / ".git/config").read_bytes(), self.original_config)
         self.assertEqual((self.donor / "source").read_text(), "retained donor\n")
 
-    def test_reviewed_private_clones_are_disposed_before_one_nonforce_removal(self):
+    def test_plan_preserves_checkout_refs_and_ledger(self):
         before = (self.state / "lifecycle.sqlite").read_bytes()
         plan = self.plan()
         self.assertEqual((self.state / "lifecycle.sqlite").read_bytes(), before)
@@ -7056,49 +7050,73 @@ class SubmoduleDisposalTests(unittest.TestCase):
         self.assertEqual(len(plan["lfs_incomplete"]), 1)
         self.assertEqual(plan["lfs_incomplete"][0]["bytes"], len(b"incomplete transfer bytes"))
         self.assert_intact()
-        native = FINISH.safety().supervise
-        removals = []
-
-        def observe(command, **kwargs):
-            if "worktree" in command and "remove" in command:
-                removals.append(command)
-                self.assertFalse((self.admin / "modules").exists())
-                for name in self.names:
-                    self.assertEqual(list((self.wt / name).iterdir()), [])
-            return native(command, **kwargs)
-
-        with mock.patch.object(FINISH.safety(), "supervise", side_effect=observe):
-            code, result = self.dispose(plan["disposal_sha256"])
-        self.assertEqual(code, 0, result)
-        self.assertEqual(result[0]["checkout"], "removed")
-        self.assertEqual(len(removals), 1)
-        self.assertNotIn("--force", removals[0])
-        self.assertFalse(self.wt.exists())
-        self.assertFalse(self.admin.exists())
+        self.assertEqual(self.plan()["disposal_sha256"], plan["disposal_sha256"])
         self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
         self.assertTrue(self.legacy.exists())
-        self.assertEqual((self.repo / ".git/config").read_bytes(), self.original_config)
-        self.assertEqual((self.donor / "source").read_text(), "retained donor\n")
+        self.assertEqual(self.fragments.joinpath("transfer").read_bytes(), b"incomplete transfer bytes")
 
-    def test_default_removal_and_wrong_digest_preserve_clones(self):
-        with mock.patch.object(FINISH, "manual_holders"):
-            with self.assertRaisesRegex(FINISH.Retain, "dirty-or-untracked-worktree"):
-                self.call("remove", "--finalized")
-        with self.assertRaisesRegex(FINISH.Retain, "submodule-disposal-preimage-changed"):
-            self.dispose("0" * 64)
+    def test_apply_is_rejected_before_writable_dispatch(self):
+        digest = self.plan()["disposal_sha256"]
+        with mock.patch.object(FINISH, "ledger") as writable, mock.patch.object(FINISH, "remove_with_intent") as removal:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.call("remove", "--finalized", "--plan-submodule", self.names[0], "--disposal-sha256", digest)
+            with self.assertRaises(FINISH.Retain):
+                self.call("remove", "--finalized", "--plan-submodule", self.names[0], "--apply")
+            writable.assert_not_called()
+            removal.assert_not_called()
+        with mock.patch.object(FINISH, "manual_holders"), self.assertRaisesRegex(FINISH.Retain, "dirty-or-untracked-worktree"):
+            self.call("remove", "--finalized")
         self.assert_intact()
 
-    def test_byte_drift_after_review_requires_new_plan(self):
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("lsof"), "requires native macOS holder scan")
+    def test_wrapper_plans_only_and_checks_working_and_admin_holders(self):
+        env = dict(os.environ, DOTFILES_WORKTREES_ROOT=str(self.root),
+                   DOTFILES_GWT_FINISH_STATE=str(self.state), TMUX="fixture")
+        script = 'source "$1"; cd "$2"; shift 2; _gwt_tmux_sync_context() { exit 73; }; gwt "$@"'
+        command = ["zsh", "-f", "-c", script, "fixture",
+                   str(ROOT / "functions/gwt/gwt.zsh"), str(self.repo), "rm", str(self.wt), "--finalized"]
+        selectors = [arg for name in self.names for arg in ("--plan-submodule", name)]
+        before = (self.state / "lifecycle.sqlite").read_bytes()
+
+        def invoke(*args):
+            return subprocess.run([*command, *args], env=env, capture_output=True, text=True, timeout=45)
+
+        locks = self.home / ".codex/locks"
+        self.assertFalse(locks.exists())
+        for path in (self.residue, self.fragments / "transfer"):
+            with self.subTest(file=path.name), path.open("rb"):
+                result = invoke(*selectors)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("pending-departure", result.stderr + result.stdout)
+        result = invoke(*selectors)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)[0]
+        self.assertEqual((plan["checkout"], plan["selected"]), ("retained", list(self.names)))
+        for flags in (selectors + ["--disposal-sha256", plan["disposal_sha256"]],
+                      ["--discard-submodule", self.names[0], "--disposal-sha256", plan["disposal_sha256"]]):
+            rejected = invoke(*flags)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("unknown removal option", rejected.stderr)
+        self.assertEqual((self.state / "lifecycle.sqlite").read_bytes(), before)
+        self.assertFalse(locks.exists())
+        locks.mkdir(mode=0o700)
+        (locks / "agent-worktree-maintain.lock").mkdir(mode=0o700)
+        busy = invoke(*selectors)
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("maintainer-lock-present", busy.stderr + busy.stdout)
+        self.assertEqual(list((locks / "agent-worktree-maintain.lock").iterdir()), [])
+        self.assert_intact()
+
+    def test_clone_byte_change_updates_plan_digest(self):
         digest = self.plan()["disposal_sha256"]
         self.residue.write_bytes(b"new local bytes must be reviewed\n")
-        with self.assertRaisesRegex(FINISH.Retain, "submodule-disposal-preimage-changed"):
-            self.dispose(digest)
+        self.assertNotEqual(self.plan()["disposal_sha256"], digest)
         self.assert_intact()
 
     def test_unselected_admin_shared_objects_and_history_are_not_disposable(self):
         (self.wt / self.names[1] / "external-link").unlink()
         with self.assertRaisesRegex(FINISH.Retain, "disposal-unselected-modules-state"):
-            self.dispose(names=self.names[:1])
+            self.request_plan(names=self.names[:1])
         alternate = self.admin / "modules" / self.names[0] / "objects/info/alternates"
         alternate.parent.mkdir(exist_ok=True)
         alternate.write_text(str(self.donor / ".git/objects") + "\n")
@@ -7143,7 +7161,7 @@ class SubmoduleDisposalTests(unittest.TestCase):
             raise FINISH.Retain("pending-departure")
 
         with self.assertRaisesRegex(FINISH.Retain, "pending-departure"):
-            self.dispose(holder=holder)
+            self.request_plan(holder=holder)
         (self.wt / "file").write_text("unreviewed outer source\n")
         with self.assertRaisesRegex(FINISH.Retain, "dirty-or-untracked-worktree"):
             self.plan()
@@ -7180,9 +7198,9 @@ class SubmoduleDisposalTests(unittest.TestCase):
 
     def test_automatic_and_missing_paths_cannot_use_disposal(self):
         with self.assertRaisesRegex(FINISH.Retain, "submodule-disposal-needs-explicit"):
-            self.call("finish", "--pr", self.url, "--discard-submodule", self.names[0])
+            self.call("finish", "--pr", self.url, "--plan-submodule", self.names[0])
         with self.assertRaisesRegex(FINISH.Retain, "submodule-disposal-requires-present-manual-closeout"):
-            FINISH.finalized_admission(None, {}, types.SimpleNamespace(discard_submodule=self.names),
+            FINISH.finalized_admission(None, {}, types.SimpleNamespace(plan_submodule=self.names),
                                        time.monotonic() + 5, completed=True)
         shutil.rmtree(self.wt)
         with self.assertRaisesRegex(FINISH.Retain, "submodule-disposal-requires-present"):
@@ -7213,7 +7231,8 @@ class SubmoduleDisposalTests(unittest.TestCase):
     def test_unselected_skipped_missing_gitlink_keeps_existing_admission(self):
         self.unselected_gitlink(skipped=True)
         plan = self.plan()
-        self.assertEqual(self.dispose(plan["disposal_sha256"])[1][0]["checkout"], "removed")
+        self.assertEqual(plan["selected"], sorted(self.names))
+        self.assert_intact()
 
     def test_selected_gitlink_exclusion_is_literal(self):
         name = "vendor/literal[one]*?"
@@ -7222,11 +7241,13 @@ class SubmoduleDisposalTests(unittest.TestCase):
         self.head = git(self.wt, "rev-parse", "HEAD")
         self.names = (*self.names, name)
         (self.wt / name / "local-data").write_text("explicitly selected\n")
+        self.original_config = (self.repo / ".git/config").read_bytes()
         plan = self.plan()
-        self.assertEqual(self.dispose(plan["disposal_sha256"])[1][0]["checkout"], "removed")
+        self.assertEqual(plan["selected"], sorted(self.names))
+        self.assert_intact()
 
     def test_disposal_flags_and_nested_mounts_refuse_before_intent(self):
-        leaf = FINISH.safety().SubmoduleDisposal.leaf
+        leaf = FINISH.safety().SubmoduleInventory.leaf
         for target in (self.residue, self.wt / self.names[0]):
             def flagged(instance, parent, name, path, details, **kwargs):
                 if path == target:
@@ -7235,7 +7256,7 @@ class SubmoduleDisposalTests(unittest.TestCase):
                         "st_mtime_ns", "st_ctime_ns")}, st_flags=2)
                 return leaf(instance, parent, name, path, details, **kwargs)
             with self.subTest(target=target.name), \
-                    mock.patch.object(FINISH.safety().SubmoduleDisposal, "leaf", flagged):
+                    mock.patch.object(FINISH.safety().SubmoduleInventory, "leaf", flagged):
                 with self.assertRaisesRegex(FINISH.Retain, "disposal-file-flags-present"):
                     self.plan()
         root_inode = (self.wt / self.names[0]).stat().st_ino
@@ -7259,139 +7280,6 @@ class SubmoduleDisposalTests(unittest.TestCase):
         (ordinary / "refs").mkdir()
         (ordinary / "HEAD").write_text("ordinary source document\n")
         self.assertTrue(self.plan()["disposal_plan"])
-
-    def test_directory_metadata_added_during_disposal_survives(self):
-        digest = self.plan()["disposal_sha256"]
-        modules = self.admin / "modules"
-        module_inode = modules.stat().st_ino
-        native_rmdir = os.rmdir
-        metadata = FINISH.safety().disposable_metadata
-        changed = False
-
-        def remove(name, **kwargs):
-            nonlocal changed
-            is_last = name == "vendor" and "dir_fd" in kwargs and os.fstat(kwargs["dir_fd"]).st_ino == module_inode
-            result = native_rmdir(name, **kwargs)
-            changed |= is_last
-            return result
-
-        def observed(path, until):
-            return ["new-unclassified-metadata"] if changed and Path(path) == modules else metadata(path, until)
-
-        with mock.patch.object(os, "rmdir", side_effect=remove), \
-                mock.patch.object(FINISH.safety(), "disposable_metadata", side_effect=observed):
-            code, result = self.dispose(digest)
-        self.assertEqual(code, 1)
-        self.assertEqual(result[0]["checkout"], "unknown")
-        self.assertTrue(changed)
-        self.assertTrue(modules.exists())
-        self.assertEqual((self.admin / "locked").read_bytes(), self.original_lock)
-
-    def test_survivor_admission_gets_fresh_capped_deadline(self):
-        digest = self.plan()["disposal_sha256"]
-        admission = FINISH.finalized_admission
-        deadlines = []
-
-        def observe(db, row, args, until, **kwargs):
-            deadlines.append((bool(args.discard_submodule), until, FINISH.safety().DEADLINE))
-            return admission(db, row, args, until, **kwargs)
-
-        with mock.patch.object(FINISH, "finalized_admission", side_effect=observe):
-            self.assertEqual(self.dispose(digest)[1][0]["checkout"], "removed")
-        self.assertFalse(deadlines[-1][0])
-        self.assertGreater(deadlines[-1][1], deadlines[0][1])
-        self.assertLessEqual(deadlines[-1][1], deadlines[-1][2] - 32)
-
-    def assert_partial_disposal(self, interruption):
-        digest = self.plan()["disposal_sha256"]
-        row_id = ReleaseTests.row(self)["id"]
-        native = os.unlink
-        deleted = []
-
-        def unlink(name, **kwargs):
-            if "dir_fd" not in kwargs:
-                return native(name, **kwargs)
-            with contextlib.closing(sqlite3.connect(
-                    (self.state / "lifecycle.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-                intent, result = db.execute("SELECT intent, result FROM retirement WHERE worktree_id=?",
-                                           (row_id,)).fetchone()
-            self.assertTrue(json.loads(intent)["before"]["submodule_disposal"])
-            self.assertTrue(json.loads(result)["disposal"]["started"])
-            self.assertEqual((self.admin / "locked").read_bytes(), self.original_lock)
-            if deleted:
-                raise interruption
-            native(name, **kwargs)
-            deleted.append(name)
-
-        with mock.patch.object(os, "unlink", side_effect=unlink):
-            code, result = self.dispose(digest)
-        self.assertEqual(code, 1)
-        self.assertEqual(result[0]["checkout"], "unknown")
-        self.assertTrue(deleted)
-        self.assertEqual((self.admin / "locked").read_bytes(), self.original_lock)
-        with self.assertRaisesRegex(FINISH.Retain, "removal-intent"):
-            self.dispose(digest)
-        receipt = self.call("status", "--read-only", "--removal-receipt")[1][0]["removal_receipt"]
-        self.assertEqual(receipt["qualification"]["mode"], "explicit-submodule-disposal")
-        with self.assertRaisesRegex(FINISH.Retain, "reconciliation-removal-was-not-proven-unstarted"):
-            self.call("reconcile", "--unstarted-removal", "--intent-id", receipt["intent_id"],
-                      "--generation", str(receipt["generation"]),
-                      "--intent-sha256", receipt["intent_sha256"],
-                      "--result-sha256", receipt["result_sha256"])
-
-    def test_partial_disposal_records_effect_before_interrupt_and_cannot_retry(self):
-        self.assert_partial_disposal(KeyboardInterrupt())
-
-    def test_partial_disposal_records_io_failure_and_cannot_retry(self):
-        self.assert_partial_disposal(OSError("synthetic unlink failure"))
-
-    def test_disposal_deadline_retains_native_readback_reserve_and_incomplete_state(self):
-        replay = FINISH.safety().SubmoduleDisposal.replay
-
-        def bounded(instance, proof, progress):
-            self.assertEqual(instance.until, FINISH.safety().DEADLINE - 32)
-            return replay(instance, proof, progress)
-
-        with mock.patch.object(FINISH.safety().SubmoduleDisposal, "replay", bounded):
-            self.assert_partial_disposal(FINISH.Retain("admission-deadline"))
-
-    def test_changed_leaf_after_final_admission_is_not_unlinked(self):
-        digest = self.plan()["disposal_sha256"]
-        replay = FINISH.safety().SubmoduleDisposal.replay
-
-        def changed(instance, proof, progress):
-            self.residue.write_bytes(b"changed after final admission\n")
-            return replay(instance, proof, progress)
-
-        with mock.patch.object(FINISH.safety().SubmoduleDisposal, "replay", changed):
-            code, result = self.dispose(digest)
-        self.assertEqual(code, 1)
-        self.assertEqual(result[0]["checkout"], "unknown")
-        self.assertEqual(self.residue.read_bytes(), b"changed after final admission\n")
-        self.assertEqual((self.admin / "locked").read_bytes(), self.original_lock)
-
-    def test_post_disposal_outer_drift_blocks_native_unlock_and_removal(self):
-        digest = self.plan()["disposal_sha256"]
-        replay = FINISH.safety().SubmoduleDisposal.replay
-
-        def changed(instance, proof, progress):
-            count = replay(instance, proof, progress)
-            (self.wt / "file").write_text("outer source appeared during disposal\n")
-            return count
-
-        with mock.patch.object(FINISH.safety().SubmoduleDisposal, "replay", changed), \
-                mock.patch.object(FINISH.safety(), "supervise", wraps=FINISH.safety().supervise) as native:
-            code, result = self.dispose(digest)
-        self.assertEqual(code, 1)
-        self.assertEqual(result[0]["checkout"], "unknown")
-        self.assertFalse(any("worktree" in call.args[0] and
-                             ("unlock" in call.args[0] or "remove" in call.args[0])
-                             for call in native.call_args_list))
-        self.assertEqual((self.admin / "locked").read_bytes(), self.original_lock)
-        with FINISH.ledger(self.state) as db:
-            outcome = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
-        self.assertEqual(outcome["disposal"]["phase"], "survivor-admission")
-        self.assertFalse(outcome["native_attempted"])
 
 
 class MissingFinalizedRemovalTests(unittest.TestCase):
@@ -10488,6 +10376,24 @@ class UnstartedRemovalTests(unittest.TestCase):
         with FINISH.ledger(self.state) as db, db:
             db.execute("UPDATE retirement SET result=? WHERE worktree_id=?",
                        (json.dumps(result, indent=2) + "\n", self.original["worktree_id"]))
+
+    def test_prior_partial_submodule_disposal_stays_incomplete(self):
+        intent = json.loads(self.original["intent"])
+        intent["qualification"]["mode"] = "explicit-submodule-disposal"
+        result = json.loads(self.original["result"])
+        result["disposal"] = {"started": True, "phase": "modules", "completed_entries": 3}
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE retirement SET intent=?, result=? WHERE worktree_id=?",
+                       (json.dumps(intent), json.dumps(result), self.original["worktree_id"]))
+        before = self.receipt()
+        inspected = self.call("status", "--read-only", "--removal-receipt")[1][0]["removal_receipt"]
+        for key in ("intent", "result"):
+            self.assertEqual(inspected[key + "_sha256"], hashlib.sha256(before[key].encode()).hexdigest())
+        with self.assertRaisesRegex(FINISH.Retain, "reconciliation-removal-was-not-proven-unstarted"):
+            self.recover()
+        with self.assertRaisesRegex(FINISH.Retain, "removal-intent-requires-read-only-reconciliation"):
+            self.call("remove", "--finalized", "--plan-submodule", "vendor/alpha")
+        self.assertEqual(self.receipt(), before)
 
     def test_inspector_is_read_only_and_exposes_exact_hashes_without_inventory(self):
         before = {p.name: (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns)

@@ -911,41 +911,25 @@ removal. The normal dirty-tree check still applies: missing non-sparse gitlinks
 reported as deletions by Git are not eligible. Automatic inventories continue
 to reject gitlinks.
 
-For explicitly disposable private submodule clones, select every clone by its
-literal tracked gitlink path. First request a read-only plan:
+To inspect private submodule clones before closing a finalized worktree, select
+each clone by its literal tracked gitlink path:
 
 ```sh
 gwt rm /absolute/task/path --finalized \
-  --discard-submodule vendor/first --discard-submodule vendor/second
+  --plan-submodule vendor/first --plan-submodule vendor/second
 ```
 
-The plan reports the selected paths, entry/byte counts, incomplete LFS transfer
-fragments and a `disposal_sha256`. Review that complete scope before applying
-the same command with `--disposal-sha256 <reviewed-sha256>`. The digest binds
-every selected working/admin file byte, symlink text, identity and metadata,
-the outer source and retained refs, and the current operator and generation.
-Incomplete LFS fragments are disposable bytes, not verified object data.
+The command returns a read-only inventory and retains the checkout. It reports
+working and Git admin entry counts, byte totals, incomplete LFS transfers, and a
+`disposal_sha256` for comparing plans. The digest covers the observed source,
+metadata, symlink text, retained refs, operator and enrollment generation.
+A new plan reflects changes observed since the previous scan.
 
-This option is only for a present, enrolled, explicitly finalized task.
-Submodule disposal and recorded published-stack closeout are separate modes;
-combining them is refused even after terminal cancellation. Each clone must
-have a regular `.git` marker pointing to its own
-`<worktree-admin>/modules/<gitlink-path>` directory and a matching
-`core.worktree` backpointer. The selected admins must cover the whole `modules`
-subtree. Private access boundaries, ownership, ACLs, file flags, mounts,
-extended metadata, hardlinks, nested repositories, alternate object stores, locks and recognized
-agent-history directories are checked before admission. Working symlinks are
-bound by their literal text and unlinked without following their targets.
-
-After repeated full admission, GWT records the existing removal intent and a
-distinct disposal-started effect before any unlink. It replays only the planned
-names through pinned, no-follow directory descriptors, leaves the original
-gitlink root directories empty, and removes the approved modules closure.
-Fresh ordinary admission then verifies all surviving outer state before one
-non-force Git worktree removal. Shared Git configuration is left unchanged.
-Failure or interruption retains the intent and disposal progress; it does not
-qualify as an unstarted removal and cannot be retried automatically. Missing
-checkouts, recovery, completion and automatic cleanup do not accept this option.
+Planning requires a present, enrolled worktree and private clones whose
+tracked gitlinks, admin pointers and working directories agree. The selected
+clones must cover the worktree’s `modules` admin subtree. Shared object stores,
+nested repositories, protected agent history and open holders block planning.
+Published-stack closeout uses its own admission workflow.
 
 Manual closeout filters one bounded native `lsof` scan to checkout/admin paths
 and file identities, with the operator's explicit finalized-task declaration.
