@@ -290,6 +290,40 @@ that reads an encoded row, including `finish-status --all`. Install the codec
 version before you run `--apply` on a host. To downgrade, run
 `--snapshots --restore --apply` first.
 
+### Maintenance hook
+
+`agent-worktree-finish maintenance` implements the owner side of the
+`agentrinse-db-maintenance.v1` contract. AgentRinse, or any other maintainer,
+can then manage the ledger without opening it:
+
+```sh
+gwt finish-maintenance --report                     # read-only JSON report
+gwt finish-maintenance --apply --expect <fingerprint>
+```
+
+`--report` holds only the shared lock. It returns:
+
+- the database identity (`path`, `device`, `inode`, `bytes`, `fingerprint`);
+- `reclaimableBytes`, an estimate;
+- `requiredFreeBytes`, which is twice the file size, for VACUUM;
+- `freeBytes`, `blockers`, the planned `steps` and the lock model
+  (`owner-flock-nonblocking`, never waits);
+- `rollback`, the argv that writes snapshots back as plaintext.
+
+`--apply` refuses unless `--expect` matches the current fingerprint. The
+fingerprint is derived from the path, device and inode, so it proves the same
+file and not unchanged content; the owner's per-row compare-and-swap protects
+content. Apply then runs three steps:
+
+1. Compact receipts, keeping the newest 200.
+2. Encode snapshots.
+3. VACUUM, only if free space is still at least twice the file size.
+
+If a lifecycle owner holds the lock at the vacuum step, apply skips only the
+VACUUM. It reports `status` (`complete` or `stopped`), each step, and
+`fileBytesBefore` / `fileBytesAfter`. A refusal exits 1 with the reason on
+stderr.
+
 ## Orphan creation locks
 
 `gwt new --finish-managed` locks a new registration with
