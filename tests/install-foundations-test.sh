@@ -45,6 +45,39 @@ linux_result="$(
 )"
 [[ "$linux_result" == "$linux_home/.dotfiles" ]]
 
+# Codex uses a nonempty global override in place of the linked instructions.
+agents="$canonical_home/GIT/_Perso/dotfiles/.codex/AGENTS.md"
+codex_home="$canonical_home/custom-codex"
+override="$codex_home/AGENTS.override.md"
+mkdir -p "$(dirname "$agents")" "$codex_home"
+printf 'shared rules\n' >"$agents"
+run_codex_setup() (
+    export HOME="$canonical_home" CODEX_HOME="$codex_home" TEST_UNAME=Linux
+    export PATH="$fake_bin:/usr/bin:/bin"
+    codex() { return 0; }
+    setup_codex_dotfiles
+)
+output="$(run_codex_setup)"
+[[ -L "$codex_home/AGENTS.md" ]]
+[[ "$output" != *AGENTS.override.md* ]] || exit 1
+printf '  \n' >"$override"
+output="$(run_codex_setup)"
+[[ "$output" != *AGENTS.override.md* ]] || exit 1
+printf 'shared rules\n\nprivate addition\n' >"$override"
+output="$(run_codex_setup)"
+if [[ "$output" == *AGENTS.override.md* ]]; then
+    printf 'matching public rules with a private suffix should not warn\n' >&2
+    exit 1
+fi
+printf 'updated rules\n' >"$agents"
+output="$(run_codex_setup)"
+if [[ "$output" != *AGENTS.override.md* || "$output" == *"private addition"* ]]; then
+    printf 'expected a stale override warning without private contents\n' >&2
+    exit 1
+fi
+printf 'shared rules\n\nprivate addition\n' | cmp -s - "$override"
+cmp -s "$agents" "$codex_home/AGENTS.md"
+
 cat >"$fake_bin/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail

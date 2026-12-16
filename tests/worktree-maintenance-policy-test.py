@@ -32,4 +32,34 @@ for required in (
     if required not in policy:
         raise SystemExit(f"missing worktree maintenance policy: {required}")
 
+for section, required_rules in (
+    (
+        "## Files and artifacts",
+        (
+            "`/tmp`, `/private/tmp` or `$TMPDIR`",
+            "same command",
+            "`trap` or `finally`",
+            "even if the checkout stays",
+            "Retain all agent session history",
+        ),
+    ),
+    (
+        "### Completion and retention",
+        (
+            "including delegated work",
+            "gwt finish --pr <URL>",
+            "gwt cancel --reason <text>",
+            "gwt rm <absolute-path> --finalized",
+            "--discard-ignored",
+            "checkout and registration absence",
+            "exact next action",
+            "never retry uncertain removal",
+        ),
+    ),
+):
+    body = policy.partition(section + "\n")[2].partition("\n##")[0]
+    for rule in required_rules:
+        if rule not in body:
+            raise SystemExit(f"missing rule in {section}: {rule}")
+
 print("worktree_maintenance_policy_test=passed")
