@@ -11,9 +11,12 @@ policy = AGENTS.read_text(encoding="utf-8")
 for obsolete in (
     "If disk is low, worktree count is high, or local state looks stale, run "
     "`agent-worktree-maintain --force` before continuing.",
+    "Default to zero files",
+    "State the purpose in chat first",
+    "consume and remove it in the same command",
 ):
     if obsolete in policy:
-        raise SystemExit(f"obsolete automatic maintenance policy remains: {obsolete}")
+        raise SystemExit(f"obsolete task policy remains: {obsolete}")
 
 for required in (
     "never an automatic recovery step",
@@ -36,10 +39,11 @@ for section, required_rules in (
     (
         "## Files and artifacts",
         (
-            "`/tmp`, `/private/tmp` or `$TMPDIR`",
-            "same command",
+            "without asking or announcing",
+            "one private directory in the task worktree",
+            "Avoid `/tmp`",
             "`trap` or `finally`",
-            "even if the checkout stays",
+            "Do not redirect global `TMPDIR`",
             "Retain all agent session history",
         ),
     ),
@@ -47,6 +51,9 @@ for section, required_rules in (
         "### Completion and retention",
         (
             "including delegated work",
+            "before signoff",
+            "empty parents you created",
+            "never a shared parent",
             "gwt finish --pr <URL>",
             "gwt cancel --reason <text>",
             "gwt rm <absolute-path> --finalized",
