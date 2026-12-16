@@ -10681,6 +10681,123 @@ class UnstartedRemovalTests(unittest.TestCase):
         self.assertEqual(self.receipt(), self.original)
 
 
+class LsofUnstartedRemovalTests(unittest.TestCase):
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+    tearDown = ReleaseTests.tearDown
+    receipt = UnstartedRemovalTests.receipt
+    arguments = UnstartedRemovalTests.arguments
+    rewrite_result = UnstartedRemovalTests.rewrite_result
+    test_exact_owner_generation_and_receipt_are_required = UnstartedRemovalTests.test_exact_owner_generation_and_receipt_are_required
+    test_completion_and_release_proof_are_still_required = UnstartedRemovalTests.test_completion_and_release_proof_are_still_required
+    test_archive_and_cas_failure_roll_back_together = UnstartedRemovalTests.test_archive_and_cas_failure_roll_back_together
+    test_source_holder_and_preimage_changes_refuse = UnstartedRemovalTests.test_source_holder_and_preimage_changes_refuse
+
+    def setUp(self):
+        ReleaseTests.setUp(self)
+        git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        native_admit, native_supervise, native_which = FINISH.finalized_admission, FINISH.safety().supervise, shutil.which
+        self.admission_state = None
+        self.holder_states = []
+        self.fail_probe = "intent"
+
+        def admit(db, row, *args, **kwargs):
+            self.admission_state = FINISH.retirement(db, row)["state"]
+            return native_admit(db, row, *args, **kwargs)
+
+        def supervise(command, **kwargs):
+            if Path(command[0]).name != "lsof":
+                return native_supervise(command, **kwargs)
+            self.holder_states.append(self.admission_state)
+            failed = self.fail_probe in ("always", self.admission_state)
+            return types.SimpleNamespace(
+                failure=None, returncode=1 if failed else 0, failure_errno=None,
+                stdout=b"" if failed else b"p1\0\nf1\0n/fixture/unrelated\0\n", stderr=b"",
+                proof={"pid": 12345, "reaped": True, "group_absent": True})
+
+        for patch in (mock.patch.object(FINISH, "finalized_admission", side_effect=admit),
+                      mock.patch.object(FINISH.safety(), "supervise", side_effect=supervise),
+                      mock.patch.object(FINISH.shutil, "which", side_effect=lambda name:
+                                        "/fixture/lsof" if name == "lsof" else native_which(name))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(FINISH, "git", wraps=FINISH.git) as native_git:
+            result = LifecycleTests.finish(self)[1][0]
+        self.assertEqual(self.holder_states, ["enrolled", "enrolled", "intent"])
+        self.assertFalse(any("unlock" in call.args or "remove" in call.args for call in native_git.call_args_list))
+        self.assertEqual((result["checkout"], result["retirement_state"]), ("unknown", "incomplete"))
+        self.original = self.receipt()
+        self.assertEqual(json.loads(self.original["intent"])["qualification"]["mode"], "completed-finalized-task")
+        self.assertEqual(json.loads(self.original["result"]), {
+            "checkout": "unknown", "reason": "lsof-failed", "child": None,
+            "native_attempted": False, "native_lock_preserved": True})
+        self.fail_probe = None
+        self.holder_states.clear()
+
+    def recover(self, *extra):
+        return self.call("reconcile", *self.arguments(), *extra)
+
+    def test_fresh_admission_reconciles_metadata_without_unlock_or_removal(self):
+        with mock.patch.object(FINISH, "remove_with_intent", side_effect=AssertionError("removal")), \
+                mock.patch.object(FINISH, "git", wraps=FINISH.git) as native_git:
+            result = self.recover()[1][0]
+        self.assertEqual(self.holder_states, ["incomplete"])
+        self.assertFalse(any("unlock" in call.args or "remove" in call.args for call in native_git.call_args_list))
+        self.assertEqual(result["retirement_state"], "enrolled")
+        self.assertEqual(result["generation"], self.original["generation"] + 1)
+        self.assertEqual(result["released_owners"], [])
+        self.assertTrue(self.wt.is_dir())
+        self.assertEqual((self.admin / "locked").read_text().strip(), "gwt-finish.v2:" + self.token)
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+        with FINISH.ledger(self.state) as db:
+            archive = db.execute("SELECT * FROM unstarted_removal_recoveries").fetchone()
+            self.assertEqual((archive["intent"], archive["result"]),
+                             (self.original["intent"], self.original["result"]))
+
+    def test_fresh_holder_probe_failure_keeps_incomplete_receipt(self):
+        self.fail_probe = "always"
+        with self.assertRaisesRegex(FINISH.Retain, "^lsof-failed$"):
+            self.recover()
+        self.assertEqual(self.holder_states, ["incomplete"])
+        self.assertEqual(self.receipt(), self.original)
+
+    def test_only_strict_pre_unlock_lsof_result_qualifies(self):
+        original = json.loads(self.original["result"])
+        variants = [{k: v for k, v in original.items() if k != key}
+                    for key in ("child", "native_attempted", "native_lock_preserved")]
+        variants += [{**original, "child": value} for value in ({}, False, {"pid": 12345})]
+        variants += [{**original, "native_attempted": value} for value in (True, 0, None)]
+        variants += [{**original, "native_lock_preserved": value} for value in (False, 1, None)]
+        variants += [{**original, "reason": reason} for reason in
+                     ("manual-holder-visibility-unknown", "sudo-holder-scan-failed", "git-failed", "removal-incomplete")]
+        variants += [{**original, "path_absent": False}, {**original, "resolve_undo": None},
+                     {**original, "published_stack_proof_refused": True}, {**original, "checkout": "retained"}]
+        for outcome in variants:
+            with self.subTest(outcome=outcome):
+                self.rewrite_result(outcome)
+                before = self.receipt()
+                with self.assertRaisesRegex(FINISH.Retain, "not-proven-unstarted"):
+                    self.recover()
+                self.assertEqual(self.receipt(), before)
+        self.assertEqual(self.holder_states, [])
+
+    def test_manual_and_other_modes_cannot_reconcile_lsof_failure(self):
+        original = json.loads(self.original["intent"])
+        for mode in ("explicit-finalized-task", "explicit-published-stack", "explicit-local-checkpoint",
+                     "explicit-submodule-disposal", "unknown"):
+            with self.subTest(mode=mode):
+                intent = {**original, "qualification": {**original["qualification"], "mode": mode}}
+                with FINISH.ledger(self.state) as db, db:
+                    db.execute("UPDATE retirement SET intent=? WHERE worktree_id=?",
+                               (json.dumps(intent), self.original["worktree_id"]))
+                before = self.receipt()
+                for extra in ((), ("--pr", self.url)):
+                    with self.assertRaisesRegex(FINISH.Retain, "not-proven-unstarted"):
+                        self.recover(*extra)
+                self.assertEqual(self.receipt(), before)
+        self.assertEqual(self.holder_states, [])
+
+
 class ReadyUnstartedRemovalTests(unittest.TestCase):
     proof = LifecycleTests.proof
     call = LifecycleTests.call

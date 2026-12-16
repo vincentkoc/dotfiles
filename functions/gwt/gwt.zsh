@@ -1318,7 +1318,7 @@ Commands:
                                     Plan or restore an exact missing enrolled checkout
   gwt finish-reconcile --worktree <path> --intent-id <id> --generation <n>
       --intent-sha256 <hash> --result-sha256 <hash>  Reconcile removed target; preserve original proof
-      [--unstarted-removal]          Reconcile a proven pre-unlock deadline or ref change without removal
+      [--unstarted-removal]          Reconcile an eligible pre-unlock failure without removal
       [--pr <same recorded PR URL>]   Allow an open, ready primary PR for an explicit finalized attempt
   gwt finish-reconcile --external-removal --worktree <path> --worktree-id <id>
       --generation <n> --reason <text>           Record an already removed, finished checkout
