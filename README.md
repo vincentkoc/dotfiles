@@ -20,6 +20,13 @@ Claude setup links that owner to the native
 only when no file or symlink exists. Existing files and links, including dangling
 links, remain user overrides and are reported without replacement.
 
+Codex reads a nonempty `AGENTS.override.md` in its home before `AGENTS.md`.
+The installer warns when the override starts with different instructions and
+leaves it intact. Use the tool that owns the override to refresh the intended
+rules. For a scoped update, verify just those sections and preserve other
+preferences. Intentional differences can still trigger the warning. Check
+Claude's link separately and start a fresh session to use the updated rules.
+
 Git uses the dedicated SSH signing-only key at
 `~/.ssh/git_signing_vincentkoc_ieee`. Keep a local `.ssh/allowed_signers` file
 in the dotfiles root. It is intentionally ignored from git, and the installer

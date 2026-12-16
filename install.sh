@@ -616,7 +616,7 @@ EOF
 
 setup_codex_dotfiles() {
     local df_dir codex_home codex_agents_src codex_config_src codex_hooks_src codex_config_dest
-    local codex_hooks_renderer codex_hooks_dest
+    local codex_hooks_renderer codex_hooks_dest override base_bytes
     df_dir="$(dotfiles_dir)"
     codex_home="${CODEX_HOME:-$HOME/.codex}"
     codex_agents_src="$df_dir/.codex/AGENTS.md"
@@ -630,6 +630,15 @@ setup_codex_dotfiles() {
 
     if [[ -f "$codex_agents_src" ]]; then
         link_dotfile "$codex_agents_src" "$codex_home/AGENTS.md"
+        # Codex selects the override first. Managed copies append private rules
+        # to the public file, so compare only the baseline and leave edits alone.
+        override="$codex_home/AGENTS.override.md"
+        if [[ -f "$override" ]] && LC_ALL=C grep -q '[^[:space:]]' "$override"; then
+            base_bytes="$(wc -c <"$codex_agents_src")"
+            if ! head -c "$((base_bytes))" "$override" | cmp -s - "$codex_agents_src"; then
+                warn "AGENTS.override.md takes precedence and differs from the linked rules. Refresh its managed copy or review your custom instructions."
+            fi
+        fi
     else
         warn "Codex AGENTS file missing in dotfiles: $codex_agents_src"
     fi

@@ -11,9 +11,12 @@ policy = AGENTS.read_text(encoding="utf-8")
 for obsolete in (
     "If disk is low, worktree count is high, or local state looks stale, run "
     "`agent-worktree-maintain --force` before continuing.",
+    "Default to zero files",
+    "State the purpose in chat first",
+    "consume and remove it in the same command",
 ):
     if obsolete in policy:
-        raise SystemExit(f"obsolete automatic maintenance policy remains: {obsolete}")
+        raise SystemExit(f"obsolete task policy remains: {obsolete}")
 
 for required in (
     "never an automatic recovery step",
@@ -31,5 +34,47 @@ for required in (
 ):
     if required not in policy:
         raise SystemExit(f"missing worktree maintenance policy: {required}")
+
+for section, required_rules in (
+    (
+        "## Files and artifacts",
+        (
+            "without asking or announcing",
+            "one private directory in the task worktree",
+            "Avoid `/tmp`",
+            "`trap` or `finally`",
+            "Do not redirect global `TMPDIR`",
+            "Retain all agent session history",
+        ),
+    ),
+    (
+        "### Owners and creation",
+        (
+            "path, owner and enrollment",
+            "`gwt finish-status --read-only` if the evidence is incomplete",
+            "lock and registration before retrying",
+        ),
+    ),
+    (
+        "### Completion and retention",
+        (
+            "including delegated work",
+            "before signoff",
+            "empty parents you created",
+            "never a shared parent",
+            "gwt finish --pr <URL>",
+            "gwt cancel --reason <text>",
+            "gwt rm <absolute-path> --finalized",
+            "--discard-ignored",
+            "checkout and registration absence",
+            "exact next action",
+            "never retry uncertain removal",
+        ),
+    ),
+):
+    body = policy.partition(section + "\n")[2].partition("\n##")[0]
+    for rule in required_rules:
+        if rule not in body:
+            raise SystemExit(f"missing rule in {section}: {rule}")
 
 print("worktree_maintenance_policy_test=passed")

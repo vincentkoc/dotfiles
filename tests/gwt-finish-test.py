@@ -1564,8 +1564,12 @@ class ReleaseTests(unittest.TestCase):
                 fcntl.flock(held, fcntl.LOCK_UN)
 
             with mock.patch.object(FINISH.time, "sleep", side_effect=release) as wait:
-                self.call("enroll", "--new-token", self.token)
+                code, (receipt,) = self.call("enroll", "--new-token", self.token)
                 wait.assert_called_once()
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt["worktree"], str(self.wt))
+        self.assertEqual(receipt["owners"], [{"owner": "owner-1", "completed": 0}])
+        self.assertEqual(receipt["retirement_state"], "enrolled")
         self.assertFalse((self.wt / "apps/macos/omitted.txt").exists())
         self.assertTrue((self.admin / "config.worktree").is_file())
         self.assertTrue((self.admin / "info/sparse-checkout").is_file())
@@ -2105,6 +2109,26 @@ class ForegroundCompletionTests(unittest.TestCase):
         self.assertTrue(self.wt.exists())
         self.assertTrue(self.admin.exists())
         self.assertTrue((self.admin / "locked").exists())
+
+    def test_scratch_cleaned_before_signoff_allows_unattended_closeout(self):
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        parent = self.wt / "ignored"
+        parent.mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(dir=parent) as scratch:
+            (Path(scratch) / "result").write_text("finished task\n")
+            self.assertEqual(git(self.wt, "ls-files", "--others", "--ignored",
+                                 "--exclude-standard", "--directory"), "ignored/")
+        # An empty ignored parent can still appear in the release inventory.
+        parent.rmdir()
+        result = self.finish()[1][0]
+        self.assertEqual(result["reason"], "pr-not-merged")
+        self.assertEqual(result["automatic_handoff"]["baseline"], "ready")
+        self.proofs[self.url].update(merged=True, state="closed", merge="a" * 40)
+        FINISH.qualified_policy.side_effect = None
+        self.assertEqual(self.call("check", "--apply")[1][0]["checkout"], "removed")
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+        self.assertTrue(self.legacy.exists())
 
     def test_pending_merge_records_signoff_even_with_ignored_recovery_content(self):
         self.proofs[self.url].update(merged=False, state="open", merge=None)

@@ -839,6 +839,23 @@ or truncation. If protected history lives inside the checkout, retain it until
 the history is preserved through a separately authorized operation by its
 native owner; never include it in `--discard-ignored`.
 
+### Task scratch
+
+When files help, reuse one private directory inside the task worktree.
+For example, if the repository already ignores `.cache/`, check it once
+with `git check-ignore -q -- .cache/`. Confirm the path stays inside the
+worktree and uses no shared or symlinked directories. Create the parent if
+needed and use `mktemp -d .cache/task.XXXXXXXX` from the worktree root.
+Keep the path for the task. Routine scratch needs no approval or progress file.
+
+After the last consumer exits, remove that private directory and use `rmdir`
+on any empty parents you created. Do this before `gwt finish` or `gwt release`
+so scratch cannot block the first release inventory.
+For remaining build output, Git can report an entire ignored parent for one
+child. Only declare a root with `--discard-ignored` if everything in it is
+verified disposable and belongs to the task. A worker cannot approve new
+content after signoff.
+
 ### Manual finalized-task closeout
 
 For a finalized managed task, run the following from its owning checkout:
@@ -860,8 +877,9 @@ can verify the exact CRLF checkout bytes against the preserved LF blob. Mixed
 line endings, other changes, and unsupported conversions retain the checkout.
 The committed and effective checkout attributes must agree on this conversion.
 
-Git never reports an empty directory as untracked or ignored, so such a tree
-needs no `--discard-ignored` root. Every checkout inventory (manual closeout,
+Check `git ls-files --others --ignored --exclude-standard --directory` from the
+worktree root. Even an empty ignored directory can appear. Unreported empty
+directories need no `--discard-ignored` root. Every checkout inventory (manual closeout,
 completion checks and release baselines) admits a directory that no tracked
 path needs only while it holds nothing but further directories at every depth.
 A tracked or skip-worktree path replaced by a directory is a deletion and
@@ -1068,9 +1086,12 @@ repository-native worktrees are never adopted. Existing ancestor permissions
 are not changed. The private SQLite ledger remains under
 `~/.local/state/gwt-finish`.
 
-After creating the checkout, enrollment waits up to 10 seconds for another
-lifecycle operation to release the ledger lock. If it stays busy, GWT reports
-`lifecycle-busy` and retains the locked checkout.
+On success, the enrollment result already identifies the `worktree`, `owners`
+and `retirement_state` (`enrolled`). Verify those fields for this task. Use
+`gwt finish-status --worktree <path> --read-only` if the result is incomplete.
+Enrollment waits up to 10 seconds for the ledger lock. If it reports
+`lifecycle-busy`, check the [refused enrollment](#refused-enrollment) outcome
+before retrying. A failed command can leave a checkout behind.
 
 Creation rejects a previously enrolled path before creating its Git checkout.
 Older versions could create a new locked checkout there, then fail enrollment.
