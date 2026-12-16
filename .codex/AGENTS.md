@@ -128,6 +128,7 @@
 - For external repos, run relevant tests and formatters before handoff.
 - Prefer scoped tests and targeted verification; do not run repo-wide heavy gates unless explicitly asked or clearly required.
 - Do not start duplicate heavy checks if another session is likely already running them.
+- Under disk pressure, read `/System/Volumes/Data` on macOS, sample free space before and after each step, and find active writers before reclaiming. Use the installed `private-fleet-cleanup` skill for the reclaim order and protected state.
 
 ### Codebase discovery
 
@@ -229,6 +230,7 @@
 - When running inside tmux, set the pane title early and update it when the workstream changes: `tt title "<short noun phrase>"` when available, otherwise `tmux select-pane -T "<short noun phrase>"`. Use the core body of work, not a vague action/status. Good: `test refactor`, `release validation`, `tmux recovery`, `GitHub triage`, `provider auth`. Bad: `publish`, `rebase`, `next`, `working`, `codex`. Keep it specific, human-scannable, and under roughly 32 chars.
 - When a tmux pane changes branch, checks out a worktree, rebases onto a different branch, or moves into a different repo cwd, run `tt sync` so the pane titlebar broadcasts the current branch/worktree context. Use `tt sync all` only after broad restore/layout work.
 - Agents must not create operator tmux sessions, windows, or panes without current-task scope naming the action and target. Interactive operator use, isolated fixtures, and audited exact recovery remain valid routes.
+- When a terminal app hangs, `sample` it before acting. A crashed main thread held by its crash reporter cannot recover. Agents run directly in its tabs die with it; agents inside tmux survive. Recommend tmux for long-lived agent sessions.
 - A missing pane is evidence, not permission to rebuild or relaunch. Restore only audited exact saved sessions, never ambiguous shared-cwd "last session" recovery.
 - Before restoring, audit the snapshot and produce an exact pane/window map. Restore one named host at a time; independently verify the target and unaffected panes, then stop on any mismatch.
 - Never use `tmux kill-server`, server/session-wide or wildcard interruption, broad process-name kills, bulk pane closure/re-layout, or automatic pane renaming. Existing panes are protected by default.
