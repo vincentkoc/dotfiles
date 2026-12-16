@@ -1150,6 +1150,14 @@ bind R run-shell -b '\''python3 "$HOME/.dotfiles/bin/tmux-pane-repair" request #
 
 apply_recovery_theme() {
   local ready
+
+  # Keep custom titles on unconfigured hosts; cold recovery shares this path.
+  if [[ -f "$HOME/.config/tt/host.conf" ]]; then
+    "$TMUX_BIN" source-file -q "$HOME/.config/tt/host.conf"
+    if [[ -n "$("$TMUX_BIN" show-options -gqv @tt_host)" ]]; then
+      "$TMUX_BIN" set -g set-titles-string "#{?@tt_host,#{@tt_host},#h} ❐ #S ● #I #W"
+    fi
+  fi
   ready="$(agent_ready_format)"
 
   ensure_tmux_rgb_terminfo
@@ -1188,7 +1196,7 @@ apply_recovery_theme() {
   "$TMUX_BIN" set -g pane-border-style "fg=#{?$ready,#ff9e64,#292e42},bg=default"
   "$TMUX_BIN" set -g pane-active-border-style "fg=#{?$ready,#ff9e64,#7aa2f7},bg=default"
   "$TMUX_BIN" set -g status-left "#[fg=#15161e,bg=#ff9e64,bold] ❐ #S #[fg=#ff9e64,bg=#1a1b26,none] "
-  "$TMUX_BIN" set -g status-right "#[fg=#565f89,bg=#1a1b26]#{?client_prefix,⌨ ,  }#{?mouse,↗ ,  }#{?session_many_attached,⚇ ,}#{?pane_synchronized,⚏ ,}#[fg=#9ece6a,bg=#1a1b26,none]#[fg=#1a1b26,bg=#9ece6a,bold] CX SAVE #[fg=#f7768e,bg=#9ece6a,none]#[fg=#c0caf5,bg=#f7768e,bold] %R %d %b #{user}@#h "
+  "$TMUX_BIN" set -g status-right "#[fg=#565f89,bg=#1a1b26]#{?client_prefix,⌨ ,  }#{?mouse,↗ ,  }#{?session_many_attached,⚇ ,}#{?pane_synchronized,⚏ ,}#[fg=#9ece6a,bg=#1a1b26,none]#[fg=#1a1b26,bg=#9ece6a,bold] CX SAVE #[fg=#f7768e,bg=#9ece6a,none]#[fg=#c0caf5,bg=#f7768e,bold] %R %d %b #{user}@#{?@tt_host,#{@tt_host},#h} "
   set_agent_window_status_formats
   "$TMUX_BIN" set -g pane-border-status off
   "$TMUX_BIN" set -g prefix C-b
