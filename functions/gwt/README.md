@@ -243,8 +243,9 @@ field (`checkout`, `child`, preservation booleans, refs) is unchanged. Each
 row is compare-and-swap updated, and repeated runs are no-ops. Incomplete,
 intent and recovery state is never touched. Compaction holds the lifecycle lock
 for its duration (about a minute on a 5 GiB ledger), and other lifecycle
-commands report `lifecycle-busy` meanwhile. `--vacuum` needs free disk space at
-least equal to the ledger size. A receipt hash read before compaction no longer
+commands report `lifecycle-busy` meanwhile. `--vacuum` needs free disk space of at
+least twice the ledger size; `--apply` alone already lets SQLite reuse the
+freed pages. A receipt hash read before compaction no longer
 matches; read it again with `finish-status --removal-receipt`.
 
 ## Orphan creation locks

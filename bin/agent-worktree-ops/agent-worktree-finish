@@ -2353,8 +2353,10 @@ def compact_retirement(db, keep_recent, *, apply, vacuum=False, state_dir=None):
     if vacuum:
         database = state_dir / "lifecycle.sqlite"
         size = database.stat().st_size
-        if shutil.disk_usage(state_dir).free < size:
-            raise Retain("compact-vacuum-needs-free-space-of-ledger-size")
+        # Rollback-journal VACUUM can hold a journal of the original pages and
+        # a rebuilt temporary copy at once: require twice the ledger size free.
+        if shutil.disk_usage(state_dir).free < 2 * size:
+            raise Retain("compact-vacuum-needs-free-space-of-twice-ledger-size")
         db.execute("VACUUM")
         summary_["file_bytes_before"] = size
         summary_["file_bytes_after"] = database.stat().st_size
