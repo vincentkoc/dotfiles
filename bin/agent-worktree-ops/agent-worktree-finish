@@ -2211,6 +2211,156 @@ def recover_failed_creation(db, row, args):
         return {**output, "checkout": outcome["checkout"], "reason": outcome["reason"]}
 
 
+def creation_lock_recorded(db, path, lock):
+    """Return why the ledger may own this creation lock, or None when it cannot."""
+    if db is None:
+        return None
+    if db.execute("SELECT 1 FROM worktrees WHERE path=?", (path,)).fetchone():
+        return "abandon-creation-path-has-lifecycle-record"
+    # Identity JSON is small; a token match anywhere in it is treated as ownership.
+    token = lock.removeprefix("gwt-finish.v2:")
+    if db.execute("SELECT 1 FROM worktrees WHERE instr(identity, ?) > 0", (token,)).fetchone():
+        return "abandon-creation-token-has-lifecycle-record"
+    for table, column in (("failed_creations", "creation_token"), ("orphan_removals", "lock_reason")):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            if db.execute(f"SELECT 1 FROM {table} WHERE instr({column}, ?) > 0", (token,)).fetchone():
+                return "abandon-creation-token-has-recovery-record"
+    return None
+
+
+def abandon_creation(db, args):
+    """Release the native creation lock of a present checkout that never enrolled.
+
+    `gwt new --finish-managed` locks the registration before enrollment. When
+    enrollment refuses, nothing in the ledger owns that lock, so finish and
+    finalized removal report not-enrolled while ordinary removal hits the lock.
+    Releasing exactly that lock leaves an ordinary unenrolled checkout: files,
+    branch, admin directory and history are untouched, and ordinary non-force
+    `gwt rm` keeps its clean-checkout refusal.
+    """
+    lock = "gwt-finish.v2:" + args.creation_token
+    try:
+        path = physical(args.worktree)
+    except OSError as error:
+        raise Retain("abandon-creation-needs-present-checkout") from error
+    if path != os.path.normpath(args.worktree):
+        raise Retain("abandon-creation-needs-canonical-path")
+    marker = Path(path) / ".git"
+    if not marker.is_file() or marker.is_symlink():
+        raise Retain("not-a-linked-worktree")
+    common = physical(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    listed = records(path)
+    if not listed:
+        raise Retain("registration-missing")
+    owner = physical(listed[0]["worktree"])
+    if owner == path:
+        raise Retain("canonical-owner-required")
+    if git(owner, "rev-parse", "--path-format=absolute", "--git-common-dir") != common:
+        raise Retain("owner-common-directory-changed")
+
+    def registration():
+        matching = [entry for entry in records(owner) if entry.get("worktree") == path]
+        if len(matching) != 1 or "prunable" in matching[0]:
+            raise Retain("registration-missing")
+        return matching[0]
+
+    if registration().get("locked") != lock:
+        raise Retain("abandon-creation-lock-mismatch")
+    recorded = creation_lock_recorded(db, path, lock)
+    if recorded:
+        raise Retain(recorded)
+    # The ledger lock is held here, so no enrollment can claim the token now.
+    if registration().get("locked") != lock:
+        raise Retain("abandon-creation-lock-mismatch")
+    git(owner, "worktree", "unlock", "--", path)
+    if "locked" in registration():
+        raise Retain("abandon-creation-unlock-unverified")
+    return {"checkout": "retained", "reason": "creation-lock-released-unenrolled",
+            "worktree": path, "owner": owner, "released_lock": lock,
+            "next": "ordinary gwt rm, or keep using the unenrolled checkout"}
+
+
+# Terminal removal receipts embed every sibling registration and identity at
+# removal time. Once a removal is terminal and nothing still reconciles it,
+# those snapshots are audit evidence only; keep a digest instead of the bytes.
+COMPACTION_SCHEMA = "gwt-retirement-compaction.v1"
+COMPACTION_KEEP_RECENT = 200
+COMPACTED_RESULT_KEYS = ("siblings_after", "sibling_identities_after")
+COMPACTION_DEPENDENT_TABLES = ("unstarted_removal_recoveries", "removal_reconciliations",
+                               "removal_abort_history", "failed_creations")
+
+
+def compact_result(raw):
+    """Return the compacted receipt, or None when nothing is compactable."""
+    outcome = json.loads(raw)
+    if (not isinstance(outcome, dict) or outcome.get("checkout") != "removed"
+            or "compaction" in outcome
+            or not any(key in outcome for key in COMPACTED_RESULT_KEYS)):
+        return None
+    compacted = dict(outcome)
+    for key in COMPACTED_RESULT_KEYS:
+        if key in outcome:
+            value = outcome[key]
+            compacted[key] = {"schema": COMPACTION_SCHEMA,
+                              "sha256": recovery_digest(value),
+                              "entries": len(value) if isinstance(value, (list, dict)) else None}
+    compacted["compaction"] = {"schema": COMPACTION_SCHEMA,
+                               "result_sha256": hashlib.sha256(raw.encode()).hexdigest()}
+    return json.dumps(compacted, sort_keys=True)
+
+
+def compaction_candidates(db, keep_recent):
+    """Terminal removed rows, newest kept in full, with no dependent recovery rows."""
+    present = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    excluded = " ".join(
+        f"AND r.worktree_id NOT IN (SELECT worktree_id FROM {table})"
+        for table in COMPACTION_DEPENDENT_TABLES if table in present)
+    rows = db.execute(
+        "SELECT r.worktree_id FROM retirement r JOIN worktrees w ON w.id = r.worktree_id "
+        "WHERE r.state = 'removed' AND r.intent IS NULL AND r.result IS NOT NULL "
+        f"{excluded} ORDER BY COALESCE(w.checked_at, w.created_at, 0) DESC, r.worktree_id DESC"
+    ).fetchall()
+    return [row[0] for row in rows[keep_recent:]]
+
+
+def compact_retirement(db, keep_recent, *, apply, vacuum=False, state_dir=None):
+    candidates = compaction_candidates(db, keep_recent)
+    summary_ = {"schema": COMPACTION_SCHEMA, "apply": apply, "keep_recent": keep_recent,
+                "candidates": len(candidates), "compacted": 0, "bytes_before": 0, "bytes_after": 0}
+    for start in range(0, len(candidates), 200):
+        batch = candidates[start:start + 200]
+        updates = []
+        for worktree_id in batch:
+            raw = db.execute("SELECT result FROM retirement WHERE worktree_id=? AND state='removed' "
+                             "AND intent IS NULL", (worktree_id,)).fetchone()
+            if raw is None or raw[0] is None:
+                continue
+            compacted = compact_result(raw[0])
+            if compacted is None:
+                continue
+            summary_["bytes_before"] += len(raw[0])
+            summary_["bytes_after"] += len(compacted)
+            updates.append((compacted, worktree_id, raw[0]))
+        if apply and updates:
+            with db:
+                for compacted, worktree_id, original in updates:
+                    # Compare-and-swap: a changed receipt is left for a later run.
+                    summary_["compacted"] += db.execute(
+                        "UPDATE retirement SET result=? WHERE worktree_id=? AND state='removed' "
+                        "AND intent IS NULL AND result=?", (compacted, worktree_id, original)).rowcount
+        elif updates:
+            summary_["compacted"] += len(updates)
+    if vacuum:
+        database = state_dir / "lifecycle.sqlite"
+        size = database.stat().st_size
+        if shutil.disk_usage(state_dir).free < size:
+            raise Retain("compact-vacuum-needs-free-space-of-ledger-size")
+        db.execute("VACUUM")
+        summary_["file_bytes_before"] = size
+        summary_["file_bytes_after"] = database.stat().st_size
+    return summary_
+
+
 def remove_released(db, row, item, qualification, args):
     if not automatic_holder_contract(item):
         raise Retain("automatic-holder-contract-not-enrolled")
@@ -4597,6 +4747,8 @@ def parser():
         "holder-qualification",
         "creation-token",
         "creation-check",
+        "abandon-creation",
+        "compact",
         "recover-failed-creation",
         "orphan-locks",
         "reconcile-orphan",
@@ -4655,6 +4807,8 @@ def parser():
     result.add_argument("--orphan-path", action="append")
     result.add_argument("--missing-path-id")
     result.add_argument("--prior-identity-file", action="append")
+    result.add_argument("--keep-recent", type=int)
+    result.add_argument("--vacuum", action="store_true")
     return result
 
 
@@ -4804,6 +4958,39 @@ def main(argv=None):
             result = recover_failed_creation(db, get_row(db, args.worktree), args)
         print(json.dumps([result], sort_keys=True))
         return 1 if args.apply and result["checkout"] != "removed" else 0
+    if args.command == "abandon-creation":
+        allowed = {"command", "worktree", "managed_root", "state_dir", "creation_token"}
+        if (any(value is not None and value is not False and value != []
+                for name, value in vars(args).items() if name not in allowed)
+                or not Path(args.worktree).is_absolute()
+                or not args.creation_token or str(uuid.UUID(args.creation_token)) != args.creation_token):
+            raise Retain("abandon-creation-needs-one-absolute-path-and-exact-token")
+        with ledger(args.state_dir, wait_seconds=10) as db:
+            result = abandon_creation(db, args)
+        print(json.dumps([result], sort_keys=True))
+        return 0
+    if args.command == "compact":
+        allowed = {"command", "worktree", "managed_root", "state_dir", "keep_recent", "apply", "vacuum"}
+        if (any(value is not None and value is not False and value != []
+                for name, value in vars(args).items() if name not in allowed)
+                or (args.keep_recent is not None and args.keep_recent < 0)
+                or (args.vacuum and not args.apply)):
+            raise Retain("compact-accepts-only-keep-recent-apply-and-vacuum")
+        keep = COMPACTION_KEEP_RECENT if args.keep_recent is None else args.keep_recent
+        if args.apply:
+            # Never wait behind a lifecycle owner; compaction is optional upkeep.
+            with ledger(args.state_dir) as db:
+                if db is None:
+                    raise Retain("compact-needs-lifecycle-state")
+                result = compact_retirement(db, keep, apply=True, vacuum=args.vacuum,
+                                            state_dir=Path(args.state_dir).expanduser())
+        else:
+            with read_only_ledger(args.state_dir) as db:
+                if db is None:
+                    raise Retain("compact-needs-lifecycle-state")
+                result = compact_retirement(db, keep, apply=False)
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command not in ("orphan-locks", "reconcile-orphan") and (args.orphan_path or args.missing_path_id
                                            or args.prior_identity_file is not None):
         raise Retain("orphan-options-require-orphan-locks")
@@ -4858,6 +5045,9 @@ def main(argv=None):
                 value is not None and value is not False and value != []
                 for name, value in vars(args).items() if name not in allowed)):
             raise Retain("creation-check-needs-one-absolute-path")
+        # Enrollment needs an owner. Refuse before Git creates a locked
+        # checkout that would otherwise be left without a lifecycle record.
+        owner_id(args)
         with read_only_ledger(args.state_dir) as db:
             if db is not None and db.execute("SELECT 1 FROM worktrees WHERE path=?",
                                              (str(Path(args.worktree).resolve()),)).fetchone():

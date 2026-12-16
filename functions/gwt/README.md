@@ -197,6 +197,56 @@ The record reports `checkout: removed` and `native_attempted: false`; it does no
 claim historical preservation checks that GWT did not perform. History, branches
 and the path reservation remain intact. This command never removes files.
 
+## Refused enrollment
+
+`gwt new --finish-managed` runs `creation-check` before Git creates anything.
+That check now also needs an owner (`CODEX_THREAD_ID`, `GWT_OWNER_ID` or
+`--owner`), so the common `set-GWT_OWNER_ID-or-pass-owner` refusal no longer
+leaves a locked checkout behind.
+
+If enrollment still refuses after creation, `gwt new` releases exactly its own
+`gwt-finish.v2:<token>` lock and retains the checkout as an ordinary
+unenrolled worktree. Ordinary non-force `gwt rm` then applies. When the release
+itself cannot run (for example `lifecycle-busy`), `gwt new` prints the retry:
+
+```sh
+gwt finish-abandon-creation --worktree /absolute/task/path --creation-token <uuid>
+```
+
+The same command closes the dead end for checkouts stranded by older clients:
+present directory, `finish-status` reports `not-enrolled`, and the registration
+still has a `gwt-finish.v2:` lock. Take the token from `git worktree list
+--porcelain`. Under the lifecycle lock it requires an exact lock match and no
+ledger row, identity, failed-creation or orphan record that mentions the path
+or token. It only unlocks: files, branch, admin directory and history stay.
+Missing checkouts keep using `gwt prune --orphan-locks` below.
+
+## Ledger compaction
+
+Each terminal native removal receipt embeds a full snapshot of every sibling
+registration and identity (`siblings_after`, `sibling_identities_after`).
+Those are audit evidence once removal is `removed`. On a busy host they grow
+the ledger by about 0.5 MiB per removal.
+
+```sh
+gwt finish-compact                       # dry-run report
+gwt finish-compact --apply               # rewrite eligible receipts
+gwt finish-compact --apply --vacuum      # then shrink the file
+```
+
+Only `removed` rows with no pending intent are eligible. The newest 200 are
+kept in full (`--keep-recent <n>`). Rows referenced by unstarted-removal
+recoveries, reconciliations, abort history or failed creations are kept in
+full. Both snapshots are replaced by their `sha256` digest and entry count. A
+`compaction` object records the original receipt hash. Every other receipt
+field (`checkout`, `child`, preservation booleans, refs) is unchanged. Each
+row is compare-and-swap updated, and repeated runs are no-ops. Incomplete,
+intent and recovery state is never touched. Compaction holds the lifecycle lock
+for its duration (about a minute on a 5 GiB ledger), and other lifecycle
+commands report `lifecycle-busy` meanwhile. `--vacuum` needs free disk space at
+least equal to the ledger size. A receipt hash read before compaction no longer
+matches; read it again with `finish-status --removal-receipt`.
+
 ## Orphan creation locks
 
 `gwt new --finish-managed` locks a new registration with
