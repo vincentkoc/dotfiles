@@ -1352,6 +1352,7 @@ an incomplete result.
 
 A foreground finalized attempt can reach its admission deadline or refuse
 changed custody proof after recording intent and before unlocking the checkout.
+Foreground completion can also report `lsof-failed` at that boundary.
 Inspect the receipt, then bind recovery to its exact hashes:
 
 ```sh
@@ -1398,6 +1399,10 @@ A `preserved-refs-changed` receipt or a published-stack receipt with
 `published_stack_proof_refused=true` must also record `native_attempted=false`
 and `native_lock_preserved=true`. Only `admission-deadline` can qualify through
 the older pre-dispatch receipt shape that omitted the native-attempt field.
+A literal `lsof-failed` result also qualifies only for `completed-finalized-task`
+with both modern pre-unlock facts, explicit `child: null` and no postcheck fields.
+Recovery still requires fresh holder checks, merged proof and all other admission
+checks. Explicit manual and other modes cannot use this exception.
 Missing child proof, attempted unlock, active owners and partial removal still block recovery.
 
 Recovery archives the original text unchanged, advances the generation and

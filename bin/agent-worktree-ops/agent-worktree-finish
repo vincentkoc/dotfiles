@@ -2938,13 +2938,18 @@ def reconcile_unstarted(db, row, args):
                             and outcome.get("native_lock_preserved") is True
                             and ("resolve_undo" in outcome) == ("resolve_undo" in before["contents"]))
     pre_unlock_ref_change = pre_unlock_with_lock and outcome.get("reason") == "preserved-refs-changed"
+    # Foreground completion can lose lsof during the post-intent admission.
+    # Only its modern pre-unlock proof permits fresh metadata reconciliation.
+    completed_lsof_failure = (pre_unlock_with_lock and mode == "completed-finalized-task"
+                              and outcome.get("reason") == "lsof-failed")
     stack_proof_refusal = (pre_unlock_with_lock and mode == "explicit-published-stack"
                            and outcome.get("published_stack_proof_refused") is True)
     if stack_proof_refusal:
         expected.add("published_stack_proof_refused")
     # Only the deadline producer had a known pre-dispatch legacy receipt shape.
     if (outcome.get("checkout") != "unknown"
-            or (outcome.get("reason") != "admission-deadline" and not (pre_unlock_ref_change or stack_proof_refusal))
+            or (outcome.get("reason") != "admission-deadline"
+                and not (pre_unlock_ref_change or stack_proof_refusal or completed_lsof_failure))
             or "child" not in outcome or outcome["child"] is not None
             or not set(outcome) <= expected
             or ("native_attempted" in outcome and outcome["native_attempted"] is not False)
