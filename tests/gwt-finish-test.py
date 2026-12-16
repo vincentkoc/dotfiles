@@ -22,6 +22,7 @@ import types
 import unittest
 import uuid
 from unittest import mock
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12789,6 +12790,191 @@ class RetirementCompactionTests(unittest.TestCase):
         for args in (["--vacuum"], ["--keep-recent", "-1"], ["--reason", "x"]):
             with self.assertRaisesRegex(FINISH.Retain, "compact-accepts-only"):
                 FINISH.main(["compact", "--state-dir", str(self.state), *args])
+
+
+class SnapshotCodecTests(unittest.TestCase):
+    """Large recovery snapshots round-trip byte for byte through the codec."""
+
+    COLUMNS = (("retirement", "inventory"), ("retirement", "intent"),
+               ("unstarted_removal_recoveries", "intent"), ("removal_reconciliations", "fact"),
+               ("removal_abort_history", "fact"))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name).resolve() / "state"
+        big = lambda tag: json.dumps({"schema": "x", "oids": [f"{tag}-{i:040d}" for i in range(400)],
+                                      "unicode": "ünïcødé ✓"}, sort_keys=True)
+        self.shared = big("shared")
+        with FINISH.ledger(self.state, create=True) as db:
+            db.execute("CREATE TABLE unstarted_removal_recoveries (worktree_id TEXT NOT NULL, "
+                       "generation INTEGER NOT NULL, intent TEXT NOT NULL, result TEXT NOT NULL, "
+                       "fact TEXT NOT NULL, PRIMARY KEY(worktree_id, generation))")
+            db.execute("CREATE TABLE removal_reconciliations (worktree_id TEXT PRIMARY KEY, fact TEXT NOT NULL)")
+            db.execute("CREATE TABLE removal_abort_history (worktree_id TEXT NOT NULL, intent_id TEXT NOT NULL, "
+                       "fact TEXT NOT NULL, PRIMARY KEY(worktree_id, intent_id))")
+            db.execute("CREATE TRIGGER removal_abort_history_no_update BEFORE UPDATE ON removal_abort_history "
+                       "BEGIN SELECT RAISE(ABORT, 'abort-history-is-immutable'); END")
+            self.ids = {}
+            for name, state, inventory, intent in (
+                    ("a", "enrolled", self.shared, None), ("b", "enrolled", self.shared, None),
+                    ("small", "enrolled", '{"schema": "x"}', None),
+                    ("pending", "incomplete", big("inv"), big("intent"))):
+                worktree_id = str(uuid.uuid4())
+                db.execute("INSERT INTO worktrees(id, path, identity, created_at, state, reason) "
+                           "VALUES (?, ?, '{}', 0, 'active', 'x')", (worktree_id, "/w/" + name))
+                db.execute("INSERT INTO retirement(worktree_id, state, inventory, intent) VALUES (?, ?, ?, ?)",
+                           (worktree_id, state, inventory, intent))
+                self.ids[name] = worktree_id
+            pending = self.ids["pending"]
+            db.execute("INSERT INTO unstarted_removal_recoveries VALUES (?, 0, ?, '{}', '{}')", (pending, big("intent")))
+            db.execute("INSERT INTO removal_reconciliations VALUES (?, ?)", (pending, big("fact")))
+            db.execute("INSERT INTO removal_abort_history VALUES (?, 'i', ?)", (pending, big("abort")))
+            db.commit()
+        self.before = self.raw()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def raw(self):
+        db = sqlite3.connect(self.state / "lifecycle.sqlite")
+        try:
+            return {(table, column, rowid): value for table, column in self.COLUMNS
+                    for rowid, value in db.execute(f"SELECT rowid, {column} FROM {table}")}
+        finally:
+            db.close()
+
+    def compact(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(FINISH.main(["compact", "--snapshots", "--state-dir", str(self.state),
+                                          *args]), 0)
+        return json.loads(output.getvalue())
+
+    def decoded(self, opener):
+        with opener(self.state) as db:
+            return {(table, column, row["rowid"]): row[column] for table, column in self.COLUMNS
+                    for row in db.execute(f"SELECT rowid, {column} FROM {table}")}
+
+    def test_dry_run_reports_without_writing(self):
+        before = (self.state / "lifecycle.sqlite").read_bytes()
+        report = self.compact("--min-bytes", "1024")
+        self.assertEqual(report["columns"]["retirement.inventory"]["rows"], 3)
+        self.assertEqual(report["columns"]["retirement.inventory"]["distinct"], 2)
+        self.assertNotIn("removal_abort_history.fact", report["columns"])
+        self.assertEqual((self.state / "lifecycle.sqlite").read_bytes(), before)
+
+    def test_apply_round_trips_exact_bytes_and_restore_reverses(self):
+        report = self.compact("--min-bytes", "1024", "--apply", "--vacuum")
+        self.assertTrue(report["complete"])
+        self.assertEqual((report["rows"], report["changed_elsewhere"]), (6, 0))
+        self.assertLess(report["stored_bytes"], report["bytes_before"])
+        stored = self.raw()
+        for key, value in self.before.items():
+            encoded = key[0] != "removal_abort_history" and len(value or "") >= 1024
+            self.assertEqual(FINISH.is_snapshot_ref(stored[key]), encoded, key)
+            if encoded:
+                self.assertEqual(stored[key], FINISH.snapshot_ref(value))
+        db = sqlite3.connect(self.state / "lifecycle.sqlite")
+        self.assertEqual(db.execute("SELECT count(*) FROM snapshot_blobs").fetchone()[0], 4)  # equal values share a blob
+        db.close()
+        # Both lifecycle connections return the original text exactly.
+        self.assertEqual(self.decoded(FINISH.ledger), self.before)
+        self.assertEqual(self.decoded(FINISH.read_only_ledger), self.before)
+        self.assertEqual(self.compact("--min-bytes", "1024", "--apply")["rows"], 0)
+        restored = self.compact("--restore", "--apply")
+        self.assertEqual((restored["rows"], restored["blobs_swept"]), (6, 4))
+        self.assertEqual(self.raw(), self.before)
+
+    def test_compare_and_swap_skips_a_row_changed_meanwhile(self):
+        original = FINISH.load_snapshot
+        with mock.patch.object(FINISH, "load_snapshot", side_effect=lambda db, ref: "tampered"):
+            with FINISH.ledger(self.state) as db:
+                FINISH.ensure_snapshot_schema(db)
+                rowid = db.execute("SELECT rowid FROM retirement WHERE worktree_id=?",
+                                   (self.ids["pending"],)).fetchone()[0]
+                with self.assertRaisesRegex(FINISH.Retain, "snapshot-round-trip-mismatch"):
+                    FINISH.encode_snapshot_row(db, "retirement", "intent", rowid, 1024)
+        stored = self.raw()
+        rowid = next(key[2] for key in stored if key[:2] == ("retirement", "intent") and stored[key])
+        self.assertEqual(stored[("retirement", "intent", rowid)], self.before[("retirement", "intent", rowid)])
+
+        def changes_target(db, ref):
+            db.execute("UPDATE retirement SET intent='{\"moved\": 1}' WHERE worktree_id=?",
+                       (self.ids["pending"],))
+            return original(db, ref)
+
+        with mock.patch.object(FINISH, "load_snapshot", side_effect=changes_target):
+            with FINISH.ledger(self.state) as db:
+                outcome = FINISH.encode_snapshot_row(db, "retirement", "intent", rowid, 1024)
+        self.assertEqual(outcome["changed"], 0)
+        self.assertEqual(self.raw()[("retirement", "intent", rowid)], '{"moved": 1}')
+
+    def test_lifecycle_predicates_match_either_stored_form(self):
+        self.compact("--min-bytes", "1024", "--apply")
+        intent = self.before[next(key for key in self.before if key[:2] == ("retirement", "intent")
+                                  and self.before[key])]
+        with FINISH.ledger(self.state) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM retirement WHERE intent IN (?, ?)",
+                                        FINISH.snapshot_forms(intent)).fetchone()[0], 1)
+
+    def test_decoder_fails_closed(self):
+        self.compact("--min-bytes", "1024", "--apply")
+        db = sqlite3.connect(self.state / "lifecycle.sqlite")
+        digest = FINISH.snapshot_ref(self.shared)[len(FINISH.SNAPSHOT_PREFIX):]
+        db.execute("UPDATE snapshot_blobs SET data=? WHERE digest=?", (zlib.compress(b'{"forged": 1}'), digest))
+        db.commit()
+        with FINISH.ledger(self.state) as ledger_db:
+            with self.assertRaisesRegex(FINISH.Retain, "snapshot-blob-digest-mismatch"):
+                ledger_db.execute("SELECT inventory FROM retirement WHERE worktree_id=?",
+                                  (self.ids["a"],)).fetchone()
+        db.execute("DELETE FROM snapshot_blobs WHERE digest=?", (digest,))
+        db.commit()
+        db.close()
+        with FINISH.ledger(self.state) as ledger_db:
+            with self.assertRaisesRegex(FINISH.Retain, "snapshot-blob-missing"):
+                ledger_db.execute("SELECT inventory FROM retirement WHERE worktree_id=?",
+                                  (self.ids["a"],)).fetchone()
+
+    def test_older_reader_refuses_through_its_value_error_path(self):
+        self.compact("--min-bytes", "1024", "--apply")
+        db = sqlite3.connect(self.state / "lifecycle.sqlite")
+        db.row_factory = sqlite3.Row  # what an older gwt opens
+        inventory = db.execute("SELECT inventory FROM retirement WHERE worktree_id=?",
+                               (self.ids["a"],)).fetchone()["inventory"]
+        db.close()
+        # Older CLIs catch ValueError and report state-or-proof-unavailable.
+        with self.assertRaises(ValueError):
+            json.loads(inventory)
+
+    def test_migration_never_waits_for_the_lifecycle_lock(self):
+        fd = os.open(self.state / "lifecycle.lock", os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(FINISH.Retain, "lifecycle-busy"):
+                FINISH.main(["compact", "--snapshots", "--apply", "--state-dir", str(self.state)])
+        finally:
+            os.close(fd)
+        real, calls = FINISH.ledger, []
+
+        def busy_after_first(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:
+                raise FINISH.Retain("lifecycle-busy")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(FINISH, "ledger", side_effect=busy_after_first):
+            report = FINISH.migrate_snapshots(self.state, apply=True, min_bytes=1024, slice_seconds=0)
+        self.assertEqual((report["stopped"], report["complete"]), ("lifecycle-busy", False))
+        self.assertEqual(report["rows"] + report["remaining"], 6)
+        resumed = self.compact("--min-bytes", "1024", "--apply")
+        self.assertEqual(report["rows"] + resumed["rows"], 6)
+        self.assertEqual(self.decoded(FINISH.ledger), self.before)
+
+    def test_options_are_bounded(self):
+        for args in (["--vacuum"], ["--keep-recent", "1"], ["--restore", "--min-bytes", "5"],
+                     ["--min-bytes", "0"]):
+            with self.assertRaisesRegex(FINISH.Retain, "compact-snapshots-accepts-only"):
+                FINISH.main(["compact", "--snapshots", "--state-dir", str(self.state), *args])
 
 
 if __name__ == "__main__":

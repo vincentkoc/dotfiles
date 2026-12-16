@@ -24,6 +24,7 @@ import time
 import types
 from urllib.parse import quote
 import uuid
+import zlib
 
 
 HOLDER_SCHEMA = "gwt-finish-holder-qualification.v1"
@@ -427,7 +428,7 @@ def ledger(state_dir, *, create=False, wait_seconds=0, operation_deadline=None):
             )
             os.close(fresh)
         db = sqlite3.connect(database, timeout=1)
-        db.row_factory = sqlite3.Row
+        db.row_factory = snapshot_row_factory
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA synchronous = FULL")
         db.execute("PRAGMA fullfsync = ON")
@@ -498,7 +499,7 @@ def read_only_ledger(state_dir):
                 raise Retain("lifecycle-sidecar-requires-recovery")
         before = private_file(database)
         db = sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)
-        db.row_factory = sqlite3.Row
+        db.row_factory = snapshot_row_factory
         yield db
         after = database.lstat()
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
@@ -2363,6 +2364,234 @@ def compact_retirement(db, keep_recent, *, apply, vacuum=False, state_dir=None):
     return summary_
 
 
+SNAPSHOT_SCHEMA = "gwt-snapshot-codec.v1"
+# A stored reference is deliberately not JSON: an older gwt that parses it
+# raises ValueError, which its CLI already reports as state-or-proof-unavailable.
+SNAPSHOT_PREFIX = "gwt-snapshot.v1:sha256:"
+SNAPSHOT_MIN_BYTES = 64 * 1024
+SNAPSHOT_SLICE_SECONDS = 2.0
+SNAPSHOT_COLUMNS = (("retirement", "inventory"), ("retirement", "intent"),
+                    ("unstarted_removal_recoveries", "intent"),
+                    ("unstarted_removal_recoveries", "result"),
+                    ("unstarted_removal_recoveries", "fact"),
+                    ("removal_reconciliations", "fact"))
+# Append-only tables guarded by no-update triggers stay plaintext.
+SNAPSHOT_IMMUTABLE_TABLES = ("removal_abort_history",)
+
+
+def snapshot_ref(text):
+    return SNAPSHOT_PREFIX + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def snapshot_forms(text):
+    """Both stored forms of one value, for compare-and-swap predicates."""
+    return (text, snapshot_ref(text)) if text is not None else (None, None)
+
+
+def is_snapshot_ref(value):
+    return isinstance(value, str) and value.startswith(SNAPSHOT_PREFIX)
+
+
+def load_snapshot(db, ref):
+    digest = ref[len(SNAPSHOT_PREFIX):]
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise Retain("snapshot-reference-malformed")
+    cursor = db.cursor()
+    cursor.row_factory = None
+    try:
+        row = cursor.execute("SELECT codec, raw_bytes, data FROM snapshot_blobs WHERE digest=?",
+                             (digest,)).fetchone()
+    except sqlite3.OperationalError as error:
+        raise Retain("snapshot-blob-missing") from error
+    finally:
+        cursor.close()
+    if row is None:
+        raise Retain("snapshot-blob-missing")
+    codec, size, packed = row
+    if codec != "zlib" or not isinstance(packed, bytes):
+        raise Retain("snapshot-codec-unsupported")
+    try:
+        data = zlib.decompress(packed)
+    except zlib.error as error:
+        raise Retain("snapshot-blob-corrupt") from error
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise Retain("snapshot-blob-digest-mismatch")
+    return data.decode("utf-8")
+
+
+def snapshot_row_factory(cursor, row):
+    if any(is_snapshot_ref(value) for value in row):
+        row = tuple(load_snapshot(cursor.connection, value) if is_snapshot_ref(value) else value
+                    for value in row)
+    return sqlite3.Row(cursor, row)
+
+
+def raw_cursor(db):
+    cursor = db.cursor()
+    cursor.row_factory = None
+    return cursor
+
+
+def snapshot_tables(db):
+    present = {name for (name,) in raw_cursor(db).execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    return [(table, column) for table, column in SNAPSHOT_COLUMNS if table in present]
+
+
+def snapshot_candidates(db, *, restore, min_bytes):
+    width = len(SNAPSHOT_PREFIX)
+    found = []
+    for table, column in snapshot_tables(db):
+        if restore:
+            where = f"substr({column}, 1, {width}) = ?"
+            params = (SNAPSHOT_PREFIX,)
+        else:
+            where = f"length({column}) >= ? AND substr({column}, 1, {width}) != ?"
+            params = (min_bytes, SNAPSHOT_PREFIX)
+        found.extend((table, column, rowid) for (rowid,) in raw_cursor(db).execute(
+            f"SELECT rowid FROM {table} WHERE {column} IS NOT NULL AND {where} ORDER BY rowid", params))
+    return found
+
+
+def ensure_snapshot_schema(db):
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS snapshot_blobs (digest TEXT PRIMARY KEY, "
+                   "codec TEXT NOT NULL, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL)")
+
+
+def encode_snapshot_row(db, table, column, rowid, min_bytes):
+    current = raw_cursor(db).execute(f"SELECT {column} FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+    if current is None or current[0] is None or is_snapshot_ref(current[0]) \
+            or len(current[0].encode("utf-8")) < min_bytes:
+        return None
+    text = current[0]
+    data = text.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    ref = SNAPSHOT_PREFIX + digest
+    packed = zlib.compress(data, 6)
+    if zlib.decompress(packed) != data:
+        raise Retain("snapshot-round-trip-mismatch")
+    with db:
+        db.execute("INSERT OR IGNORE INTO snapshot_blobs VALUES (?, 'zlib', ?, ?)",
+                   (digest, len(data), packed))
+        # Read back through the same decoder every reader uses before the swap.
+        if load_snapshot(db, ref) != text:
+            raise Retain("snapshot-round-trip-mismatch")
+        changed = db.execute(f"UPDATE {table} SET {column}=? WHERE rowid=? AND {column}=?",
+                             (ref, rowid, text)).rowcount
+    return {"changed": changed, "bytes_before": len(data), "stored": len(packed)}
+
+
+def restore_snapshot_row(db, table, column, rowid):
+    current = raw_cursor(db).execute(f"SELECT {column} FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+    if current is None or not is_snapshot_ref(current[0]):
+        return None
+    text = load_snapshot(db, current[0])
+    if snapshot_ref(text) != current[0]:
+        raise Retain("snapshot-round-trip-mismatch")
+    with db:
+        changed = db.execute(f"UPDATE {table} SET {column}=? WHERE rowid=? AND {column}=?",
+                             (text, rowid, current[0])).rowcount
+    return {"changed": changed, "bytes_before": 0, "stored": len(text.encode("utf-8"))}
+
+
+def sweep_snapshot_blobs(db):
+    present = {name for (name,) in raw_cursor(db).execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "snapshot_blobs" not in present:
+        return 0
+    width = len(SNAPSHOT_PREFIX)
+    referenced = set()
+    for table, column in snapshot_tables(db):
+        referenced.update(value[width:] for (value,) in raw_cursor(db).execute(
+            f"SELECT DISTINCT {column} FROM {table} WHERE substr({column}, 1, {width}) = ?",
+            (SNAPSHOT_PREFIX,)))
+    stale = [digest for (digest,) in raw_cursor(db).execute("SELECT digest FROM snapshot_blobs")
+             if digest not in referenced]
+    with db:
+        db.executemany("DELETE FROM snapshot_blobs WHERE digest=?", [(digest,) for digest in stale])
+    return len(stale)
+
+
+def snapshot_report(db, *, restore, min_bytes):
+    """Read-only plan: rows and bytes per column, without compressing anything."""
+    columns = {}
+    for table, column, rowid in snapshot_candidates(db, restore=restore, min_bytes=min_bytes):
+        (value,) = raw_cursor(db).execute(f"SELECT {column} FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+        entry = columns.setdefault(f"{table}.{column}", {"rows": 0, "bytes": 0, "distinct": set()})
+        entry["rows"] += 1
+        entry["bytes"] += len(value.encode("utf-8"))
+        entry["distinct"].add(value if restore else snapshot_ref(value))
+    return {name: {"rows": entry["rows"], "bytes": entry["bytes"], "distinct": len(entry["distinct"])}
+            for name, entry in sorted(columns.items())}
+
+
+def migrate_snapshots(state_dir, *, apply, restore=False, vacuum=False,
+                      min_bytes=SNAPSHOT_MIN_BYTES, slice_seconds=SNAPSHOT_SLICE_SECONDS):
+    summary_ = {"schema": SNAPSHOT_SCHEMA, "apply": apply, "direction": "restore" if restore else "encode",
+                "min_bytes": min_bytes, "skipped_tables": list(SNAPSHOT_IMMUTABLE_TABLES)}
+    if not apply:
+        with read_only_ledger(state_dir) as db:
+            if db is None:
+                raise Retain("compact-needs-lifecycle-state")
+            summary_["columns"] = snapshot_report(db, restore=restore, min_bytes=min_bytes)
+        return summary_
+    summary_.update({"rows": 0, "changed_elsewhere": 0, "bytes_before": 0, "stored_bytes": 0,
+                     "complete": False})
+    pending = None
+    while True:
+        try:
+            # Never wait behind a lifecycle owner: hold the lock for one short
+            # slice, then let waiting owners in. A busy re-entry stops cleanly;
+            # every row is an independent compare-and-swap, so a rerun resumes.
+            with ledger(state_dir) as db:
+                if db is None:
+                    raise Retain("compact-needs-lifecycle-state")
+                if pending is None:
+                    if not restore:
+                        ensure_snapshot_schema(db)
+                    pending = snapshot_candidates(db, restore=restore, min_bytes=min_bytes)
+                    summary_["candidates"] = len(pending)
+                until = time.monotonic() + slice_seconds
+                first = True
+                # Each slice advances at least one row, so a rerun always progresses.
+                while pending and (first or time.monotonic() < until):
+                    first = False
+                    table, column, rowid = pending.pop(0)
+                    outcome = (restore_snapshot_row(db, table, column, rowid) if restore
+                               else encode_snapshot_row(db, table, column, rowid, min_bytes))
+                    if outcome is None:
+                        continue
+                    if outcome["changed"] != 1:
+                        summary_["changed_elsewhere"] += 1
+                        continue
+                    summary_["rows"] += 1
+                    summary_["bytes_before"] += outcome["bytes_before"]
+                    summary_["stored_bytes"] += outcome["stored"]
+                if pending:
+                    continue
+                summary_["blobs_swept"] = sweep_snapshot_blobs(db)
+                summary_["complete"] = True
+                if vacuum:
+                    database = Path(state_dir).expanduser() / "lifecycle.sqlite"
+                    size = database.stat().st_size
+                    if shutil.disk_usage(database.parent).free < 2 * size:
+                        raise Retain("compact-vacuum-needs-free-space-of-twice-ledger-size")
+                    db.execute("VACUUM")
+                    summary_["file_bytes_before"] = size
+                    summary_["file_bytes_after"] = database.stat().st_size
+                return summary_
+        except Retain as error:
+            if str(error) != "lifecycle-busy" or pending is None:
+                raise
+            summary_["stopped"] = "lifecycle-busy"
+            summary_["remaining"] = len(pending)
+            return summary_
+        finally:
+            if pending:
+                time.sleep(0.05)
+
+
 def remove_released(db, row, item, qualification, args):
     if not automatic_holder_contract(item):
         raise Retain("automatic-holder-contract-not-enrolled")
@@ -3050,8 +3279,9 @@ def reconcile_unstarted(db, row, args):
                        (row["id"], item["generation"], item["intent"], item["result"], json.dumps(fact, sort_keys=True)))
             changed = db.execute("UPDATE retirement SET state='enrolled', generation=generation+1, "
                                  "intent=NULL, result=NULL, inventory=NULL WHERE worktree_id=? "
-                                 "AND generation=? AND state='incomplete' AND intent=? AND result=?",
-                                 (row["id"], item["generation"], item["intent"], item["result"])).rowcount
+                                 "AND generation=? AND state='incomplete' AND intent IN (?, ?) AND result=?",
+                                 (row["id"], item["generation"], *snapshot_forms(item["intent"]),
+                                  item["result"])).rowcount
             if changed != 1:
                 raise Retain("reconciliation-attempt-changed")
             db.execute("DELETE FROM owner_releases WHERE worktree_id=?", (row["id"],))
@@ -4009,8 +4239,9 @@ def recover_missing(db, row, args):
         record["result"] = result
         with db:
             changed = db.execute("UPDATE retirement SET state='enrolled', intent=NULL "
-                                 "WHERE worktree_id=? AND generation=? AND state='recovery-pending' AND intent=?",
-                                 (row["id"], args.generation, json.dumps(record["intent"], sort_keys=True))).rowcount
+                                 "WHERE worktree_id=? AND generation=? AND state='recovery-pending' AND intent IN (?, ?)",
+                                 (row["id"], args.generation,
+                                  *snapshot_forms(json.dumps(record["intent"], sort_keys=True)))).rowcount
             if changed != 1:
                 raise Retain("recovery-final-cas-failed")
             db.execute("UPDATE worktrees SET identity=? WHERE id=? AND identity=?",
@@ -4811,6 +5042,9 @@ def parser():
     result.add_argument("--prior-identity-file", action="append")
     result.add_argument("--keep-recent", type=int)
     result.add_argument("--vacuum", action="store_true")
+    result.add_argument("--snapshots", action="store_true")
+    result.add_argument("--restore", action="store_true")
+    result.add_argument("--min-bytes", type=int)
     return result
 
 
@@ -4970,6 +5204,20 @@ def main(argv=None):
         with ledger(args.state_dir, wait_seconds=10) as db:
             result = abandon_creation(db, args)
         print(json.dumps([result], sort_keys=True))
+        return 0
+    if args.command == "compact" and args.snapshots:
+        allowed = {"command", "worktree", "managed_root", "state_dir", "snapshots", "restore",
+                   "min_bytes", "apply", "vacuum"}
+        if (any(value is not None and value is not False and value != []
+                for name, value in vars(args).items() if name not in allowed)
+                or (args.min_bytes is not None and args.min_bytes < 1)
+                or (args.restore and args.min_bytes is not None)
+                or (args.vacuum and not args.apply)):
+            raise Retain("compact-snapshots-accepts-only-restore-min-bytes-apply-and-vacuum")
+        result = migrate_snapshots(
+            args.state_dir, apply=args.apply, restore=args.restore, vacuum=args.vacuum,
+            min_bytes=SNAPSHOT_MIN_BYTES if args.min_bytes is None else args.min_bytes)
+        print(json.dumps(result, sort_keys=True))
         return 0
     if args.command == "compact":
         allowed = {"command", "worktree", "managed_root", "state_dir", "keep_recent", "apply", "vacuum"}
