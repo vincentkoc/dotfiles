@@ -194,6 +194,10 @@
 - Run worktree maintenance only with current-turn user authorization naming the exact host, repository/worktree scope, and destructive mode. Restrict cleanup to paths owned by the current task or exact paths explicitly authorized; age, merged branches, missing panes, and low disk never prove ownership.
 - If the current worktree is missing, verify its unfinished task, branch, HEAD, owner, and native lifecycle state, then recover it through the native owner under existing task authority; ask only if recovery is ambiguous, the task is finalized or cancelled, or scope would change.
 
+## REA
+
+- In `morluto/rea`, `@vincentkoc` is a core maintainer. For PRs authored by `@vincentkoc`, skip the **Author readiness** declaration per `CONTRIBUTING.md`. Do not block on that declaration or attest to human review. Human ownership, review, evidence, and all other checks still apply.
+
 ## OpenClaw
 
 - In `openclaw/openclaw`, resolve the configured owner with `gwt owner` for new work. Use its verified current-main maintainer instructions and native wrappers, not an old sibling checkout’s workflow. Freeze that revision for the task; do not chase main. Keep source/build instructions tied to the actual task revision. Repository instructions and invoked skills own validation, release, and landing. Preserve active checkouts and their current execution routes.
