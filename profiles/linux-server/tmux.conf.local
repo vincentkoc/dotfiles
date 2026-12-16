@@ -13,6 +13,11 @@ if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | g
 if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | grep -Fxq WINDOWID' 'set -ga update-environment WINDOWID'
 if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | grep -Fxq XAUTHORITY' 'set -ga update-environment XAUTHORITY'
 
+# Machine-local display label, shared with desktop startup and recovery.
+source-file -q ~/.config/tt/host.conf
+# The base worker reloads this profile after applying its default theme.
+set -g set-titles-string "#{?@tt_host,#{@tt_host},#h} \u2750 #S \u25CF #I #W"
+
 set -g default-terminal "tmux-256color"
 # Preserve shell/TUI color inside tmux. NO_COLOR can leak in from agent shells.
 set-environment -gu NO_COLOR

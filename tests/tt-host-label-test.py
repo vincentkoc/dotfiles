@@ -132,15 +132,30 @@ class HostLabelTest(unittest.TestCase):
         self.recovery_theme()
         self.assert_display('workstation')
 
-    def test_linux_direct_status_parity(self):
+    def test_linux_startup_and_final_worker_reload(self):
         linux = (REPO / 'profiles/linux-server/tmux.conf.local').read_text()
-        line = re.search(r'^set -g status-right .*$', linux, re.M)[0]
-        decoded = re.sub(r'\\u([0-9A-Fa-f]{4})', lambda m: chr(int(m[1], 16)), line)
-        desktop = re.search(r'^set -g status-right .*$', LOCAL, re.M)[0]
-        self.assertEqual(decoded, desktop.removesuffix(' #!important'))
-        self.label()
-        self.source('source-file -q ~/.config/tt/host.conf\n' + line)
-        self.assertTrue(self.run_tmux('display', '-p', '#{E:status-right}').endswith('@workstation '))
+        for option in ('status-right', 'set-titles-string'):
+            line = re.search(r'^set -g ' + option + r' .*$', linux, re.M)[0]
+            decoded = re.sub(r'\\u([0-9A-Fa-f]{4})', lambda m: chr(int(m[1], 16)), line)
+            desktop = re.search(r'^set -g ' + option + r' .*$', LOCAL, re.M)[0]
+            self.assertEqual(decoded, desktop.removesuffix(' #!important'))
+        # Source the real profile, including its optional host file, in order.
+        # Its bindings stay deferred; the base configuration worker never runs.
+        for label in (None, 'workstation', 'other-workstation'):
+            with self.subTest(label=label):
+                if label:
+                    self.label(label)
+                for _ in range(2):
+                    self.source(linux)
+                    self.assert_display(label or self.native_host)
+                    # Model the base worker's default theme before its final
+                    # local-profile reload, without running its cleanup hooks.
+                    self.run_tmux('set', '-g', 'set-titles-string', '#h #S #W')
+                    self.run_tmux('set', '-g', 'status-right', '#h')
+                    self.source(linux)
+                    self.assert_display(label or self.native_host)
+                self.run_tmux('rename-window', '-t', 'fixture:', 'renamed')
+                self.assert_display(label or self.native_host)
 
 
 if __name__ == '__main__':

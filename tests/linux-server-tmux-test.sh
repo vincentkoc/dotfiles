@@ -14,12 +14,21 @@ has_line() {
   grep -Fxq -- "$1" "$config" || fail "missing config line: $1"
 }
 
-# Only options, deferred bindings, and exact global-environment probes may run.
+# Only options, deferred bindings, and the exact startup contracts below may run.
 LC_ALL=C grep -q '[^ -~]' "$config" && fail 'config must remain ASCII'
 awk '
   /^[[:space:]]*($|#)/ { next }
   continuation { continuation = /\\$/; next }
   /^tmux_conf_[a-z_0-9]+=([a-z]+)$/ { next }
+  # These exact startup commands are the only non-option exceptions.
+  $0 == "source-file -q ~/.config/tt/host.conf" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -gu NO_COLOR" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -g CLICOLOR 1" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -g CLICOLOR_FORCE 1" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -gu FORCE_COLOR" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -g COLORTERM truecolor" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -gu TERMINFO" { if (guard || seen[$0]++) invalid = 1; next }
+  $0 == "set-environment -g TERMINFO_DIRS \"$HOME/.terminfo:/usr/share/terminfo\"" { if (guard || seen[$0]++) invalid = 1; next }
   /^%if / { if (guard) invalid = 1; guard = $0; appends = 0; next }
   /^%endif$/ { if (!guard || appends != 1) invalid = 1; guard = ""; next }
   /^if-shell / {
@@ -45,6 +54,10 @@ awk '
     }
     next
   }
+  $0 == "set -as terminal-overrides \047,xterm*:Ms=\\E]52;%?%p1%l%t%p1%s%ec%;;%p2%s\\007\047" {
+    if (guard != "%if \047#{==:#{m/r:(^| )xterm[*]:Ms=[\\\\]E[]]52;%[?]%p1%l%t%p1%s%ec%;;%p2%s[\\\\]007($| ),#{terminal-overrides}},0}\047" || appends++ || seen[$0]++) invalid = 1
+    next
+  }
   guard { print "unexpected guarded command: " $0; invalid = 1; next }
   /^(set|setw) -g(a)? / && !/;/ { next }
   /^unbind -n C-l$/ { next }
@@ -52,13 +65,22 @@ awk '
   { print "unexpected top-level command: " $0; invalid = 1 }
   END { exit invalid || continuation || guard }
 ' "$config" || fail 'unsafe top-level config command'
-if grep -Eq '/Users/|/opt/homebrew|pbcopy|reattach-to-user-namespace|set-environment|set-hook|pane-border-(status|format)|#\(' "$config"; then
+if grep -Eq '/Users/|/opt/homebrew|pbcopy|reattach-to-user-namespace|set-hook|pane-border-(status|format)|#\(' "$config"; then
   fail 'desktop paths, shell segments, or out-of-scope state changes'
 fi
 
 while IFS= read -r line; do
   has_line "$line"
 done <<'OPTIONS'
+source-file -q ~/.config/tt/host.conf
+set-environment -gu NO_COLOR
+set-environment -g CLICOLOR 1
+set-environment -g CLICOLOR_FORCE 1
+set-environment -gu FORCE_COLOR
+set-environment -g COLORTERM truecolor
+set-environment -gu TERMINFO
+set-environment -g TERMINFO_DIRS "$HOME/.terminfo:/usr/share/terminfo"
+set -as terminal-overrides ',xterm*:Ms=\E]52;%?%p1%l%t%p1%s%ec%;;%p2%s\007'
 set -g default-terminal "tmux-256color"
 set -g allow-passthrough on
 set -g extended-keys on
@@ -102,7 +124,7 @@ for capability in "${capabilities[@]}"; do
 done
 
 # These direct formats must match the canonical desktop values after decoding.
-for option in status-left status-right window-status-format window-status-current-format; do
+for option in set-titles-string status-left status-right window-status-format window-status-current-format; do
   actual="$(grep -E "^(set|setw) -g $option " "$config")"
   expected="$(grep -E "^(set|setw) -g $option " "$repo/.tmux.conf.local")"
   expected="${expected% #!important}"
@@ -124,7 +146,7 @@ fi
 for entry in DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK SSH_AGENT_PID SSH_CONNECTION WINDOWID XAUTHORITY; do
   has_line "if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | grep -Fxq $entry' 'set -ga update-environment $entry'"
 done
-for escape in E0B0 E0B2 2750 2328 2197 2687 268F; do
+for escape in E0B0 E0B2 2750 25CF 2328 2197 2687 268F; do
   grep -Fq "\\u$escape" "$config" || fail "missing escaped glyph: $escape"
 done
 for binding in 'bind N display-popup' 'bind -T root MouseDown3Pane if-shell' \
@@ -132,7 +154,7 @@ for binding in 'bind N display-popup' 'bind -T root MouseDown3Pane if-shell' \
   line="$(grep -F "$binding" "$config")"
   [[ -n "$line" ]] || fail "missing binding: $binding"
 done
-grep -Fq 'pane-menu #{pane_id} #{mouse_x} #{mouse_y} #{client_name}' "$config"
+grep -Fq 'pane-menu #{pane_id} #{mouse_x} #{mouse_y} #{q:client_name}' "$config"
 grep -Fq 'note edit #{pane_id}' "$config"
 grep -Fq -- '-t "#{pane_id}" -T "note: #{session_name}:#{window_index}.#{pane_index}" -x "#{pane_left}" -y "#{pane_top}"' "$config"
 grep -Fq '#{||:#{==:#{pane_current_command},mosh-client},#{==:#{pane_current_command},ssh}}' "$config"
@@ -152,15 +174,17 @@ note_command="${binding_args[${#binding_args[@]}-1]}"
 [[ "$note_command" == "\"\$HOME/.local/bin/tt\" note edit #{pane_id}" ]] || fail 'unexpected note command'
 line="$(grep '^bind -T root MouseDown3Pane ' "$config")"
 eval "capture_binding ${line#bind }"
-[[ "${#binding_args[@]}" == 8 && "${binding_args[6]}" == 'select-pane -t = \; send-keys -M' ]] ||
+[[ "${#binding_args[@]}" == 10 && "${binding_args[4]}" == -t &&
+   "${binding_args[5]}" == = && "${binding_args[6]}" == -F && "${binding_args[8]}" == 'select-pane -t = \; send-keys -M' ]] ||
   fail 'unexpected mouse passthrough'
-passthrough="${binding_args[5]}"
-menu_action="${binding_args[7]}"
+passthrough="${binding_args[7]}"
+menu_action="${binding_args[9]}"
 [[ "$menu_action" == 'run-shell -b '* ]] || fail 'unexpected menu action'
 eval "capture_binding ${menu_action#run-shell }"
-[[ "${#binding_args[@]}" == 2 && "${binding_args[0]}" == -b ]] || fail 'unexpected menu arguments'
-pane_command="${binding_args[1]}"
-[[ "$pane_command" == "\"\$HOME/.local/bin/tt\" pane-menu #{pane_id} #{mouse_x} #{mouse_y} #{client_name}" ]] ||
+[[ "${#binding_args[@]}" == 4 && "${binding_args[0]}" == -b &&
+   "${binding_args[1]}" == -t && "${binding_args[2]}" == = ]] || fail 'unexpected menu arguments'
+pane_command="${binding_args[3]}"
+[[ "$pane_command" == "TMUX=#{q:socket_path},0,0 \"\$HOME/.local/bin/tt\" pane-menu #{pane_id} #{mouse_x} #{mouse_y} #{q:client_name}" ]] ||
   fail 'unexpected pane command'
 
 temporary="$(mktemp -d)"
@@ -170,6 +194,7 @@ mkdir -p "$stub_home/.local/bin"
 cat >"$stub_home/.local/bin/tt" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\0' "$0" "$@" >"$TT_BINDING_LOG"
+printf '%s' "${TMUX:-}" >"$TT_BINDING_LOG.tmux"
 STUB
 chmod +x "$stub_home/.local/bin/tt"
 for action in note pane; do
@@ -182,8 +207,12 @@ for action in note pane; do
   command="${command//'#{pane_id}'/%42}"
   command="${command//'#{mouse_x}'/17}"
   command="${command//'#{mouse_y}'/23}"
-  command="${command//'#{client_name}'//dev/pts/99}"
+  command="${command//'#{q:client_name}'//dev/pts/99}"
+  command="${command//'#{q:socket_path}'/fixture-socket}"
   HOME="$stub_home" TT_BINDING_LOG="$temporary/args" bash --noprofile --norc -c "$command"
+  if [[ "$action" == pane ]]; then
+    [[ "$(cat "$temporary/args.tmux")" == fixture-socket,0,0 ]] || fail 'pane socket context differs'
+  fi
   recorded=()
   while IFS= read -r -d '' argument; do recorded+=("$argument"); done <"$temporary/args"
   [[ "${#recorded[@]}" == "${#expected_args[@]}" ]] || fail "$action argument count"
