@@ -22,6 +22,7 @@ TAIL_LIMIT = 16 * 1024
 TESTS = (
     ("mttc-test.py", 30),
     ("tt-palette-live-test.py", 30),
+    ("tt-host-label-test.py", 30),
     ("tt-new-window-test.py", 60),
     ("tt-safety-test.py", 60),
     ("tt-topology-gate-test.sh", 60),

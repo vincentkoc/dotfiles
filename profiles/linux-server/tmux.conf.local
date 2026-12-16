@@ -13,6 +13,11 @@ if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | g
 if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | grep -Fxq WINDOWID' 'set -ga update-environment WINDOWID'
 if-shell '! tmux -N -S #{q:socket_path} show-options -gqv update-environment | grep -Fxq XAUTHORITY' 'set -ga update-environment XAUTHORITY'
 
+# Machine-local display label, shared with desktop startup and recovery.
+source-file -q ~/.config/tt/host.conf
+# The base worker reloads this profile after applying its default theme.
+set -g set-titles-string "#{?@tt_host,#{@tt_host},#h} \u2750 #S \u25CF #I #W"
+
 set -g default-terminal "tmux-256color"
 # Preserve shell/TUI color inside tmux. NO_COLOR can leak in from agent shells.
 set-environment -gu NO_COLOR
@@ -65,7 +70,7 @@ setw -g window-active-style "fg=#c0caf5,bg=#1a1b26"
 set -g status-left-length 32
 set -g status-left "#[fg=#15161e,bg=#ff9e64,bold] \u2750 #S #[fg=#ff9e64,bg=#1a1b26,none]\uE0B0 "
 set -g status-right-length 120
-set -g status-right "#[fg=#565f89,bg=#1a1b26]#{?client_prefix,\u2328 ,  }#{?mouse,\u2197 ,  }#{?session_many_attached,\u2687 ,}#{?pane_synchronized,\u268F ,}#[fg=#9ece6a,bg=#1a1b26,none]\uE0B2#[fg=#1a1b26,bg=#9ece6a,bold] CX SAVE #[fg=#f7768e,bg=#9ece6a,none]\uE0B2#[fg=#c0caf5,bg=#f7768e,bold] %R %d %b #{user}@#h "
+set -g status-right "#[fg=#565f89,bg=#1a1b26]#{?client_prefix,\u2328 ,  }#{?mouse,\u2197 ,  }#{?session_many_attached,\u2687 ,}#{?pane_synchronized,\u268F ,}#[fg=#9ece6a,bg=#1a1b26,none]\uE0B2#[fg=#1a1b26,bg=#9ece6a,bold] CX SAVE #[fg=#f7768e,bg=#9ece6a,none]\uE0B2#[fg=#c0caf5,bg=#f7768e,bold] %R %d %b #{user}@#{?@tt_host,#{@tt_host},#h} "
 setw -g window-status-separator ""
 setw -g window-status-format "#[fg=#1a1b26,bg=#1a1b26,none]\uE0B0#[fg=#565f89,bg=#1a1b26,none] #I #W #[fg=#1a1b26,bg=#1a1b26,none]\uE0B0"
 setw -g window-status-current-format "#[fg=#1a1b26,bg=#7aa2f7,none]\uE0B0#[fg=#1a1b26,bg=#7aa2f7,bold] #I #W #[fg=#7aa2f7,bg=#1a1b26,none]\uE0B0"
