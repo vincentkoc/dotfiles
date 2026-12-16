@@ -248,6 +248,48 @@ least twice the ledger size; `--apply` alone already lets SQLite reuse the
 freed pages. A receipt hash read before compaction no longer
 matches; read it again with `finish-status --removal-receipt`.
 
+### Snapshot storage
+
+Receipt compaction never touches recovery evidence. Enrollment inventories,
+pending or incomplete removal intents, and unstarted-removal and reconciliation
+facts stay full, and each can hold megabytes of sibling and object snapshots.
+`--snapshots` stores those values losslessly instead:
+
+```sh
+gwt finish-compact --snapshots                 # dry-run: rows, bytes, distinct values
+gwt finish-compact --snapshots --apply         # compress and deduplicate in place
+gwt finish-compact --snapshots --restore --apply   # write plaintext back
+```
+
+Each value of at least 64 KiB (`--min-bytes <n>`) moves to the
+`snapshot_blobs` table, keyed by the SHA-256 of its exact text and stored with
+zlib. The column keeps a `gwt-snapshot.v1:sha256:<hex>` reference. Equal values
+share one blob. Readers decode references when they read a row, and they check
+the blob's size and digest. They return the original bytes or fail closed
+(`snapshot-blob-missing`, `snapshot-blob-digest-mismatch`). Before each row
+swap, the migration decodes the stored blob through that same reader and
+compares it with the original text. Each row is a compare-and-swap, so a row
+that changed meanwhile is left alone and counted as `changed_elsewhere`.
+
+Covered columns: `retirement.inventory` and `retirement.intent`, and the
+`unstarted_removal_recoveries` and `removal_reconciliations` fact columns.
+`removal_abort_history` is append-only, enforced by a no-update trigger, so it
+stays plaintext. New writes are plaintext. Run the migration again to store
+them.
+
+The migration never waits for the lifecycle lock. It holds the lock for slices
+of about 2 seconds and releases it between slices. If another owner holds the
+lock when a slice starts, it stops with `"stopped": "lifecycle-busy"` and the
+remaining row count. Run it again to continue. Unreferenced blobs are swept
+when a pass completes. `--vacuum` works as above.
+
+**Version gate.** A reference is deliberately not JSON. gwt from before this
+codec raises `ValueError` when it parses a reference. Its CLI reports that as
+`state-or-proof-unavailable` and changes nothing. This affects every command
+that reads an encoded row, including `finish-status --all`. Install the codec
+version before you run `--apply` on a host. To downgrade, run
+`--snapshots --restore --apply` first.
+
 ## Orphan creation locks
 
 `gwt new --finish-managed` locks a new registration with

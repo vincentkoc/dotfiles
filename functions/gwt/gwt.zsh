@@ -1329,6 +1329,9 @@ Commands:
                                     whose enrollment failed (no lifecycle record)
   gwt finish-compact [--keep-recent <n>] [--apply [--vacuum]]
                                     Digest sibling snapshots in terminal removal receipts
+  gwt finish-compact --snapshots [--min-bytes <n>|--restore] [--apply [--vacuum]]
+                                    Store large recovery snapshots compressed and
+                                    content-addressed (--restore writes them back)
   gwt prune                         Prune stale worktree metadata
   gwt prune --orphan-locks [--apply]
                                     List (or unlock and prune) missing gwt-locked
