@@ -1332,6 +1332,8 @@ Commands:
   gwt finish-compact --snapshots [--min-bytes <n>|--restore] [--apply [--vacuum]]
                                     Store large recovery snapshots compressed and
                                     content-addressed (--restore writes them back)
+  gwt finish-maintenance --report | --apply --expect <fingerprint>
+                                    Owner maintenance hook (agentrinse-db-maintenance.v1)
   gwt prune                         Prune stale worktree metadata
   gwt prune --orphan-locks [--apply]
                                     List (or unlock and prune) missing gwt-locked
@@ -1414,7 +1416,7 @@ gwt() {
             _gwt_finish_tool "$subcommand" "$@"
             return $?
             ;;
-        finish-status|finish-check|finish-reconcile|finish-abandon-creation|finish-compact)
+        finish-status|finish-check|finish-reconcile|finish-abandon-creation|finish-compact|finish-maintenance)
             _gwt_finish_tool "${subcommand#finish-}" "$@"
             return $?
             ;;

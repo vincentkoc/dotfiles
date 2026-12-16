@@ -13094,5 +13094,79 @@ class SnapshotCodecTests(unittest.TestCase):
                 FINISH.main(["compact", "--snapshots", "--state-dir", str(self.state), *args])
 
 
+class MaintenanceHookTests(unittest.TestCase):
+    """The agentrinse-db-maintenance.v1 owner hook reports read-only and applies by identity."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name).resolve() / "state"
+        big = json.dumps({"oids": [f"{i:064d}" for i in range(2000)]}, sort_keys=True)
+        with FINISH.ledger(self.state, create=True) as db:
+            worktree_id = str(uuid.uuid4())
+            db.execute("INSERT INTO worktrees(id, path, identity, created_at, state, reason) "
+                       "VALUES (?, '/w/a', '{}', 0, 'active', 'x')", (worktree_id,))
+            db.execute("INSERT INTO retirement(worktree_id, state, inventory) VALUES (?, 'enrolled', ?)",
+                       (worktree_id, big))
+            db.commit()
+        self.inventory = big
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_hook(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(FINISH.main(["maintenance", "--state-dir", str(self.state), *args]), 0)
+        return json.loads(output.getvalue())
+
+    def test_report_is_read_only_and_names_the_database(self):
+        database = self.state / "lifecycle.sqlite"
+        before = database.read_bytes()
+        report = self.run_hook("--report")
+        details = database.lstat()
+        self.assertEqual(report["schema"], "agentrinse-db-maintenance.v1")
+        self.assertEqual((report["database"]["path"], report["database"]["device"],
+                          report["database"]["inode"], report["database"]["bytes"]),
+                         (str(database), details.st_dev, details.st_ino, details.st_size))
+        self.assertEqual(report["pending"]["snapshotRows"], 1)
+        self.assertGreater(report["reclaimableBytes"], 0)
+        self.assertEqual(report["requiredFreeBytes"], 2 * details.st_size)
+        self.assertEqual(report["lock"], {"model": "owner-flock-nonblocking", "waits": False})
+        self.assertEqual(report["rollback"][-4:], ["compact", "--snapshots", "--restore", "--apply"])
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_apply_requires_the_reported_identity_and_keeps_content(self):
+        with self.assertRaisesRegex(FINISH.Retain, "maintenance-database-identity-changed"):
+            FINISH.main(["maintenance", "--apply", "--expect", "0" * 64, "--state-dir", str(self.state)])
+        report = self.run_hook("--report")
+        result = self.run_hook("--apply", "--expect", report["database"]["fingerprint"])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["steps"]["encode-snapshots"]["rows"], 1)
+        self.assertTrue(result["steps"]["vacuum"]["ran"])
+        with FINISH.read_only_ledger(self.state) as db:
+            self.assertEqual(db.execute("SELECT inventory FROM retirement").fetchone()[0], self.inventory)
+
+    def test_a_busy_owner_defers_only_the_vacuum(self):
+        report = self.run_hook("--report")
+        real, calls = FINISH.ledger, []
+
+        def busy_on_vacuum(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 3:  # receipts, one snapshot slice, then vacuum
+                raise FINISH.Retain("lifecycle-busy")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(FINISH, "ledger", side_effect=busy_on_vacuum):
+            result = self.run_hook("--apply", "--expect", report["database"]["fingerprint"])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["steps"]["vacuum"], {"ran": False, "reason": "lifecycle-busy"})
+
+    def test_options_are_bounded(self):
+        for args in ([], ["--report", "--apply"], ["--apply"], ["--report", "--expect", "0" * 64],
+                     ["--report", "--snapshots"]):
+            with self.assertRaisesRegex(FINISH.Retain, "maintenance-accepts-only"):
+                FINISH.main(["maintenance", "--state-dir", str(self.state), *args])
+
+
 if __name__ == "__main__":
     unittest.main()

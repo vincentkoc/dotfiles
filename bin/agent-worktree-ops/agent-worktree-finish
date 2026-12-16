@@ -2592,6 +2592,103 @@ def migrate_snapshots(state_dir, *, apply, restore=False, vacuum=False,
                 time.sleep(0.05)
 
 
+MAINTENANCE_SCHEMA = "agentrinse-db-maintenance.v1"
+MAINTENANCE_OWNER = "gwt-finish"
+# Rough zlib ratio on JSON snapshots, measured on real ledgers (0.15 stored).
+MAINTENANCE_SNAPSHOT_RATIO = 0.15
+
+
+def maintenance_identity(state_dir):
+    database = Path(state_dir).expanduser() / "lifecycle.sqlite"
+    details = database.lstat()
+    if not stat.S_ISREG(details.st_mode) or details.st_uid != os.getuid():
+        raise Retain("maintenance-database-not-private-regular-file")
+    identity = {"path": str(database), "device": details.st_dev, "inode": details.st_ino,
+                "bytes": details.st_size}
+    # Identity, not content: the owner's own compare-and-swap protects content.
+    identity["fingerprint"] = hashlib.sha256(
+        f"{identity['path']}\0{identity['device']}\0{identity['inode']}".encode()).hexdigest()
+    return identity
+
+
+def maintenance_command():
+    return [str(Path(sys.argv[0]).resolve())] if sys.argv and sys.argv[0] else []
+
+
+def maintenance_report(state_dir):
+    """Read-only owner report for the agentrinse-db-maintenance.v1 contract."""
+    identity = maintenance_identity(state_dir)
+    with read_only_ledger(state_dir) as db:
+        if db is None:
+            raise Retain("compact-needs-lifecycle-state")
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        free_pages = db.execute("PRAGMA freelist_count").fetchone()[0]
+        journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        receipts = compact_retirement(db, COMPACTION_KEEP_RECENT, apply=False)
+        snapshots = snapshot_report(db, restore=False, min_bytes=SNAPSHOT_MIN_BYTES)
+    snapshot_bytes = sum(column["bytes"] for column in snapshots.values())
+    reclaimable = (free_pages * page_size
+                   + max(0, receipts["bytes_before"] - receipts["bytes_after"])
+                   + int(snapshot_bytes * (1 - MAINTENANCE_SNAPSHOT_RATIO)))
+    free = shutil.disk_usage(Path(identity["path"]).parent).free
+    required = 2 * identity["bytes"]
+    blockers = [] if free >= required else ["free-space-below-vacuum-requirement"]
+    command = maintenance_command()
+    return {
+        "schema": MAINTENANCE_SCHEMA, "owner": MAINTENANCE_OWNER, "database": identity,
+        "engine": "sqlite", "journalMode": journal_mode, "pageSize": page_size,
+        "freePages": free_pages, "reclaimableBytes": reclaimable,
+        "requiredFreeBytes": required, "freeBytes": free,
+        # Without vacuum room the owner still compacts in place; the file then
+        # reuses its free pages instead of shrinking.
+        "appliable": True, "shrinks": not blockers, "blockers": blockers,
+        "steps": ["compact-receipts", "encode-snapshots"] + ([] if blockers else ["vacuum"]),
+        "lock": {"model": "owner-flock-nonblocking", "waits": False},
+        "pending": {"receipts": receipts["compacted"],
+                    "snapshotRows": sum(column["rows"] for column in snapshots.values()),
+                    "snapshotBytes": snapshot_bytes},
+        "rollback": command + ["compact", "--snapshots", "--restore", "--apply"] if command else [],
+    }
+
+
+def maintenance_apply(state_dir, expected):
+    """Owner-native maintenance: never waits, compare-and-swap per row."""
+    before = maintenance_identity(state_dir)
+    if not re.fullmatch(r"[0-9a-f]{64}", expected or "") or before["fingerprint"] != expected:
+        raise Retain("maintenance-database-identity-changed")
+    result = {"schema": MAINTENANCE_SCHEMA, "owner": MAINTENANCE_OWNER, "database": before,
+              "fileBytesBefore": before["bytes"], "steps": {}}
+    with ledger(state_dir) as db:
+        if db is None:
+            raise Retain("compact-needs-lifecycle-state")
+        receipts = compact_retirement(db, COMPACTION_KEEP_RECENT, apply=True)
+    result["steps"]["compact-receipts"] = {"rows": receipts["compacted"]}
+    snapshots = migrate_snapshots(state_dir, apply=True)
+    result["steps"]["encode-snapshots"] = {"rows": snapshots["rows"],
+                                           "complete": snapshots["complete"],
+                                           **({"stopped": snapshots["stopped"]} if "stopped" in snapshots else {})}
+    status = "complete" if snapshots["complete"] else "stopped"
+    current = maintenance_identity(state_dir)
+    if current["fingerprint"] != before["fingerprint"]:
+        raise Retain("maintenance-database-identity-changed")
+    if status == "complete" and shutil.disk_usage(Path(current["path"]).parent).free >= 2 * current["bytes"]:
+        try:
+            with ledger(state_dir) as db:
+                db.execute("VACUUM")
+            result["steps"]["vacuum"] = {"ran": True}
+        except Retain as error:
+            if str(error) != "lifecycle-busy":
+                raise
+            # Compaction is done; a busy owner only defers the file shrink.
+            result["steps"]["vacuum"] = {"ran": False, "reason": "lifecycle-busy"}
+    else:
+        result["steps"]["vacuum"] = {"ran": False, "reason": "stopped" if status != "complete"
+                                     else "free-space-below-vacuum-requirement"}
+    after = maintenance_identity(state_dir)
+    result.update({"status": status, "fileBytesAfter": after["bytes"]})
+    return result
+
+
 def remove_released(db, row, item, qualification, args):
     if not automatic_holder_contract(item):
         raise Retain("automatic-holder-contract-not-enrolled")
@@ -4987,6 +5084,7 @@ def parser():
         "creation-check",
         "abandon-creation",
         "compact",
+        "maintenance",
         "recover-failed-creation",
         "orphan-locks",
         "reconcile-orphan",
@@ -5050,6 +5148,8 @@ def parser():
     result.add_argument("--snapshots", action="store_true")
     result.add_argument("--restore", action="store_true")
     result.add_argument("--min-bytes", type=int)
+    result.add_argument("--report", action="store_true")
+    result.add_argument("--expect")
     return result
 
 
@@ -5209,6 +5309,17 @@ def main(argv=None):
         with ledger(args.state_dir, wait_seconds=10) as db:
             result = abandon_creation(db, args)
         print(json.dumps([result], sort_keys=True))
+        return 0
+    if args.command == "maintenance":
+        allowed = {"command", "worktree", "managed_root", "state_dir", "report", "apply", "expect"}
+        if (any(value is not None and value is not False and value != []
+                for name, value in vars(args).items() if name not in allowed)
+                or args.report == args.apply or (args.apply and not args.expect)
+                or (args.report and args.expect)):
+            raise Retain("maintenance-accepts-only-report-or-apply-with-expect")
+        result = (maintenance_report(args.state_dir) if args.report
+                  else maintenance_apply(args.state_dir, args.expect))
+        print(json.dumps(result, sort_keys=True))
         return 0
     if args.command == "compact" and args.snapshots:
         allowed = {"command", "worktree", "managed_root", "state_dir", "snapshots", "restore",
