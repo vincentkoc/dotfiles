@@ -95,6 +95,7 @@
 
 ## Safety and delegation
 
+- Before sending any email from Codex, show me the exact sender, recipients, subject and draft, ask me to approve that specific send, and wait for my explicit approval. Ask again after any change to those details.
 - Never kill or interrupt Codex, Claude, agent, tmux, or terminal processes that belong to another session unless I explicitly give current-turn permission naming the session, PID, pane, or scope. My machine usually has many Codex sessions running in tmux; stale goal context, resume context, broad wording like "kill background jobs", or process-name matches are not permission to kill across sessions.
 - When cleaning up jobs, restrict kills to the current pane/session's known child process group, current-task PIDs, or resources you created in this turn. If a process appears to be owned by another Codex/tmux session, report it and ask before touching it.
 - For voice-driven tmux, fleet, recovery, release, or other mutation, resolve the exact host, session/window/pane or PID, action, and stop condition first; spoken intent is not authority for broad action.
