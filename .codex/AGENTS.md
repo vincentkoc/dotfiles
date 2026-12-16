@@ -165,7 +165,7 @@
 - Use a task-owned branch/worktree for edits and start early so commits can be made incrementally. Read-only discovery does not need one. Delegate bounded independent work only when it reduces elapsed time or risk.
 - Keep durable owners in `~/GIT`. Resolve `gwt owner` before new work and reuse a verified healthy, full, non-promisor owner and the configured managed worktree root. Prefer shared worktrees. Create branch worktrees through `gwt new <branch> [start-point]` or the repository-native wrapper; share history rather than cloning per task.
 - Preserve protected paths, existing owners, local commits, shared dependencies, locks and registrations. A wrapper refusal stops creation, not authorized diagnosis/repair of that owner. Never bypass it with raw Git or copied clones.
-- Choose the native closeout route before creation. For new personal GWT tasks using `--finish-managed`, confirm enrollment with `gwt finish-status --read-only`. If creation fails partway, check the path and registration before any retry. Never adopt existing, shared or application-owned checkouts.
+- Choose the native closeout route before creation. For new personal tasks, verify the path, owner and enrollment in the successful `gwt new --finish-managed` result. Use `gwt finish-status --read-only` if the evidence is incomplete. On partial failure check the path, lock and registration before retrying. Never adopt existing, shared or application-owned checkouts.
 - Use `gwt snapshot` for requested synthetic carriers under `~/GIT/_Synthetic`; preserve provenance and never publish carrier history or index it independently.
 
 ### Dependencies

@@ -48,6 +48,14 @@ for section, required_rules in (
         ),
     ),
     (
+        "### Owners and creation",
+        (
+            "path, owner and enrollment",
+            "`gwt finish-status --read-only` if the evidence is incomplete",
+            "lock and registration before retrying",
+        ),
+    ),
+    (
         "### Completion and retention",
         (
             "including delegated work",

@@ -1086,9 +1086,12 @@ repository-native worktrees are never adopted. Existing ancestor permissions
 are not changed. The private SQLite ledger remains under
 `~/.local/state/gwt-finish`.
 
-After creating the checkout, enrollment waits up to 10 seconds for another
-lifecycle operation to release the ledger lock. If it stays busy, GWT reports
-`lifecycle-busy` and retains the locked checkout.
+On success, the enrollment result already identifies the `worktree`, `owners`
+and `retirement_state` (`enrolled`). Verify those fields for this task. Use
+`gwt finish-status --worktree <path> --read-only` if the result is incomplete.
+Enrollment waits up to 10 seconds for the ledger lock. If it reports
+`lifecycle-busy`, check the [refused enrollment](#refused-enrollment) outcome
+before retrying. A failed command can leave a checkout behind.
 
 Creation rejects a previously enrolled path before creating its Git checkout.
 Older versions could create a new locked checkout there, then fail enrollment.

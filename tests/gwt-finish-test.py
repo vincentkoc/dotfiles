@@ -1564,8 +1564,12 @@ class ReleaseTests(unittest.TestCase):
                 fcntl.flock(held, fcntl.LOCK_UN)
 
             with mock.patch.object(FINISH.time, "sleep", side_effect=release) as wait:
-                self.call("enroll", "--new-token", self.token)
+                code, (receipt,) = self.call("enroll", "--new-token", self.token)
                 wait.assert_called_once()
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt["worktree"], str(self.wt))
+        self.assertEqual(receipt["owners"], [{"owner": "owner-1", "completed": 0}])
+        self.assertEqual(receipt["retirement_state"], "enrolled")
         self.assertFalse((self.wt / "apps/macos/omitted.txt").exists())
         self.assertTrue((self.admin / "config.worktree").is_file())
         self.assertTrue((self.admin / "info/sparse-checkout").is_file())
