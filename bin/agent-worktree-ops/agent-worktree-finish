@@ -2647,7 +2647,9 @@ def maintenance_report(state_dir):
         "pending": {"receipts": receipts["compacted"],
                     "snapshotRows": sum(column["rows"] for column in snapshots.values()),
                     "snapshotBytes": snapshot_bytes},
-        "rollback": command + ["compact", "--snapshots", "--restore", "--apply"] if command else [],
+        # Name the ledger explicitly so a non-default state directory rolls back itself.
+        "rollback": (command + ["compact", "--snapshots", "--restore", "--apply",
+                                "--state-dir", str(Path(state_dir).expanduser())]) if command else [],
     }
 
 

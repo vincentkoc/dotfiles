@@ -13132,7 +13132,8 @@ class MaintenanceHookTests(unittest.TestCase):
         self.assertGreater(report["reclaimableBytes"], 0)
         self.assertEqual(report["requiredFreeBytes"], 2 * details.st_size)
         self.assertEqual(report["lock"], {"model": "owner-flock-nonblocking", "waits": False})
-        self.assertEqual(report["rollback"][-4:], ["compact", "--snapshots", "--restore", "--apply"])
+        self.assertEqual(report["rollback"][-6:], ["compact", "--snapshots", "--restore", "--apply",
+                                                   "--state-dir", str(self.state)])
         self.assertEqual(database.read_bytes(), before)
 
     def test_apply_requires_the_reported_identity_and_keeps_content(self):
