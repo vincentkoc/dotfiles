@@ -2,8 +2,8 @@
 """
 System Color Generator for Terminal Prompts
 
-This script generates consistent, WCAG-compliant color pairs for terminal prompts
-based on the hostname. It ensures good contrast ratios and readable output.
+This script picks a terminal prompt foreground from a contrasting color pair
+based on the hostname. The background stays black.
 
 Sources and Credits:
 -------------------
@@ -61,13 +61,6 @@ COLOUR_LIST = list(
 
 # WC3
 CONSTRAST_THRESHOLD = 4.5
-
-def get_colour(colorId: int):
-    for c in COLOUR_LIST:
-        if c["colorId"] == colorId:
-            return c
-
-    raise ValueError("Invalid colorId")
 
 def rgb_contrast(rgb1, rgb2):
     for r, g, b in (rgb1, rgb2):
@@ -136,7 +129,7 @@ def select_by_seed(candidates, seed):
 
     return candidates[index]
 
-def get_colours(seed, tiebreaker=""):
+def select_foreground(seed, tiebreaker):
     # if the hostname is a colour, try to match it for extra points
     matching = [c for c in COLOUR_LIST if word_matches_colour(seed, c)]
 
@@ -150,16 +143,8 @@ def get_colours(seed, tiebreaker=""):
     bg_candidates = get_contrasting_colours(fg)
     bg = select_by_seed(bg_candidates, seed)
 
-    # 50% chance swap to remove bias to light foreground -- palette is
-    # predominately light
-    return select_by_seed([(fg, bg), (bg, fg)], seed)
-
-def wrap(msg, fg, bg):
-    return f"\033[48;5;{bg['colorId']}m\033[38;5;{fg['colorId']}m{msg}\033[0m"
-
-def colourise(string):
-    fg, bg = get_colours(string)
-    return wrap(string, fg, bg)
+    # Let either member of the pair supply the foreground.
+    return select_by_seed([fg, bg], seed)
 
 # root? Make things red!
 if geteuid() == 0:
@@ -178,7 +163,7 @@ try:
         with open("/etc/machine-id") as f:
             tiebreaker = f.read()
 
-    fg, bg = get_colours(hostname, tiebreaker)
+    fg = select_foreground(hostname, tiebreaker)
     print(f"export SYSTEM_COLOUR_FG={fg['colorId']}")
     print(f"export SYSTEM_COLOUR_BG=0")  # Always use black background for better readability
 
