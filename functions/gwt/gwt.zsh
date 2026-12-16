@@ -1324,6 +1324,11 @@ Commands:
       --generation <n> --reason <text>           Record an already removed, finished checkout
   gwt finish-check [--all] [--policy <path>] [--apply]
                                     Report; --apply requires qualified host activation
+  gwt finish-abandon-creation --worktree <path> --creation-token <uuid>
+                                    Release the creation lock of a present checkout
+                                    whose enrollment failed (no lifecycle record)
+  gwt finish-compact [--keep-recent <n>] [--apply [--vacuum]]
+                                    Digest sibling snapshots in terminal removal receipts
   gwt prune                         Prune stale worktree metadata
   gwt prune --orphan-locks [--apply]
                                     List (or unlock and prune) missing gwt-locked
@@ -1406,7 +1411,7 @@ gwt() {
             _gwt_finish_tool "$subcommand" "$@"
             return $?
             ;;
-        finish-status|finish-check|finish-reconcile)
+        finish-status|finish-check|finish-reconcile|finish-abandon-creation|finish-compact)
             _gwt_finish_tool "${subcommand#finish-}" "$@"
             return $?
             ;;
@@ -1889,7 +1894,14 @@ gwt() {
             }
             if [[ "$finish_managed" == true ]]; then
                 _gwt_finish_tool enroll --worktree "$worktree_path" --managed-root "$root" --new-token "$finish_token" || {
-                    echo "gwt: enrollment failed; new worktree retained at $worktree_path" >&2
+                    # No ledger row owns this creation lock. Release exactly it so the
+                    # retained checkout is an ordinary unenrolled one, not a dead end.
+                    if _gwt_finish_tool abandon-creation --worktree "$worktree_path" --creation-token "$finish_token" >/dev/null; then
+                        echo "gwt: enrollment failed; creation lock released; unenrolled worktree retained at $worktree_path (ordinary gwt rm applies)" >&2
+                    else
+                        echo "gwt: enrollment failed; locked worktree retained at $worktree_path" >&2
+                        echo "gwt: retry: gwt finish-abandon-creation --worktree $worktree_path --creation-token $finish_token" >&2
+                    fi
                     return 1
                 }
             fi
