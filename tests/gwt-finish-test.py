@@ -12597,5 +12597,195 @@ class FailedCreationTests(unittest.TestCase):
         self.assert_history_unchanged()
 
 
+class FailedEnrollmentLockTests(unittest.TestCase):
+    """A creation lock left by refused enrollment must not become a dead end."""
+    tearDown = LifecycleTests.tearDown
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+
+    def setUp(self):
+        LifecycleTests.setUp(self)
+
+    def locked_checkout(self, name):
+        token = str(uuid.uuid4())
+        path = self.root / name
+        git(self.repo, "worktree", "add", "--lock", "--reason", "gwt-finish.v2:" + token, "-b", name, str(path))
+        # The wrapper creates enrolled checkouts under umask 077.
+        path.chmod(0o700)
+        Path(git(path, "rev-parse", "--absolute-git-dir")).chmod(0o700)
+        return path, token
+
+    def registered(self, path):
+        return [entry for entry in FINISH.records(str(self.repo)) if entry["worktree"] == str(path)]
+
+    def abandon(self, path, token, *extra):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = FINISH.main(["abandon-creation", "--worktree", str(path), "--creation-token", token,
+                                "--state-dir", str(self.state), "--managed-root", str(self.root), *extra])
+        return code, json.loads(output.getvalue())
+
+    def test_creation_check_refuses_missing_owner_before_git_creates_a_lock(self):
+        target = str(self.root / "not-created")
+        with mock.patch.dict(os.environ, {"GWT_OWNER_ID": "", "CODEX_THREAD_ID": ""}):
+            with self.assertRaisesRegex(FINISH.Retain, "set-GWT_OWNER_ID-or-pass-owner"):
+                FINISH.main(["creation-check", "--worktree", target, "--state-dir", str(self.state)])
+            # An explicit owner still admits creation.
+            self.assertEqual(FINISH.main(["creation-check", "--worktree", target, "--owner", "task-1",
+                                          "--state-dir", str(self.state)]), 0)
+        self.assertEqual(FINISH.main(["creation-check", "--worktree", target, "--state-dir", str(self.state)]), 0)
+
+    def test_refused_enrollment_lock_is_released_and_ordinary_removal_then_works(self):
+        path, token = self.locked_checkout("enroll-refused")
+        with mock.patch.dict(os.environ, {"GWT_OWNER_ID": "", "CODEX_THREAD_ID": ""}):
+            with self.assertRaisesRegex(FINISH.Retain, "set-GWT_OWNER_ID-or-pass-owner"):
+                FINISH.main(["enroll", "--worktree", str(path), "--new-token", token,
+                             "--state-dir", str(self.state), "--managed-root", str(self.root)])
+        # The pre-fix dead end: locked, yet the ledger reports not-enrolled.
+        self.assertEqual(self.registered(path)[0]["locked"], "gwt-finish.v2:" + token)
+        with self.assertRaisesRegex(FINISH.Retain, "not-enrolled"):
+            FINISH.main(["finish", "--worktree", str(path), "--pr", self.url,
+                         "--state-dir", str(self.state), "--managed-root", str(self.root)])
+        (path / "notes").write_text("keep\n")
+        code, result = self.abandon(path, token)
+        self.assertEqual(code, 0)
+        self.assertEqual(result[0]["reason"], "creation-lock-released-unenrolled")
+        self.assertNotIn("locked", self.registered(path)[0])
+        self.assertEqual((path / "notes").read_text(), "keep\n")
+        self.assertEqual(git(self.repo, "rev-parse", "enroll-refused"), self.head)
+        # Ordinary non-force removal keeps its dirty refusal, then works once clean.
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.repo, "worktree", "remove", str(path))
+        (path / "notes").unlink()
+        git(self.repo, "worktree", "remove", str(path))
+        self.assertEqual(self.registered(path), [])
+        self.assertEqual(git(self.repo, "rev-parse", "enroll-refused"), self.head)
+
+    def test_abandon_refuses_foreign_recorded_or_mismatched_locks(self):
+        path, token = self.locked_checkout("other-token")
+        with self.assertRaisesRegex(FINISH.Retain, "lock-mismatch"):
+            self.abandon(path, str(uuid.uuid4()))
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("INSERT INTO worktrees(id, path, identity, created_at, state, reason) "
+                       "VALUES (?, ?, ?, 0, 'active', 'owner-active')",
+                       (str(uuid.uuid4()), str(self.root / "elsewhere"),
+                        json.dumps({"lock_reason": "gwt-finish.v2:" + token})))
+        with self.assertRaisesRegex(FINISH.Retain, "token-has-lifecycle-record"):
+            self.abandon(path, token)
+        self.assertEqual(self.registered(path)[0]["locked"], "gwt-finish.v2:" + token)
+        foreign = self.root / "operator-hold"
+        git(self.repo, "worktree", "add", "--lock", "--reason", "operator hold", "-b", "operator-hold", str(foreign))
+        with self.assertRaisesRegex(FINISH.Retain, "lock-mismatch"):
+            self.abandon(foreign, str(uuid.uuid4()))
+        self.assertEqual(self.registered(foreign)[0]["locked"], "operator hold")
+        # An enrolled checkout is never released through this route.
+        enrolled_token = str(uuid.uuid4())
+        git(self.repo, "worktree", "lock", "--reason", "gwt-finish.v2:" + enrolled_token, str(self.wt))
+        with self.assertRaisesRegex(FINISH.Retain, "path-has-lifecycle-record"):
+            self.abandon(self.wt, enrolled_token)
+        self.assertEqual(self.registered(self.wt)[0]["locked"], "gwt-finish.v2:" + enrolled_token)
+        with self.assertRaisesRegex(FINISH.Retain, "one-absolute-path"):
+            self.abandon(path, token, "--owner", "x")
+
+    def test_wrapper_dispatches_abandon_and_compact(self):
+        env = dict(os.environ, DOTFILES_WORKTREES_ROOT=str(self.root),
+                   DOTFILES_GWT_FINISH_STATE=str(self.state), TMUX="")
+        script = ('source "$1"; _gwt_finish_tool() { printf "%s\\n" "$@"; }; shift; gwt "$@"')
+        command = ["zsh", "-c", script, "fixture", str(ROOT / "functions/gwt/gwt.zsh")]
+        for arguments, expected in (
+                (["finish-abandon-creation", "--worktree", "/x", "--creation-token", "t"],
+                 ["abandon-creation", "--worktree", "/x", "--creation-token", "t"]),
+                (["finish-compact", "--keep-recent", "5"], ["compact", "--keep-recent", "5"])):
+            result = subprocess.run([*command, *arguments], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), expected)
+
+
+class RetirementCompactionTests(unittest.TestCase):
+    """Terminal removal receipts drop sibling snapshots but keep recovery facts."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name).resolve() / "state"
+        with FINISH.ledger(self.state, create=True) as db:
+            FINISH.ensure_cancellation_schema(db)
+            db.execute("CREATE TABLE failed_creations (worktree_id TEXT NOT NULL, creation_token TEXT NOT NULL, "
+                       "preimage TEXT NOT NULL, intent TEXT NOT NULL, result TEXT, "
+                       "PRIMARY KEY(worktree_id, creation_token))")
+            self.rows = {}
+            for index, (name, state, intent) in enumerate((
+                    ("old", "removed", None), ("older", "removed", None), ("newest", "removed", None),
+                    ("incomplete", "incomplete", '{"x": 1}'), ("referenced", "removed", None))):
+                worktree_id = str(uuid.uuid4())
+                outcome = self.outcome(name)
+                db.execute("INSERT INTO worktrees(id, path, identity, created_at, checked_at, state, reason) "
+                           "VALUES (?, ?, '{}', 0, ?, 'finished', 'x')", (worktree_id, "/w/" + name, 100 - index
+                                                                           if name != "newest" else 1000))
+                db.execute("INSERT INTO retirement(worktree_id, state, intent, result) VALUES (?, ?, ?, ?)",
+                           (worktree_id, state, intent, json.dumps(outcome, sort_keys=True)))
+                self.rows[name] = (worktree_id, outcome)
+            db.execute("INSERT INTO failed_creations VALUES (?, 't', '{}', '{}', NULL)", (self.rows["referenced"][0],))
+            db.commit()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def outcome(name):
+        siblings = [{"worktree": f"/w/{name}/sibling-{i}", "HEAD": "a" * 40} for i in range(50)]
+        return {"checkout": "removed", "reason": "finalized-task-worktree-removed", "path_absent": True,
+                "admin_absent": True, "registration_absent": True, "siblings_preserved": True,
+                "branch_preserved": True, "branch_reflog_preserved": True, "dependency_preserved": True,
+                "discarded_link_targets_preserved": True,
+                "child": {"returncode": 0, "reaped": True, "group_absent": True},
+                "siblings_after": siblings,
+                "sibling_identities_after": {row["worktree"]: {"path_id": [1, i]} for i, row in enumerate(siblings)}}
+
+    def results(self):
+        with FINISH.ledger(self.state) as db:
+            return {name: db.execute("SELECT result FROM retirement WHERE worktree_id=?", (worktree_id,)).fetchone()[0]
+                    for name, (worktree_id, _) in self.rows.items()}
+
+    def compact(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(FINISH.main(["compact", "--state-dir", str(self.state), *args]), 0)
+        return json.loads(output.getvalue())
+
+    def test_dry_run_reports_without_writing(self):
+        before = (self.state / "lifecycle.sqlite").read_bytes()
+        report = self.compact("--keep-recent", "1")
+        self.assertEqual((report["candidates"], report["compacted"], report["apply"]), (2, 2, False))
+        self.assertLess(report["bytes_after"], report["bytes_before"])
+        self.assertEqual((self.state / "lifecycle.sqlite").read_bytes(), before)
+
+    def test_apply_keeps_recent_incomplete_and_referenced_receipts_in_full(self):
+        before = self.results()
+        report = self.compact("--keep-recent", "1", "--apply", "--vacuum")
+        self.assertEqual(report["compacted"], 2)
+        after = self.results()
+        for name in ("newest", "incomplete", "referenced"):
+            self.assertEqual(after[name], before[name], name)
+        for name in ("old", "older"):
+            original, compacted = json.loads(before[name]), json.loads(after[name])
+            self.assertEqual(compacted["compaction"]["result_sha256"],
+                             hashlib.sha256(before[name].encode()).hexdigest())
+            for key in FINISH.COMPACTED_RESULT_KEYS:
+                self.assertEqual(compacted[key]["sha256"], FINISH.recovery_digest(original[key]))
+                self.assertEqual(compacted[key]["entries"], 50)
+            # Every fact a later recovery or status reads survives unchanged.
+            self.assertEqual({key: value for key, value in compacted.items()
+                              if key not in (*FINISH.COMPACTED_RESULT_KEYS, "compaction")},
+                             {key: value for key, value in original.items()
+                              if key not in FINISH.COMPACTED_RESULT_KEYS})
+        # Idempotent: a second pass finds nothing new.
+        self.assertEqual(self.compact("--keep-recent", "1", "--apply")["compacted"], 0)
+
+    def test_options_are_bounded(self):
+        for args in (["--vacuum"], ["--keep-recent", "-1"], ["--reason", "x"]):
+            with self.assertRaisesRegex(FINISH.Retain, "compact-accepts-only"):
+                FINISH.main(["compact", "--state-dir", str(self.state), *args])
+
+
 if __name__ == "__main__":
     unittest.main()
