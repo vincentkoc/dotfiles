@@ -10830,10 +10830,10 @@ class LsofUnstartedRemovalTests(unittest.TestCase):
                 return native_supervise(command, **kwargs)
             self.holder_states.append(self.admission_state)
             failed = self.fail_probe in ("always", self.admission_state)
-            return types.SimpleNamespace(
+            return holder_output(types.SimpleNamespace(
                 failure=None, returncode=1 if failed else 0, failure_errno=None,
                 stdout=b"" if failed else b"p1\0\nf1\0n/fixture/unrelated\0\n", stderr=b"",
-                proof={"pid": 12345, "reaped": True, "group_absent": True})
+                proof={"pid": 12345, "reaped": True, "group_absent": True}), kwargs)
 
         for patch in (mock.patch.object(FINISH, "finalized_admission", side_effect=admit),
                       mock.patch.object(FINISH.safety(), "supervise", side_effect=supervise),
