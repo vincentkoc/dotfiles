@@ -328,6 +328,12 @@ or commands. Snapshot display hides its raw JSON.
 
 Collection has a separate bounded process group and leaves time for the core
 snapshot to finish. Failures and truncation appear as incomplete coverage.
+Terminal discovery reuses both core process observations, then checks only
+bounded candidate processes and their ancestors. Fresh ownership and foreground
+checks precede argument reads. Its shorter deadline includes collector startup
+and reserves cleanup and database time within the same four-second inventory
+cap. A slow terminal probe can therefore leave open-rollout and recent-history
+information available, with terminal coverage marked unavailable.
 Recent histories are limited to 512 entries, with terminal context taking
 priority over histories. Old snapshots without the comment report that the
 inventory was not captured. All inventory bytes share the private snapshot

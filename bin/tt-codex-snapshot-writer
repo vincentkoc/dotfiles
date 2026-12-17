@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -42,6 +43,7 @@ class CollectorCancelled(BaseException):
 _pending_interrupt = None
 _interrupt_delivered = False
 _interrupt_deferrals = 0
+_outside_worker = False
 
 
 def deliver_interrupt():
@@ -102,6 +104,32 @@ def stop_collector(process, group=True):
             # Darwin can return EPERM for a group containing only zombies.
             # A signal error must not skip reaping the child we still own.
             process.wait(timeout=1)
+
+
+def stop_optional_reader(process):
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+    if process.returncode is None:
+        process.terminate()
+        try:
+            process.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                abort_optional_group()
+
+
+def abort_optional_group():
+    pid = os.getpid()
+    if _outside_worker and os.getsid(0) == pid and os.getpgrp() == pid:
+        os.killpg(pid, signal.SIGKILL)
+    raise SnapshotError("optional reader cleanup could not complete")
 
 
 def positive_env(name, default, minimum=1):
@@ -181,7 +209,14 @@ def run(args, *, required=True, total_budget=False, input_text=None, timeout_sec
         else:
             with defer_interrupts():
                 try:
-                    stop_collector(process, group)
+                    if not group and args[0] == "lsof" and process.returncode is None and _outside_worker:
+                        # lsof can fork. Abort only this verified private group,
+                        # never leave descendants behind after its leader exits.
+                        abort_optional_group()
+                    elif not group and args[0] == "ps":
+                        stop_optional_reader(process)
+                    else:
+                        stop_collector(process, group)
                 except Exception as cleanup_error:
                     print(f"tt: collector cleanup incomplete: {cleanup_error}", file=sys.stderr)
             if isinstance(error, (subprocess.TimeoutExpired, SnapshotError)):
@@ -1137,7 +1172,6 @@ def build_rows(*, live_only=False, identity=None, launch_references=None, view_s
                 del launch_references[target]
     if outside_context is not None and extended:
         outside_context.update(
-            panes=[[int(pane[2]), pane[3]] for pane in current_panes.values() if pane[7] == "0"],
             opens={path: file_id for pid, paths in first_opens.items()
                    if context[0].get(pid) and context[0].get(pid) == current_context[0].get(pid)
                    and processes.get(pid) == current_processes.get(pid)
@@ -1145,6 +1179,12 @@ def build_rows(*, live_only=False, identity=None, launch_references=None, view_s
                    for path, file_id in paths.items()
                    if file_id and second_opens.get(pid, {}).get(path) == file_id},
         )
+        try:
+            outside_context.update(outside_candidates(processes, current_processes, panes, current_panes))
+        except (ValueError, TypeError, KeyError):
+            # Optional discovery cannot invalidate authoritative recovery rows.
+            # Missing candidate facts become terminal-unavailable in the child.
+            outside_context["candidates"] = None
     return rows
 
 
@@ -1251,25 +1291,96 @@ def outside_terminals(processes, panes):
     return candidates
 
 
-def outside_terminal_sample(panes):
-    candidates = outside_terminals(collect_processes(), panes)
-    limited = len(candidates) > OUTSIDE_LIMIT
-    candidates = dict(sorted(candidates.items())[:OUTSIDE_LIMIT])
-    # The shared process list includes other users. Only same-user identities
-    # returned by the existing start-time reader may enter this inventory.
-    identities = collect_process_identities(set(candidates))
-    commands = collect_commands(set(identities))
+def outside_process(process):
+    name = pathlib.PurePath(process.executable).name
+    role = process.kind or ("tmux" if name == "tmux" or name.startswith("tmux: ") else "other")
+    return Process(process.pid, process.parent, process.group, process.foreground,
+                   process.state, process.tty, role)
+
+
+def outside_candidates(first, second, first_panes, second_panes):
+    before, after = (outside_terminals(processes, [
+        [int(pane[2]), pane[3]] for pane in panes.values() if pane[7] == "0"
+    ]) for processes, panes in ((first, first_panes), (second, second_panes)))
+    selected, facts = [], {}
+    partial, truncated = before != after, False
+    for pid, process in sorted(before.items()):
+        chain, parent = {}, pid
+        while parent > 1 and parent not in chain:
+            previous, current = first.get(parent), second.get(parent)
+            if previous is None or previous != current:
+                partial = True
+                break
+            chain[parent] = outside_process(current)
+            parent = current.parent
+        else:
+            if process != after.get(pid):
+                continue
+            if len(facts.keys() | chain.keys()) > OUTSIDE_LIMIT:
+                truncated = True
+                continue
+            selected.append(pid)
+            facts.update(chain)
+    # Reuse both core process tables without passing unrelated executables,
+    # arguments or paths into the optional collector. These are candidates only.
+    return {"candidates": selected,
+            "processes": [[p.pid, p.parent, p.group, p.foreground, p.state, p.tty, p.executable]
+                          for _, p in sorted(facts.items())],
+            "terminal_partial": partial, "terminal_truncated": truncated}
+
+
+def outside_pid_batches(pids, limit):
+    # Darwin ps has a costly multi-PID path. Keep small optional reads serial
+    # under their one existing deadline; Linux and larger sets retain batching.
+    return [{pid} for pid in sorted(pids)] if sys.platform == "darwin" and len(pids) <= limit else [set(pids)]
+
+
+def outside_terminal_sample(candidates, facts):
+    # Bind the earlier foreground/ancestor facts to fresh start identities.
+    # Only same-user candidates may reach the separate argument reader.
+    identities, current = {}, {}
+    if facts:
+        output = "\n".join(run(["ps", "-ww", "-p", ",".join(map(str, sorted(batch))), "-o",
+                                "pid=,uid=,ppid=,pgid=,tpgid=,state=,tty=,lstart=,comm="], required=False)
+                           for batch in outside_pid_batches(facts, 48))
+        for line in records(output):
+            fields = line.split(None, 12)
+            if len(fields) != 13 or not all(field.isdigit() for field in fields[:4]):
+                continue
+            if not re.fullmatch(r"-?\d+", fields[4]):
+                continue
+            pid, uid, parent, group, foreground = map(int, fields[:5])
+            if pid in facts:
+                current[pid] = outside_process(Process(pid, parent, group, foreground,
+                                                       fields[5], fields[6], fields[12]))
+                identities[pid] = {"pid": pid, "uid": uid, "start": " ".join(fields[7:12])}
+    eligible, partial = {}, False
+    for pid, process in candidates.items():
+        parent, chain = pid, {}
+        while parent > 1 and parent not in chain:
+            if current.get(parent) != facts.get(parent) or parent not in identities:
+                break
+            chain[parent] = identities[parent]
+            parent = current[parent].parent
+        else:
+            if (parent in (0, 1) and current[pid].running
+                    and identities[pid]["uid"] == os.getuid()):
+                eligible[pid] = chain
+                continue
+        partial = True
+    commands = {pid: command for batch in outside_pid_batches(eligible, 16)
+                for pid, command in collect_commands(batch).items() if pid in batch}
     result = {}
-    partial = set(identities) != set(candidates) or set(commands) != set(identities)
+    partial |= set(commands) != set(eligible)
     for pid, process in candidates.items():
         if not outside_text(commands.get(pid, ""), 16384):
             partial = True
             continue
         sid = terminal_arguments(process.kind, commands.get(pid, ""))
-        if pid in identities and sid is not None:
-            result[pid] = (process, identities[pid], sid)
+        if pid in eligible and sid is not None:
+            result[pid] = (process, eligible[pid], sid)
     opens = collect_open_rollouts({pid for pid, item in result.items() if item[0].kind == "codex"})
-    return result, opens, limited, partial
+    return result, opens, partial
 
 
 def outside_database(ids, excluded):
@@ -1318,12 +1429,33 @@ def outside_thread(row):
 
 
 def collect_outside_inventory(context):
+    global DEADLINE
     result = outside_result()
     excluded = set(context["excluded"])
     opens = dict(context["opens"])
+    deadline = DEADLINE
     try:
-        first, first_opens, limited, partial = outside_terminal_sample(context["panes"])
-        second, second_opens, second_limited, second_partial = outside_terminal_sample(context["panes"])
+        terminal_deadline = context["terminal_deadline"]
+        if type(terminal_deadline) not in (int, float) or not math.isfinite(terminal_deadline):
+            raise ValueError("invalid terminal deadline")
+        DEADLINE = min(deadline, terminal_deadline)
+        facts = {}
+        if len(context["processes"]) > OUTSIDE_LIMIT or len(context["candidates"]) > OUTSIDE_LIMIT:
+            raise ValueError("too many terminal candidates")
+        for pid, parent, group, foreground, state, tty, role in context["processes"]:
+            if (any(type(value) is not int for value in (pid, parent, group, foreground))
+                    or pid <= 1 or parent < 0 or group <= 0
+                    or not isinstance(tty, str) or not isinstance(state, str)
+                    or role not in ("codex", "claude", "tmux", "other") or pid in facts):
+                raise ValueError("invalid terminal candidate")
+            facts[pid] = Process(pid, parent, group, foreground, state, tty, role)
+        possible = outside_terminals(facts, [])
+        candidates = {pid: possible[pid] for pid in context["candidates"]
+                      if type(pid) is int and pid in possible}
+        if len(candidates) != len(context["candidates"]):
+            raise ValueError("invalid terminal candidates")
+        first, first_opens, partial = outside_terminal_sample(candidates, facts)
+        second, second_opens, second_partial = outside_terminal_sample(candidates, facts)
         groups = {}
         kinds = defaultdict(set)
         for process, _, sid in first.values():
@@ -1343,13 +1475,15 @@ def collect_outside_inventory(context):
                 if file_id and second_opens.get(pid, {}).get(path) == file_id:
                     opens[path] = file_id
         result["terminal"] = list(groups.values())
-        if partial or second_partial or first != second:
+        if partial or second_partial or first != second or context["terminal_partial"]:
             result["issues"].append("terminal-partial")
-        if limited or second_limited:
+        if context["terminal_truncated"]:
             result["issues"].append("terminal-truncated")
-    except (SnapshotError, OSError, ValueError):
+    except (SnapshotError, OSError, ValueError, KeyError, TypeError):
         deliver_interrupt()
         result["issues"].append("terminal-unavailable")
+    finally:
+        DEADLINE = deadline
     terminal_ids = {entry["id"] for entry in result["terminal"] if entry["id"]}
     if len(opens) > OUTSIDE_LIMIT:
         result["issues"].append("open-truncated")
@@ -1439,10 +1573,15 @@ def optional_outside(context, rows, references):
         return outside_result("budget-exhausted")
     context["excluded"] = sorted({row[5] for row in rows if row[5]} |
                                  {ref["session_id"] for ref in references.values()})
+    budget = min(4, remaining - 5)
+    # Start here so child startup counts. Reserve half a second each for owned
+    # reader cleanup and database FYI/output, within the unchanged outer cap.
+    context["terminal_deadline"] = time.monotonic() + budget - 1
+    context["collector_parent"] = os.getpid()
     try:
         value = json.loads(run(
             [sys.executable, str(pathlib.Path(__file__).resolve()), "--collect-outside"],
-            input_text=json.dumps(context), timeout_seconds=min(4, remaining - 5),
+            input_text=json.dumps(context), timeout_seconds=budget,
         ))
         if valid_outside(value):
             return value
@@ -2582,7 +2721,7 @@ def main():
 
 
 def dispatch():
-    global DEADLINE
+    global DEADLINE, _outside_worker
     if sys.argv[1:2] in (
         ["--freeze-recovery"], ["--restore-dead"],
         ["--recover-cold"], ["--verify-cold-completion"], ["--restore-markers"], ["--preview-markers"],
@@ -2625,7 +2764,13 @@ def dispatch():
     elif sys.argv[1:] == ["--read-goal-record"]:
         print(json.dumps(read_goal_record(*json.load(sys.stdin))))
     elif sys.argv[1:] == ["--collect-outside"]:
-        print(json.dumps(collect_outside_inventory(json.load(sys.stdin))))
+        context = json.load(sys.stdin)
+        # Only the parent-owned new session may defer a forking reader's
+        # cleanup. Standalone invocations have no such deadline owner.
+        _outside_worker = (context.get("collector_parent") == os.getppid()
+                           and os.getsid(0) == os.getpid())
+        print(json.dumps(collect_outside_inventory(context) if _outside_worker
+                         else outside_result("collection-unavailable")))
     elif sys.argv[1:2] == ["--outside"] and len(sys.argv) in (3, 4):
         show_outside(sys.argv[2], summary=len(sys.argv) == 4 and sys.argv[3] == "--summary")
     elif sys.argv[1:2] == ["--control-query"]:
