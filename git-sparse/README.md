@@ -58,3 +58,10 @@ tracked package manifest, including the Iroh manifest, even when the native
 crate is outside the selected task. The remaining Rust sources stay excluded.
 This fixes source coverage; dependency sharing still requires its own valid
 install receipt and supported link layout.
+
+The December 17 follow-up at OpenClaw
+`978bde1a59822d8a4e6e44be0d6a0dcb0fcdf73f` includes the tracked
+`crates/openclaw-iroh-node/index.js` binding and `index.d.ts` declarations.
+The package manifest points to these files, and tooling typechecks resolve the
+declarations through that package. Rust sources and native binaries remain
+excluded; this change does not build the native module.
