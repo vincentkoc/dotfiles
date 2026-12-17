@@ -20,7 +20,7 @@ fi
 if [[ ! -x "$TMUX_BIN" && -z "${TT_TMUX_BIN:-}" ]]; then
   TMUX_BIN="/usr/bin/tmux"
 fi
-if [[ ! -x "$TMUX_BIN" && "${1:-}" != "topology-authorize" ]]; then
+if [[ ! -x "$TMUX_BIN" && "${1:-}" != "topology-authorize" && "${1:-}" != "outside" ]]; then
   echo "tmux not found at common paths" >&2
   exit 1
 fi
@@ -2727,7 +2727,25 @@ show_codex_snapshot() {
     echo "codex snapshot not found: $snapshot" >&2
     return 1
   fi
-  awk 'NR > 120 {exit} /^# codex-launch\t/ {print "# manual-only launch references: tt restore-preview"; next} {print}' "$snapshot"
+  awk 'NR > 120 {exit} /^# outside/ {print "# outside FYI inventory: tt outside"; next} /^# codex-launch\t/ {print "# manual-only launch references: tt restore-preview"; next} {print}' "$snapshot"
+}
+
+show_outside_inventory() {
+  local snapshot="${1:-}" writer="$SCRIPT_DIR/tt-codex-snapshot-writer" output status
+  [[ -n "$snapshot" ]] || snapshot="$(codex_cockpit_snapshot_file)"
+  if [[ ! -f "$snapshot" ]] || ! grep -q '^# outside-inventory' "$snapshot"; then
+    printf 'outside FYI: not captured in this snapshot (tt outside)\n'
+  elif [[ ! -x "$writer" ]] || ! grep -q '^OUTSIDE_VERSION = 1$' "$writer"; then
+    # Older writers interpret unknown flags as output paths. Check capability
+    # without invoking them, and keep optional FYI failures out of recovery.
+    printf 'outside FYI: reader unavailable (tt outside)\n'
+  elif output="$("$writer" --outside "$snapshot" "${2:---summary}" 2>/dev/null)"; then
+    printf '%s\n' "$output"
+  else
+    status=$?
+    (( status != 130 && status != 143 )) || return "$status"
+    printf 'outside FYI: reader unavailable (tt outside)\n'
+  fi
 }
 
 show_codex_launch_references() {
@@ -2772,7 +2790,8 @@ restore_preview() {
   if grep -q '^# pane-markers' "$snapshot"; then
     "$SCRIPT_DIR/tt-codex-snapshot-writer" --preview-markers "$snapshot" || return
   fi
-  show_codex_launch_references "$snapshot"
+  show_codex_launch_references "$snapshot" || return
+  show_outside_inventory "$snapshot"
 }
 
 popup_view() {
@@ -2917,6 +2936,7 @@ status_report() {
   printf 'restore: %s exact, %s unresolved\n' "$exact" "$unresolved"
   launch_references="$(show_codex_launch_references "$snapshot" | awk 'END {print NR+0}')" || launch_references="invalid"
   printf 'launch references: %s manual-only, current thread unverified (tt restore-preview)\n' "$launch_references"
+  show_outside_inventory "$snapshot"
   printf 'work state: %s waiting, %s spinning\n' "$waiting" "$spinning"
   printf 'owner exits: %s exited, %s failed\n' "$exited" "$failed"
   printf 'menu: left=%s right=%s\n' "$menu_left" "$menu_right"
@@ -4609,6 +4629,9 @@ case "${1:-}" in
   restore-preview)
     restore_preview "${2:-}"
     ;;
+  outside)
+    show_outside_inventory "${2:-}" --full
+    ;;
   recovery-config)
     recovery_server_config
     ;;
@@ -4846,7 +4869,7 @@ case "${1:-}" in
     if "$TMUX_BIN" has-session -t "$1" 2>/dev/null; then
       attach_or_switch "$1"
     else
-      echo "usage: tt [ai [session]|ops [session]|new-window [--before|--after] [--socket path] [--target pane-id|window-id]|shell [session]|mobile [session]|reset [ai|shell|mobile] [session]|window-menu-bind [socket-path]|pane-menu-bind [socket-path]|restore [target]|restore-preview [snapshot]|recover [manifest] [attach-session]|snapshot [file] [--quiet]|codex-snapshot [file] [--quiet]|codex-snapshot-show [snapshot]|snapshot-history [codex-cockpit|agent-cockpit] [limit]|status|doctor [--fix|--check]|popup [snapshot|restore-preview|snapshot-history|status|doctor]|codex-restore [preview|all|pane <target>|window <session:window>] [snapshot] [--execute]|autosave [on|off]|refresh [agents]|sync [target|all]|note [set|clear|show|edit|prompt|sync|list]|marker [set|clear|sync|list]|title [target] <short-title>|colorfix|status-audit|titles [on|off] [target]|wsl-bridge ensure|kill|attach <session>|ls]" >&2
+      echo "usage: tt [ai [session]|ops [session]|new-window [--before|--after] [--socket path] [--target pane-id|window-id]|shell [session]|mobile [session]|reset [ai|shell|mobile] [session]|window-menu-bind [socket-path]|pane-menu-bind [socket-path]|restore [target]|restore-preview [snapshot]|recover [manifest] [attach-session]|snapshot [file] [--quiet]|codex-snapshot [file] [--quiet]|codex-snapshot-show [snapshot]|snapshot-history [codex-cockpit|agent-cockpit] [limit]|outside [snapshot]|status|doctor [--fix|--check]|popup [snapshot|restore-preview|snapshot-history|status|doctor]|codex-restore [preview|all|pane <target>|window <session:window>] [snapshot] [--execute]|autosave [on|off]|refresh [agents]|sync [target|all]|note [set|clear|show|edit|prompt|sync|list]|marker [set|clear|sync|list]|title [target] <short-title>|colorfix|status-audit|titles [on|off] [target]|wsl-bridge ensure|kill|attach <session>|ls]" >&2
       exit 2
     fi
     ;;

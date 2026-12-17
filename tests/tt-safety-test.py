@@ -10,8 +10,10 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -868,6 +870,462 @@ class RecoveryTests(Fixture):
             self.assertFalse(any("new-session" in call.args[0] for call in run.call_args_list))
 
 
+class OutsideInventoryTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / "codex"
+        self.home.mkdir()
+        self.patch("CODEX_HOME", self.home)
+        self.db_path = self.home / "state_5.sqlite"
+        self.now = int(time.time())
+        with self.database() as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, cwd TEXT, updated_at INTEGER, rollout_path TEXT, source TEXT, archived INTEGER, agent_path TEXT, attached_thread_parent_id TEXT, agent_role TEXT, agent_nickname TEXT, thread_source TEXT)")
+            db.execute("CREATE INDEX idx_threads_updated_at ON threads(updated_at DESC, id DESC)")
+            db.execute("CREATE INDEX idx_threads_archived ON threads(archived)")
+            db.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT)")
+        self.context = {"panes": [], "opens": {}, "excluded": []}
+
+    @contextlib.contextmanager
+    def database(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
+            yield db
+
+    def thread(self, sid=SID, **changes):
+        path = self.home / f"rollout-date-{sid}.jsonl"
+        path.write_text("not a transcript; the collector must not read this file\n")
+        row = dict(id=sid, name="explicit name", cwd=str(self.cwd), updated_at=self.now,
+                   rollout_path=str(path), source="cli", archived=0, agent_path=None,
+                   attached_thread_parent_id=None, agent_role=None, agent_nickname=None, thread_source=None)
+        row.update(changes)
+        with self.database() as db:
+            db.execute("INSERT INTO threads VALUES (" + ",".join("?" for _ in row) + ")", list(row.values()))
+        return path
+
+    def sample(self, sid=SID, kind="codex", pid=10):
+        process = writer.Process(pid, 1, pid, pid, "S", f"ttys{pid}", kind)
+        return {pid: (process, {"pid": pid, "start": "stable"}, sid)}, {}, False, False
+
+    def inventory(self, first=None, second=None):
+        first = first if first is not None else ({}, {}, False, False)
+        with patch.object(writer, "outside_terminal_sample", side_effect=[first, second or first]):
+            return writer.collect_outside_inventory(self.context)
+
+    def test_startup_references_never_promote_last_fork_prompts_or_services(self):
+        for kind, command, expected in (
+            ("codex", f"codex resume --no-alt-screen {SID}", SID),
+            ("codex", f"codex --model=example resume {SID} 'secret prompt'", SID),
+            ("codex", f"codex resume --last {SID}", ""),
+            ("codex", f"codex fork {SID}", ""),
+            ("codex", "codex resume 'named session' 'secret prompt'", ""),
+            ("codex", "codex 'secret initial prompt'", ""),
+            ("codex", "codex --future-flag value", ""),
+            ("codex", "codex", ""),
+            ("codex", f"codex exec resume {SID}", None),
+            ("codex", "codex --model example app-server --listen unix://", None),
+            ("codex", "codex review", None),
+            ("claude", f"claude --resume {SID}", SID),
+            ("claude", f"claude --continue --resume {SID}", ""),
+            ("claude", f"claude -p --resume {SID}", None),
+            ("claude", "claude --output-format=json prompt", None),
+            ("claude", "claude --sdk-url wss://fixture", None),
+            ("claude", "claude", ""),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(writer.terminal_arguments(kind, command), expected)
+
+    def test_foreground_ancestry_excludes_all_tmux_and_nested_agents(self):
+        def process(pid, parent, tty, executable, group=None, foreground=None):
+            return writer.Process(pid, parent, group or pid, foreground or pid, "S", tty, executable)
+        processes = {
+            10: process(10, 1, "ttys1", "zsh"), 11: process(11, 10, "ttys1", "codex"),
+            20: process(20, 1, "??", "tmux: server"), 21: process(21, 20, "ttys2", "zsh"),
+            22: process(22, 21, "ttys2", "codex"), 30: process(30, 11, "ttys3", "claude"),
+            40: process(40, 1, "??", "codex"), 50: process(50, 10, "ttys4", "codex", foreground=10),
+            60: process(60, 999, "ttys6", "codex"),
+        }
+        self.assertEqual(set(writer.outside_terminals(processes, [])), {11})
+        self.assertEqual(writer.outside_terminals(processes, [[10, "/dev/ttys1"]]), {})
+        with patch.object(writer, "collect_processes", return_value=processes), patch.object(
+            writer, "collect_process_identities", return_value={}
+        ), patch.object(writer, "collect_commands", return_value={}), patch.object(writer, "collect_open_rollouts", return_value={}):
+            result, _, _, partial = writer.outside_terminal_sample([])
+        self.assertEqual(result, {})
+        self.assertTrue(partial)
+
+    def test_dedupe_overlap_unknown_jobs_and_stable_open_inode(self):
+        self.thread()
+        path = self.thread(OTHER_SID)
+        self.context["opens"][str(path)] = [path.stat().st_dev, path.stat().st_ino]
+        self.context["excluded"] = [SID]
+        first = self.sample()
+        first[0].update(self.sample("", "claude", 12)[0])
+        first[0].update(self.sample(SID, "codex", 13)[0])
+        result = self.inventory(first)
+        self.assertTrue(writer.valid_outside(result))
+        self.assertEqual(len(result["terminal"]), 2)
+        self.assertTrue(result["terminal"][0]["in_cockpit"])
+        self.assertEqual(len(result["terminal"][0]["terminals"]), 2)
+        self.assertIsNone(result["terminal"][1]["id"])
+        self.assertEqual([entry["id"] for entry in result["open"]], [OTHER_SID])
+        self.assertEqual(result["recent"], [])
+        self.context["opens"][str(path)][1] += 1
+        result = self.inventory(first)
+        self.assertEqual(result["open"], [])
+        self.assertEqual([entry["id"] for entry in result["recent"]], [OTHER_SID])
+
+    def test_changed_terminal_and_database_failure_remain_explicit(self):
+        self.thread()
+        first = self.sample()
+        second = copy.deepcopy(first)
+        second[0][10][1]["start"] = "reused PID"
+        result = self.inventory(first, second)
+        self.assertEqual(result["terminal"], [])
+        self.assertIn("terminal-partial", result["issues"])
+        self.db_path.unlink()
+        result = self.inventory(first)
+        self.assertEqual(len(result["terminal"]), 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("database-unavailable", result["issues"])
+        self.assertFalse(self.db_path.exists())
+
+    def test_root_queries_use_native_indexes_without_prompt_columns(self):
+        self.thread()
+        original = sqlite3.connect
+        queries = []
+        class Observed(sqlite3.Connection):
+            def execute(self, query, parameters=()):
+                queries.append((query, parameters))
+                return super().execute(query, parameters)
+        def connect(database, **kwargs):
+            self.assertTrue(database.endswith("?mode=ro"))
+            self.assertEqual(kwargs, {"uri": True, "timeout": 0})
+            return original(database, factory=Observed, **kwargs)
+        before = self.db_path.read_bytes()
+        with patch.object(writer.sqlite3, "connect", side_effect=connect):
+            found, recent = writer.outside_database({SID}, set())
+        self.assertIn(SID, found)
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(len(queries), 2)
+        for query, parameters in queries:
+            with contextlib.closing(original(self.db_path)) as db:
+                plan = str(db.execute("EXPLAIN QUERY PLAN " + query, parameters).fetchall())
+            self.assertIn("SEARCH", plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+            for forbidden in ("title", "preview", "first_user_message", "objective"):
+                self.assertNotIn(forbidden, query)
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_history_excludes_children_services_archives_old_and_mapped_ids(self):
+        self.thread()
+        for index, changes in enumerate((
+            {"source": "exec"}, {"source": '{"subagent":{}}'}, {"archived": 1},
+            {"agent_path": "/agent"}, {"attached_thread_parent_id": SID}, {"agent_role": "worker"},
+            {"agent_nickname": "worker"}, {"thread_source": "guardian_review"},
+            {"updated_at": self.now - 72 * 3600 - 1}, {},
+        ), 3):
+            sid = f"00000000-0000-0000-0000-{index:012x}"
+            self.thread(sid, **changes)
+        with self.database() as db:
+            db.execute("INSERT INTO thread_spawn_edges VALUES (?, ?, 'complete')", (SID, sid))
+        result = self.inventory()
+        self.assertEqual([entry["id"] for entry in result["recent"]], [SID])
+        self.context["excluded"] = [SID]
+        self.assertEqual(self.inventory()["recent"], [])
+
+    def test_recent_limit_and_unsafe_display_fields(self):
+        self.thread(name="\x1b[31mnot a display name", cwd="/fixture/project\u202eunsafe")
+        result = self.inventory()
+        self.assertEqual(result["recent"][0]["name"], "")
+        self.assertEqual(result["recent"][0]["project"], "")
+        with self.database() as db:
+            for number in range(writer.RECENT_LIMIT + 1):
+                sid = f"00000000-0000-0000-0000-{number:012x}"
+                db.execute("INSERT INTO threads SELECT ?, name, cwd, updated_at, rollout_path, source, archived, agent_path, attached_thread_parent_id, agent_role, agent_nickname, thread_source FROM threads WHERE id = ?", (sid, SID))
+        result = self.inventory()
+        self.assertEqual(len(result["recent"]), writer.RECENT_LIMIT)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("recent-truncated", result["issues"])
+
+    def test_optional_budget_failure_and_cancellation_do_not_change_core(self):
+        rows = [self.row()]
+        for error in (writer.SnapshotError("timeout"), ValueError("bad JSON")):
+            with patch.object(writer, "run", side_effect=error):
+                value = writer.optional_outside(dict(self.context), rows, {})
+            self.assertEqual(value["status"], "unavailable")
+        with patch.object(writer, "DEADLINE", time.monotonic() + 6), patch.object(writer, "run") as run:
+            self.assertIn("budget-exhausted", writer.optional_outside(dict(self.context), rows, {})["issues"])
+            run.assert_not_called()
+        with patch.object(writer, "run", side_effect=writer.CollectorCancelled(signal.SIGTERM)):
+            with self.assertRaises(writer.CollectorCancelled):
+                writer.optional_outside(dict(self.context), rows, {})
+
+    def test_stored_reader_is_offline_and_legacy_missing_reader_is_nonfatal(self):
+        self.thread()
+        inventory = self.inventory(self.sample())
+        self.source.write_text(self.document() + writer.outside_header(inventory, 0))
+        self.db_path.unlink()
+        env = dict(self.env, TT_TMUX_BIN=str(self.root / "no-tmux"))
+        result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), "outside", str(self.source)],
+                                env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(SID, result.stdout)
+        self.assertIn("explicit name", result.stdout)
+        self.assertNotIn("codex resume", result.stdout)
+        self.assertNotIn("never execute", result.stdout)
+        old_bin = self.root / "old-bin"
+        old_bin.mkdir()
+        shutil.copyfile(REPO / "bin/tt", old_bin / "tt")
+        old_writer = old_bin / "tt-codex-snapshot-writer"
+        old_writer.write_text("#!/bin/sh\ntouch 'should-not-run'\nexit 1\n")
+        old_writer.chmod(0o700)
+        result = subprocess.run(["/bin/bash", str(old_bin / "tt"), "outside", str(self.source)],
+                                env=env, cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reader unavailable", result.stdout)
+        self.assertFalse((self.root / "should-not-run").exists())
+        self.source.write_text(self.document())
+        result = subprocess.run(["/bin/bash", str(old_bin / "tt"), "outside", str(self.source)],
+                                env=env, cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertIn("not captured", result.stdout)
+        self.assertNotIn("0 terminal", result.stdout)
+
+    def test_malformed_comment_is_nonfatal_and_cannot_supply_restore_targets(self):
+        self.thread(OTHER_SID)
+        value = self.inventory()
+        base = self.document()
+        for blob in (json.dumps(value), "{", "[" * 2000 + "]" * 2000,
+                     json.dumps(dict(value, version=9)), json.dumps(dict(value, recent=value["recent"] * 2))):
+            text = base + writer.OUTSIDE_PREFIX + blob + "\n"
+            self.source.write_text(text)
+            self.assertEqual(writer.parse_snapshot_rows(text), writer.parse_snapshot_rows(base))
+            self.assertEqual(writer.validate_recovery(text, "codex"), writer.validate_recovery(base, "codex"))
+            for args in (("restore-preview", str(self.source)), ("codex-restore", "all", str(self.source))):
+                result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), *args],
+                                        env=self.env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(OTHER_SID, result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+        with patch.object(writer, "cold_recovery_host_matches", return_value=True):
+            frozen = pathlib.Path(writer.freeze_recovery("codex", self.source, "cockpit"))
+        self.assertNotIn(writer.OUTSIDE_PREFIX, frozen.read_text())
+        self.assertNotIn(OTHER_SID, frozen.read_text())
+
+    def test_optional_nested_readers_stay_in_the_collectors_process_group(self):
+        with patch.object(sys, "argv", [str(REPO / "bin/tt-codex-snapshot-writer"), "--collect-outside"]):
+            group = writer.run([sys.executable, "-c", "import os; print(os.getpgrp())"])
+        self.assertEqual(int(group), os.getpgrp())
+
+    def test_status_summary_and_snapshot_show_keep_optional_failures_nonfatal(self):
+        self.thread(OTHER_SID)
+        value = self.inventory()
+        base = self.document()
+        text = base + writer.outside_header(value, 0)
+        self.source.write_text(text)
+        output = self.state / "tt/codex-cockpit.tsv"
+        output.parent.mkdir(parents=True)
+        output.write_text(text)
+        result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), "status"],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 recent histories", result.stdout)
+        result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), "codex-snapshot-show", str(self.source)],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertIn("outside FYI inventory: tt outside", result.stdout)
+        self.assertNotIn(OTHER_SID, result.stdout)
+        self.source.write_text(base + writer.outside_header(writer.outside_result("database-unavailable"), 0))
+        with contextlib.redirect_stdout(io.StringIO()) as capture:
+            writer.show_outside(self.source, summary=True)
+        self.assertIn("unavailable", capture.getvalue())
+        self.assertNotIn("0 terminal", capture.getvalue())
+        self.source.write_text(text + "# codex-launch\t[]\n")
+        result = subprocess.run(["/bin/bash", str(REPO / "bin/tt"), "restore-preview", str(self.source)],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_manual_and_timer_save_inventory_inside_the_same_lock(self):
+        self.thread(OTHER_SID)
+        inventory = self.inventory()
+        rows = [self.row() + ["running", ""]]
+        history = self.root / "history"
+        write, archive = writer.write_snapshot, writer.record_snapshot_history
+        for autosave in (False, True):
+            events = []
+            def locked(event):
+                self.assertIsNone(writer.acquire_snapshot_lock())
+                events.append(event)
+            def identity():
+                locked("identity")
+                return self.identity
+            def collect(**kwargs):
+                locked("rows")
+                kwargs["outside_context"].update(self.context)
+                return rows
+            def outside(context, saved_rows, references):
+                locked("outside")
+                self.assertEqual(saved_rows, rows)
+                return inventory
+            def publish(saved_rows, header=None):
+                locked("publish")
+                self.assertEqual(header.count(writer.OUTSIDE_PREFIX), 1)
+                write(saved_rows, self.source, header)
+            def record():
+                locked("history")
+                archive(self.source, history)
+            def agent_records(args, **kwargs):
+                locked("agent records")
+                self.assertEqual(args[-1], "snapshot-records")
+                return ""
+            with self.subTest(autosave=autosave), patch.object(writer, "AUTOSAVE", autosave), patch.object(
+                writer, "AGENT_ONLY", False
+            ), patch.object(writer, "restore_identity", side_effect=identity), patch.object(
+                writer, "build_rows", side_effect=collect
+            ), patch.object(writer, "optional_outside", side_effect=outside) as optional, patch.object(
+                writer, "collect_markers", return_value={rows[0][0]: "default"}
+            ), patch.object(writer, "write_snapshot", side_effect=publish), patch.object(
+                writer, "record_snapshot_history", side_effect=record
+            ), patch.object(writer, "run", side_effect=agent_records), patch.object(writer.signal, "setitimer"):
+                self.assertEqual(writer.main(), 0)
+                self.assertEqual(optional.call_count, 1)
+            expected = ["identity", "rows", "outside", "identity", "publish", "history"]
+            self.assertEqual(events, (["agent records"] if autosave else []) + expected)
+            text = self.source.read_text()
+            self.assertEqual(writer.parse_snapshot_rows(text), rows)
+            self.assertEqual(len(list(history.iterdir())), 1)
+            self.assertEqual(next(history.iterdir()).read_text(), text)
+            with writer.acquire_snapshot_lock():
+                pass
+
+    def test_terminal_protocol_handles_darwin_linux_and_wsl_ttys(self):
+        path = self.thread()
+        file = path.stat()
+        for platform, tty in (("darwin", "ttys007"), ("linux", "pts/7"), ("wsl", "pts/17")):
+            output = (
+                f"20 1 20 30 S {tty} /bin/sh\n"
+                f"30 20 30 30 S {tty} /usr/local/bin/codex\n"
+                "40 1 40 -1 S ?? tmux: server\n"
+                "41 40 41 42 S pts/20 /bin/sh\n"
+                "42 41 42 42 S pts/20 codex\n"
+                "50 30 50 50 S pts/30 claude\n"
+            )
+            def read(args, **kwargs):
+                if args[0] == "ps" and args[1] == "-ax":
+                    return output
+                if args[-1] == "pid=,uid=,lstart=":
+                    return f"30 {os.getuid()} Mon Jan  1 00:00:00 2024\n"
+                if args[-1] == "pid=,command=":
+                    return f"30 /usr/local/bin/codex resume --no-alt-screen {SID}\n"
+                if args[0] == "lsof":
+                    self.assertEqual(args[-1], "30")
+                    return f"p30\nf5\naw\nGAP;0x0\nD0x{file.st_dev:x}\ni{file.st_ino}\nn{path}\n"
+                self.fail(f"unexpected collector {args[0]}")
+            with self.subTest(platform=platform), patch.object(writer, "run", side_effect=read), patch.object(
+                writer, "CODEX_SESSION_DIRS", (self.home,)
+            ):
+                terminals, opens, truncated, partial = writer.outside_terminal_sample([])
+            self.assertEqual(set(terminals), {30})
+            self.assertEqual(terminals[30][0].tty, tty)
+            self.assertEqual(terminals[30][2], SID)
+            self.assertEqual(opens[30][str(path)], [file.st_dev, file.st_ino])
+            self.assertFalse(truncated or partial)
+
+    def test_private_stable_history_and_header_size_preserve_core_limit(self):
+        self.thread()
+        value = self.inventory()
+        rows = [self.row()]
+        header = writer.outside_header(value, 1000)
+        history = self.root / "history"
+        for _ in range(2):
+            writer.write_snapshot(rows, self.source, header)
+            writer.record_snapshot_history(self.source, history)
+        self.assertEqual(len(list(history.iterdir())), 1)
+        for path in (self.source, *history.iterdir()):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.read_bytes(), self.source.read_bytes())
+        self.assertEqual(writer.outside_header(value, 8 * 1024 * 1024), "")
+        tiny = writer.outside_header(value, 8 * 1024 * 1024 - 200)
+        self.assertLessEqual(len(tiny.encode()), 200)
+        self.assertNotIn("updated_at", tiny)
+
+
+class GoalRecordTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / "codex"
+        self.home.mkdir()
+        self.patch("CODEX_HOME", self.home)
+        self.state_db = self.home / "state_5.sqlite"
+        self.goal_db = self.home / "goals_1.sqlite"
+        with contextlib.closing(sqlite3.connect(self.state_db)) as db, db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT, archived INTEGER, attached_thread_parent_id TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, 'vscode', 0, NULL)", (SID,))
+        with contextlib.closing(sqlite3.connect(self.goal_db)) as db, db:
+            db.execute("CREATE TABLE thread_goals (thread_id TEXT PRIMARY KEY, goal_id TEXT, status TEXT)")
+            db.execute("INSERT INTO thread_goals VALUES (?, ?, 'blocked')", (SID, OTHER_SID))
+
+    def test_goal_lookup_uses_two_bounded_indexed_read_only_queries_without_content(self):
+        queries = []
+        original = sqlite3.connect
+        class Observed(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                queries.append((sql, parameters))
+                return super().execute(sql, parameters)
+        def connect(database, **kwargs):
+            self.assertTrue(database.endswith("?mode=ro"))
+            self.assertEqual(kwargs, {"uri": True, "timeout": 0})
+            return original(database, factory=Observed, **kwargs)
+        before = {p: p.read_bytes() for p in (self.state_db, self.goal_db)}
+        with patch.object(writer.sqlite3, "connect", side_effect=connect):
+            proof = writer.read_goal_record(SID, SID[:29])
+        self.assertEqual(proof[1][1], (SID, OTHER_SID, "blocked"))
+        self.assertEqual(len(queries), 2)
+        for path, (query, parameters) in zip((self.state_db, self.goal_db), queries):
+            with contextlib.closing(original(path)) as db, db:
+                plan = str(db.execute("EXPLAIN QUERY PLAN " + query, parameters).fetchall())
+            self.assertIn("SEARCH", plan)
+            self.assertNotIn("SCAN", plan)
+            self.assertIn("LIMIT 2", query)
+            self.assertEqual(path.read_bytes(), before[path])
+        self.assertEqual(set(self.home.iterdir()), {self.state_db, self.goal_db})
+
+    def test_goal_lookup_rejects_collisions_even_for_ineligible_other_records(self):
+        collision = SID[:-1] + "2"
+        for path, query, parameters in (
+            (self.state_db, "INSERT INTO threads VALUES (?, 'exec', 1, 'parent')", (collision,)),
+            (self.goal_db, "INSERT INTO thread_goals VALUES (?, ?, 'complete')", (collision, OTHER_SID)),
+        ):
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute(query, parameters)
+            self.assertIsNone(writer.read_goal_record(SID, SID[:29]))
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute("DELETE FROM " + ("threads WHERE id" if path == self.state_db else "thread_goals WHERE thread_id") + " = ?", (collision,))
+
+    def test_goal_lookup_requires_an_unarchived_root_and_eligible_goal(self):
+        for status in ("paused", "blocked", "usage_limited", "active", "complete", "budget_limited"):
+            with contextlib.closing(sqlite3.connect(self.goal_db)) as db, db:
+                db.execute("UPDATE thread_goals SET status = ?", (status,))
+            self.assertEqual(writer.read_goal_record(SID, SID) is not None,
+                             status in ("paused", "blocked", "usage_limited"))
+        with contextlib.closing(sqlite3.connect(self.goal_db)) as db, db:
+            db.execute("UPDATE thread_goals SET status = 'blocked'")
+        for source, archived, parent in (("exec", 0, None), ("vscode", 1, None), ("cli", 0, OTHER_SID)):
+            with contextlib.closing(sqlite3.connect(self.state_db)) as db, db:
+                db.execute("UPDATE threads SET source = ?, archived = ?, attached_thread_parent_id = ?",
+                           (source, archived, parent))
+            self.assertIsNone(writer.read_goal_record(SID, SID[:29]))
+
+    def test_goal_lookup_missing_unsafe_or_symlink_database_is_unresolved(self):
+        self.assertIsNone(writer.read_goal_record(OTHER_SID, SID[:29]))
+        self.goal_db.chmod(0o666)
+        self.assertIsNone(writer.read_goal_record(SID, SID[:29]))
+        self.goal_db.chmod(0o600)
+        saved = self.home / "saved.sqlite"
+        self.goal_db.rename(saved)
+        self.assertIsNone(writer.read_goal_record(SID, SID[:29]))
+        self.assertFalse(self.goal_db.exists())
+        self.goal_db.symlink_to(saved)
+        self.assertIsNone(writer.read_goal_record(SID, SID[:29]))
+
+
 class SnapshotTests(Fixture):
     def launch_observation(self):
         pane = ["cockpit:1.1", "%3", "200", "/dev/pts/1", "worker",
@@ -891,24 +1349,275 @@ class SnapshotTests(Fixture):
                                 "file_identity": [1, 2]}},
         }
 
-    def capture_launch(self, first, second=None):
+    def capture_launch(self, first, second=None, *, references_enabled=True):
         second = copy.deepcopy(first) if second is None else second
         references = {}
         observations = iter((first, second))
+        daemon_observations = iter((first, second))
+        current = first
+        def read(args, **kwargs):
+            nonlocal current
+            if args[-1] == "--read-goal-record":
+                return json.dumps(current.get("goal"))
+            current = next(daemon_observations)
+            return json.dumps(current["daemon"])
         def opens(pids):
             observation = next(observations)
-            return defaultdict(set, {pid: paths.copy() for pid, paths in observation["opens"].items()
-                                     if pid in pids})
+            return defaultdict(dict, {
+                pid: {path: [1, 3 if OTHER_SID in path else 2] for path in paths}
+                for pid, paths in observation["opens"].items() if pid in pids
+            })
         with contextlib.ExitStack() as stack:
             for name, key in (("collect_panes", "panes"), ("collect_processes", "processes"),
                               ("collect_commands", "commands"), ("collect_metadata", "metadata"),
                               ("collect_launch_context", "context")):
                 stack.enter_context(patch.object(writer, name, side_effect=[first[key], second[key]]))
             stack.enter_context(patch.object(writer, "collect_open_rollouts", side_effect=opens))
-            stack.enter_context(patch.object(writer, "run", side_effect=[json.dumps(first["daemon"]),
-                                                                         json.dumps(second["daemon"])]))
-            rows = writer.build_rows(launch_references=references)
+            stack.enter_context(patch.object(writer, "collect_views",
+                                             side_effect=[first.get("views", {}), second.get("views", {})]))
+            stack.enter_context(patch.object(writer, "run", side_effect=read))
+            self.sources = {}
+            rows = writer.build_rows(launch_references=references if references_enabled else None,
+                                     view_sources=self.sources)
         return rows, references
+
+    def test_native_view_requires_matching_title_status_and_active_footer(self):
+        title = "working | project | " + SID[:29] + "..."
+        header = f"%3\t0\t1\t84\t30\t4\t0\t{title}"
+        status = f"  {SID} · model high · Standard"
+        hints = "  ← for agents · ? for shortcuts"
+        def read(frame=header, line=status, footer=hints, end=None):
+            with patch.object(writer, "run", side_effect=[
+                frame + "\n", "\n".join([line, footer, end if end is not None else frame]) + "\n",
+            ]) as run:
+                views = writer.collect_views({"%3"})
+                if run.call_count == 2:
+                    args = run.call_args.args[0]
+                    self.assertEqual(args[1:9], ["capture-pane", "-p", "-t", "%3", "-S",
+                                                 "#{e|+|:#{cursor_y},2}", "-E", "#{e|+|:#{cursor_y},3}"])
+                return views.get("%3")
+
+        self.assertEqual(read()[0], SID)
+        self.assertEqual(read(header.replace("\t4\t0", "\t18\t0"))[0], SID)
+        alternate = header.replace("\t4\t0", "\t5\t1")
+        with patch.object(writer, "run", side_effect=[
+            alternate + "\n", "\n".join([status, "  wrapped", hints, alternate]) + "\n",
+        ]):
+            self.assertEqual(writer.collect_views({"%3"})["%3"][0], SID)
+        self.assertEqual(read(header.replace(SID[:29] + "...", SID))[0], SID)
+        self.assertEqual(read(end=header.replace("working", "⠋ working")), read())
+        self.assertEqual(read(frame=header.replace("working", "⠋ working")), read())
+        for case in (
+            {"frame": header.replace("%3", "%4")}, {"frame": header.replace(title, "manual")},
+            {"frame": header.replace("%3\t0", "%3\t1")},
+            {"frame": header.replace("\t1\t84", "\t0\t84")},
+            {"frame": header.replace("\t84\t", "\t38\t")},
+            {"line": status.replace(SID, OTHER_SID)}, {"line": f"  {SID[:30]}…"},
+            {"line": "message " + status}, {"line": f"  model · {SID}"},
+            {"footer": "  /resume"}, {"footer": ""},
+            {"end": header.replace("84", "94")}, {"end": header.replace("4\t0\tworking", "4\t1\tworking")},
+            {"end": header.replace(SID[:29], OTHER_SID[:29])}, {"end": ""},
+        ):
+            with self.subTest(case=case):
+                self.assertIsNone(read(**case))
+
+    def test_native_views_bound_capture_batches_and_contain_partial_failures(self):
+        headers = {f"%{index}": f"%{index}\t0\t1\t84\t30\t4\t0\tworker | {SID[:29]}..."
+                   for index in range(97)}
+        for failed in (None, 1):
+            batches = []
+            def read(args, **kwargs):
+                if args[1] == "list-panes":
+                    return "\n".join(headers.values()) + "\n"
+                panes = [args[index + 1] for index, arg in enumerate(args) if arg == "-t"][::2]
+                self.assertLessEqual(len(panes), 32)
+                self.assertLess(len(" ".join(args).encode()), 10000)
+                batches.append(panes)
+                if len(batches) - 1 == failed:
+                    return "partial\n"
+                return "\n".join(line for pane in panes for line in
+                                 (f"  {SID} · model high · Standard", "  ? for shortcuts", headers[pane])) + "\n"
+            with self.subTest(failed=failed), patch.object(writer, "run", side_effect=read):
+                views = writer.collect_views(set(headers))
+                self.assertEqual(len(batches), 4)
+                self.assertEqual(list(views), list(headers))
+                unresolved = set(batches[failed]) if failed is not None else set()
+                self.assertEqual({pane for pane, view in views.items() if view is None}, unresolved)
+                self.assertTrue(all(view[0] == SID for view in views.values() if view))
+
+    def displayed(self):
+        sample = self.launch_observation()
+        sample["views"] = {"%3": (SID, ("84", "30", 2, "0", SID[:29] + "..."))}
+        next(iter(sample["metadata"].values()))["cwd"] = str(self.cwd)
+        return sample
+
+    def goal_modal(self):
+        sample = self.displayed()
+        frame = ("84", "30", "1", "0", SID[:29] + "...", "0", "worker | " + SID[:29] + "...")
+        sample["views"] = {"%3": (None, frame, ("%3", "0", "0", "84", "30", "1", "0", frame[-1]))}
+        sample["goal"] = [[[1, 20], [SID, "vscode", 0, None]],
+                          [[1, 21], [SID, OTHER_SID, "blocked"]]]
+        return sample
+
+    def test_goal_modal_reads_only_complete_bottom_choices_and_discards_backdrop(self):
+        title = "worker | " + SID[:29] + "..."
+        frame = f"%3\t0\t0\t84\t30\t1\t0\t{title}"
+        choices = ["      › 1. Resume goal   Mark it active and continue when idle",
+                   "        2. Leave paused  Keep it paused; use /goal resume later",
+                   "", "        enter select · esc back"]
+        def read(header=frame, rows=choices, end=frame):
+            with patch.object(writer, "run", side_effect=[header + "\n", "\n".join([*rows, end]) + "\n"]) as run:
+                view = writer.collect_views({"%3"}).get("%3")
+                if run.call_count == 2:
+                    self.assertEqual(run.call_args.args[0][5:9],
+                                     ["-S", "#{e|-|:#{pane_height},4}", "-E", "#{e|-|:#{pane_height},1}"])
+                return view
+        self.assertIsNone(read()[0])
+        backdrop = ["secret" + choices[0][6:], *choices[1:]]
+        self.assertEqual(read(rows=backdrop), read())
+        self.assertNotIn("secret", repr(read(rows=backdrop)))
+        for header in (frame.replace("%3\t0", "%3\t1"), frame.replace("\t0\t84", "\t1\t84"),
+                       frame.replace("\t84\t", "\t75\t"), frame.replace("\t1\t0\tworker", "\t2\t0\tworker"),
+                       frame.replace("\t1\t0\tworker", "\t1\t1\tworker")):
+            with self.subTest(header=header):
+                self.assertIsNone(read(header=header))
+        for index, value in ((0, choices[0][:-1]), (1, " " + choices[1]),
+                             (2, "body text"), (3, "        esc back")):
+            rows = choices.copy()
+            rows[index] = value
+            self.assertIsNone(read(rows=rows))
+        self.assertIsNone(read(end=frame.replace("worker", "other")))
+
+    def test_goal_modal_requires_explicit_identity_and_two_unchanged_observations(self):
+        for foreground in (False, True):
+            sample = self.goal_modal()
+            if foreground:
+                sample["opens"][201] = sample["opens"].pop(400)
+                sample["daemon"] = None
+            rows, references = self.capture_launch(sample)
+            self.assertEqual(rows[0][5:7], [SID, "exact"])
+            self.assertEqual(references, {})
+            self.assertEqual(self.sources, {"cockpit:1.1":
+                                            ("foreground" if foreground else "local-daemon") + "-goal-modal"})
+        for case in ("missing-goal", "changed-goal", "changed-status", "changed-db", "changed-writer",
+                     "saved-empty", "saved-other", "stale-launch", "switched-title", "title-drift", "duplicate"):
+            first = self.goal_modal()
+            second = copy.deepcopy(first)
+            if case == "missing-goal":
+                second["goal"] = None
+            elif case == "changed-goal":
+                second["goal"][1][1][1] = SID
+            elif case == "changed-status":
+                second["goal"][1][1][2] = "paused"
+            elif case == "changed-db":
+                second["goal"][1][0][1] = 99
+            elif case == "changed-writer":
+                next(iter(second["metadata"].values()))["file_identity"] = [1, 99]
+            elif case in ("saved-empty", "saved-other"):
+                second["context"][1]["cockpit:1.1"][1] = "" if case == "saved-empty" else f"codex resume {OTHER_SID}"
+            elif case == "stale-launch":
+                second["commands"][201] = f"codex resume {OTHER_SID}"
+            elif case in ("switched-title", "title-drift"):
+                frame = list(second["views"]["%3"][1])
+                if case == "switched-title":
+                    frame[4] = OTHER_SID[:29] + "..."
+                else:
+                    frame[-1] = "other | " + SID[:29] + "..."
+                second["views"]["%3"] = (None, tuple(frame), second["views"]["%3"][2])
+            else:
+                second["views"]["%8"] = (SID, ())
+            with self.subTest(case=case):
+                self.assertEqual(self.capture_launch(first, second)[0][0][5:8], ["", "unresolved", ""])
+                self.assertEqual(self.sources, {})
+
+    def test_native_selection_not_startup_or_other_daemon_client(self):
+        sample = self.displayed()
+        other_path = f"/fixture/rollout-new-{OTHER_SID}.jsonl"
+        sample["opens"][400].add(other_path)
+        sample["metadata"][other_path] = {"id": OTHER_SID, "source": "cli", "originator": "codex-tui",
+                                           "file_identity": [1, 3], "cwd": str(self.cwd)}
+        for sid in (SID, OTHER_SID):
+            sample["views"]["%3"] = (sid, ("84", "30", 2, "0", sid[:29] + "..."))
+            for references in (True, False):
+                rows, refs = self.capture_launch(sample, references_enabled=references)
+                self.assertEqual(rows[0][5:7], [sid, "exact"])
+                self.assertTrue(rows[0][7].endswith(f"codex resume --no-alt-screen {sid}"))
+                self.assertEqual(refs, {})
+                self.assertEqual(self.sources, {"cockpit:1.1": "local-daemon"})
+        sample["commands"][201] = "/bin/codex --no-alt-screen"
+        sample["opens"][201] = sample["opens"].pop(400)
+        sample["daemon"] = None
+        self.assertEqual(self.capture_launch(sample)[0][0][5], OTHER_SID)
+        self.assertEqual(self.sources, {"cockpit:1.1": "foreground"})
+        sample["views"]["%3"] = None
+        self.assertEqual(self.capture_launch(sample)[0][0][5:8], ["", "unresolved", ""])
+        del sample["views"]
+        self.assertEqual(self.capture_launch(sample)[0][0][5:8], ["", "unresolved", ""])
+
+    def test_native_selection_fails_closed_on_stale_or_conflicting_evidence(self):
+        def change(sample, case):
+            path = next(iter(sample["metadata"]))
+            meta = sample["metadata"][path]
+            if case == "hidden":
+                sample["views"]["%3"] = None
+            elif case == "gone":
+                sample["views"].clear()
+            elif case == "switched":
+                sample["views"]["%3"] = (OTHER_SID, ())
+            elif case == "resized":
+                sample["views"]["%3"] = (SID, ("90", "30", 2, "0", SID[:29] + "..."))
+            elif case == "duplicate":
+                sample["views"]["%8"] = sample["views"]["%3"]
+            elif case == "remote":
+                sample["commands"][201] = "codex --remote ws://example.invalid"
+            elif case == "reused":
+                sample["context"][0][201]["start"] = "other"
+            elif case == "replaced":
+                meta["file_identity"] = [1, 99]
+            elif case == "ambiguous":
+                sample["opens"][201] = {path}
+            elif case == "moved":
+                sample["panes"]["cockpit:1.1"][6] = "/elsewhere"
+            elif case == "metadata-cwd-changed":
+                meta["cwd"] = "/elsewhere"
+            elif case == "invalid-cwd":
+                meta["cwd"] = "relative/directory"
+            elif case == "subagent":
+                meta["source"] = {"subagent": {}}
+            elif case == "daemon":
+                sample["daemon"] = None
+            elif case == "suspended":
+                sample["processes"][201] = writer.Process(201, 200, 201, 201, "T", "pts/1", "codex")
+            else:
+                meta["originator"] = "another-client"
+        for case in ("hidden", "gone", "switched", "resized", "duplicate", "remote", "reused",
+                     "replaced", "ambiguous", "moved", "metadata-cwd-changed", "invalid-cwd",
+                     "subagent", "daemon", "suspended", "foreign"):
+            first = self.displayed()
+            second = copy.deepcopy(first)
+            change(second, case)
+            with self.subTest(case=case):
+                self.assertEqual(self.capture_launch(first, second)[0][0][5:8], ["", "unresolved", ""])
+                self.assertEqual(self.sources, {})
+                if case not in ("reused", "resized", "suspended", "moved", "metadata-cwd-changed"):
+                    self.assertEqual(self.capture_launch(second)[0][0][5:8], ["", "unresolved", ""])
+
+    def test_native_selection_keeps_pane_cwd_when_rollout_was_created_elsewhere(self):
+        for foreground in (False, True):
+            with self.subTest(foreground=foreground):
+                sample = self.displayed()
+                meta = next(iter(sample["metadata"].values()))
+                meta["cwd"] = "/original/project"
+                if foreground:
+                    sample["opens"][201] = sample["opens"].pop(400)
+                    sample["daemon"] = None
+                rows, references = self.capture_launch(sample)
+                self.assertEqual(rows[0][2], str(self.cwd))
+                self.assertEqual(rows[0][5:7], [SID, "exact"])
+                self.assertEqual(rows[0][7],
+                                 f"cd {shlex.quote(str(self.cwd))} && codex resume --no-alt-screen {SID}")
+                self.assertEqual(meta["cwd"], "/original/project")
+                self.assertEqual(references, {})
 
     def test_launch_preferences_are_allowlisted_and_complete(self):
         command = (f"codex resume --no-alt-screen -C '{self.cwd}' --model model-name "
@@ -1049,10 +1758,10 @@ class SnapshotTests(Fixture):
 
     def test_daemon_reads_are_verified_and_filtered_to_explicit_launches(self):
         paths = {f"/fixture/rollout-date-{SID}.jsonl", f"/fixture/rollout-date-{OTHER_SID}.jsonl"}
-        with patch.object(writer, "collect_open_rollouts", return_value={400: paths}) as collect:
+        with patch.object(writer, "collect_open_rollouts", return_value={400: dict.fromkeys(paths, [1, 2])}) as collect:
             result = writer.launch_rollouts({201}, {"pid": 400}, {SID})
         collect.assert_called_once_with({201, 400})
-        self.assertEqual(result[400], {f"/fixture/rollout-date-{SID}.jsonl"})
+        self.assertEqual(result[400], {f"/fixture/rollout-date-{SID}.jsonl": [1, 2]})
         context = ({400: {"pid": 400, "start": "known"}}, {})
         process = {400: writer.Process(400, 1, 400, -1, "S", "??", "codex")}
         self.assertIsNone(writer.verified_daemon(process, {400: "codex app-server --listen unix://"},
@@ -1070,6 +1779,33 @@ class SnapshotTests(Fixture):
             self.assertEqual(writer.read_daemon_record(), {"pid": 400, "start": "known"})
             path.chmod(0o666)
             self.assertIsNone(writer.read_daemon_record())
+            path.chmod(0o600)
+            dedicated = directory / "daemon.pid"
+            dedicated.write_bytes(path.read_bytes())
+            self.assertIsNone(writer.read_daemon_record())
+            path.unlink()
+            self.assertEqual(writer.read_daemon_record(), {"pid": 400, "start": "known"})
+            dedicated.chmod(0o666)
+            self.assertIsNone(writer.read_daemon_record())
+            dedicated.unlink()
+            path.write_text(json.dumps({"pid": 400, "processStartTime": "known"}))
+            dedicated.symlink_to(path)
+            self.assertIsNone(writer.read_daemon_record())
+            path.unlink()
+            self.assertIsNone(writer.read_daemon_record())
+
+    def test_daemon_argv_requires_local_socket_and_known_roles(self):
+        record = {"pid": 400, "start": "known"}
+        process = {400: writer.Process(400, 1, 400, -1, "S", "??", "codex")}
+        def verify(arguments):
+            return writer.verified_daemon(process, {400: f"codex app-server {arguments}"},
+                                          ({400: record}, {}), record)
+        for options in ("", "--remote-control "):
+            base = options + "--listen unix:// --analytics-default-enabled"
+            self.assertEqual(verify(base), record)
+            self.assertEqual(verify(base + " --managed-daemon"), record)
+        for command in ("--listen tcp://host", "daemon pid-update-loop", "--listen unix:// --other"):
+            self.assertIsNone(verify(command))
 
     def test_launch_corroboration_requires_append_writer_and_original_metadata(self):
         home = self.root / "codex"
@@ -1086,9 +1822,15 @@ class SnapshotTests(Fixture):
         for access, flags, expected in (("u", "AP", {str(path)}), ("r", "AP", set()),
                                         ("u", "0x0", set())):
             with patch.object(writer, "CODEX_SESSION_DIRS", (sessions,)), patch.object(
-                writer, "run", return_value=f"p400\nf5\na{access}\nG{flags};0x0\nn{path}\n"
+                writer, "run", return_value=f"p400\nf5\na{access}\nG{flags};0x0\nn{path}\ni42\nD0x12\n"
             ):
-                self.assertEqual(writer.collect_open_rollouts({400})[400], expected)
+                observed = writer.collect_open_rollouts({400})[400]
+                self.assertEqual(observed, dict.fromkeys(expected, [18, 42]))
+        linked = sessions / "link.jsonl"
+        linked.symlink_to(path)
+        self.assertIsNone(writer.read_metadata([str(linked)])[str(linked)])
+        with patch.object(writer.os, "getuid", return_value=path.stat().st_uid + 1):
+            self.assertIsNone(writer.read_metadata([str(path)])[str(path)])
         path.write_text('{"type":"session_meta","payload":[]}\n')
         self.assertIsNone(writer.read_metadata([str(path)])[str(path)])
 

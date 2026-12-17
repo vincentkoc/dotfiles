@@ -253,6 +253,45 @@ Codex cockpit snapshots retain an exited owner's exact recovery identity and
 record its exit status separately. `tt status` reports exited and failed owners;
 it does not rename, close, or relaunch their panes.
 
+For local Codex clients sharing a background server, put `thread-id` first in
+the native status line and last in the terminal title. Keep the other items
+in their existing order. For example, edit the existing `[tui]` section in
+`$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`).
+
+```toml
+[tui]
+status_line = ["thread-id", "model-with-reasoning", "fast-mode", "current-dir", "git-branch", "used-tokens"]
+terminal_title = ["activity", "thread-name", "project-name", "thread-id"]
+```
+
+Existing clients can retain their old display until a new view opens. The UUID
+takes 36 columns, so later items may wrap or clip. Once both items appear,
+save with `tt codex-snapshot` and inspect `tt restore-preview`. The
+`# codex-view` comment records which exact rows used the native display and
+whether the foreground client or the local daemon owned the rollout.
+
+The writer reads up to four rows below the cursor in eligible panes. It
+requires the full UUID in the status line, the matching title suffix, and
+the same user-owned open rollout in two observations. The title alone can
+be truncated. A hidden footer, a conflicting view or an unpersisted new
+thread can leave a pane unresolved. A resumed thread can use a different
+directory from its original rollout metadata. The writer preserves that
+metadata and requires both it and the current pane directory to remain
+unchanged across observations. Recovery uses the current pane directory.
+The native paused-goal menu hides the footer. For that exact menu, the
+writer reads only the bottom four rows and requires the same frame and title
+in both observations. Its full ID must already match the foreground resume
+command and the saved pane command. Read-only, indexed checks in Codex's
+local thread and goal databases confirm an unarchived root, a unique title
+prefix, and the same paused, blocked or usage-limited goal. The writer still
+requires the unique open rollout and records `goal-modal` provenance. It
+never reads the objective or selects a menu action. Other hidden views stay
+unresolved. Capture commands use bounded batches so large cockpits fit tmux's
+command-size limit.
+
+Keep remote or cloud views under manual review. Switching backends inside
+a client cannot be independently verified from its startup arguments.
+
 When the current Codex thread cannot be verified, snapshots can retain a
 corroborated launch UUID and validated model, reasoning and terminal preferences.
 `tt status`, `tt restore-preview` and restore dry runs label these references
@@ -260,6 +299,39 @@ corroborated launch UUID and validated model, reasoning and terminal preferences
 They never become exact restore commands. Cold recovery leaves those panes as shells.
 If default recovery selects older exact history, it points to the newer manual
 references for review.
+
+Manual `tt codex-snapshot` saves, `CX SAVE` and timer autosave retain a
+private, informational inventory of local work outside the cockpit in the
+same snapshot transaction. The separate legacy `tt snapshot`, `tt save` and
+`tt backup` commands keep their agent-only manifest semantics.
+
+Run `tt outside` for the latest snapshot or
+`tt outside /path/to/snapshot.tsv` for its saved inventory. Reading an old
+snapshot works without a tmux server or binary and never queries current jobs.
+`tt status` and `tt restore-preview` include a short summary.
+
+The inventory separates three kinds of evidence. Interactive foreground
+Codex and Claude terminal jobs include their TTY and PID. An explicit startup
+resume UUID is a launch reference, and a bare or ambiguous launch keeps an
+unknown ID. Additional open Codex rollouts have a verified writable file but
+no proven current view or terminal placement. Recent histories are unarchived
+interactive root records changed within 72 hours, with unknown placement and
+liveness. Histories exclude child and internal threads. IDs already present
+in cockpit rows or manual launch references are excluded from the latter two
+groups. A terminal launch that overlaps the cockpit is labeled accordingly.
+
+Only explicit Codex thread names, project basenames and metadata change times
+are retained. Prompt-derived titles, conversations, objectives, arguments and
+environments are never included. Unknown names stay unnamed. The versioned
+`# outside-inventory` comment is informational and cannot supply restore targets
+or commands. Snapshot display hides its raw JSON.
+
+Collection has a separate bounded process group and leaves time for the core
+snapshot to finish. Failures and truncation appear as incomplete coverage.
+Recent histories are limited to 512 entries, with terminal context taking
+priority over histories. Old snapshots without the comment report that the
+inventory was not captured. All inventory bytes share the private snapshot
+and its history, without a separate state file.
 
 Cold restores set the Tokyo Night foreground and background before launching
 agents. Both colours must be explicit: Codex queries them at startup and caches

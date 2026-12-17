@@ -9,6 +9,7 @@ import re
 import secrets
 import shlex
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -74,7 +75,7 @@ def defer_interrupts():
             deliver_interrupt()
 
 
-def stop_collector(process):
+def stop_collector(process, group=True):
     # Discard error output without another decode/communicate. A completed
     # communicate has already reaped its leader, so its PGID is no longer ours.
     for stream in (process.stdin, process.stdout, process.stderr):
@@ -89,7 +90,10 @@ def stop_collector(process):
         try:
             for signum in (signal.SIGTERM, signal.SIGKILL):
                 try:
-                    os.killpg(process.pid, signum)
+                    if group:
+                        os.killpg(process.pid, signum)
+                    else:
+                        process.send_signal(signum)
                 except ProcessLookupError:
                     pass
                 if signum == signal.SIGTERM:
@@ -140,13 +144,18 @@ PANE_FORMAT = (
 )
 
 
-def run(args, *, required=True, total_budget=False, input_text=None):
+def run(args, *, required=True, total_budget=False, input_text=None, timeout_seconds=None):
     deliver_interrupt()
     remaining = DEADLINE - time.monotonic()
     if remaining <= 0:
         raise SnapshotError("snapshot collection exceeded its total time budget")
 
     timeout = remaining if total_budget else min(COMMAND_TIMEOUT_SECONDS, remaining)
+    if timeout_seconds is not None:
+        timeout = min(timeout, timeout_seconds)
+    # Optional inventory descendants stay in their collector's process group,
+    # so a timeout or cancellation cannot strand nested ps/lsof readers.
+    group = sys.argv[1:2] != ["--collect-outside"]
     process = None
     try:
         # Python signal handlers may run inside Popen, after fork but before it
@@ -160,7 +169,7 @@ def run(args, *, required=True, total_budget=False, input_text=None):
                 text=True,
                 encoding="utf-8",
                 errors="strict",
-                start_new_session=True,
+                start_new_session=group,
             )
         stdout, _ = process.communicate(input=input_text, timeout=timeout)
     except BaseException as error:
@@ -172,7 +181,7 @@ def run(args, *, required=True, total_budget=False, input_text=None):
         else:
             with defer_interrupts():
                 try:
-                    stop_collector(process)
+                    stop_collector(process, group)
                 except Exception as cleanup_error:
                     print(f"tt: collector cleanup incomplete: {cleanup_error}", file=sys.stderr)
             if isinstance(error, (subprocess.TimeoutExpired, SnapshotError)):
@@ -380,7 +389,7 @@ def collect_commands(pids):
 
 
 def collect_open_rollouts(pids):
-    paths = defaultdict(set)
+    paths = defaultdict(dict)
     if not pids:
         return paths
     owner = None
@@ -398,14 +407,22 @@ def collect_open_rollouts(pids):
         if path.suffix == ".jsonl" and any(
             directory in path.parents for directory in CODEX_SESSION_DIRS
         ):
-            paths[owner].add(str(path))
+            # A pathname can be replaced while the writer keeps the old
+            # inode open. Bind the observed descriptor to the metadata read.
+            device, inode = descriptor.get("D", ""), descriptor.get("i", "")
+            identity = None
+            if re.fullmatch(r"0x[0-9a-fA-F]+", device) and re.fullmatch(r"[0-9]+", inode):
+                identity = [int(device, 16), int(inode)]
+            if str(path) in paths[owner] and paths[owner][str(path)] != identity:
+                identity = None
+            paths[owner][str(path)] = identity
 
     # Read-only picker/reference handles do not identify the running thread.
     # Frame both owners and descriptors; lsof's other field order is unspecified.
     for line in records(
         run(
             [
-                "lsof", "-w", "-n", "-P", "-FpfaGn", "+fg",
+                "lsof", "-w", "-n", "-P", "-FpfaGniD", "+fg",
                 "-p", ",".join(map(str, sorted(pids))),
             ],
             required=False,
@@ -431,8 +448,11 @@ def read_metadata(paths):
         try:
             # Only read the selected writer's open rollouts, never other sessions
             # or filenames/ancestors as substitutes for the current thread's ID.
-            with open(path, "r", encoding="utf-8", errors="strict", newline="") as handle:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "r", encoding="utf-8", errors="strict", newline="") as handle:
                 info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise ValueError("not a user-owned regular rollout")
                 remaining = 1024 * 1024
                 while remaining > 0:
                     line = handle.readline(remaining + 1)
@@ -447,6 +467,7 @@ def read_metadata(paths):
                                 "id": payload.get("id"),
                                 "source": payload.get("source"),
                                 "originator": payload.get("originator"),
+                                "cwd": payload.get("cwd"),
                                 "file_identity": [info.st_dev, info.st_ino],
                             }
                         break
@@ -480,6 +501,10 @@ def exact_session(job, open_rollouts, metadata):
             if not isinstance(session_id, str) or not SID_RE.fullmatch(session_id):
                 return ""
             ids.add(session_id)
+        elif source == "vscode" and meta.get("originator") == "codex-tui":
+            # A resumed daemon-created root can coexist with an older CLI
+            # writer. Neither open handle establishes which view is selected.
+            return ""
         elif source in ("exec", "mcp", "vscode") or (
             isinstance(source, dict)
             and len(source) == 1
@@ -543,8 +568,22 @@ def launch_arguments(command, cwd):
 
 
 def read_daemon_record():
-    path = CODEX_HOME / "app-server-daemon" / "app-server.pid"
+    state = CODEX_HOME / "app-server-daemon"
+    # Codex's dedicated package owns daemon.pid, whereas the standalone
+    # installation uses app-server.pid. Never choose between competing owners
+    # or fall through a malformed/unsafe record to another namespace.
     try:
+        records = []
+        for name in ("daemon.pid", "app-server.pid"):
+            path = state / name
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            records.append(path)
+        if len(records) != 1:
+            return None
+        path = records[0]
         before = path.lstat()
         if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
                 or before.st_mode & 0o022 or before.st_size > 8192):
@@ -563,7 +602,7 @@ def read_daemon_record():
         return None
 
 
-def collect_launch_context(pids):
+def collect_process_identities(pids):
     identities = {}
     if pids:
         for line in records(run(["ps", "-ww", "-p", ",".join(map(str, sorted(pids))),
@@ -571,6 +610,11 @@ def collect_launch_context(pids):
             fields = line.strip().split(None, 2)
             if len(fields) == 3 and fields[0].isdigit() and fields[1] == str(os.getuid()):
                 identities[int(fields[0])] = {"pid": int(fields[0]), "start": fields[2]}
+    return identities
+
+
+def collect_launch_context(pids):
+    identities = collect_process_identities(pids)
     saved = {}
     for line in records(run([TMUX, "list-panes", "-a", "-F",
                              "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{@tt_agent_command}"],
@@ -591,22 +635,234 @@ def verified_daemon(processes, commands, context, record):
         return None
     if (process and process.running and process.kind == "codex" and args
             and pathlib.PurePath(args[0]).name == "codex"
-            and args[1:] in (["app-server", "--listen", "unix://"],
-                            ["app-server", "--remote-control", "--listen", "unix://"],
-                            ["app-server", "--listen", "unix://",
-                             "--analytics-default-enabled", "--managed-daemon"])):
+            and args[1:] in (
+                ["app-server", *options, "--listen", "unix://", *suffix]
+                for options in ([], ["--remote-control"])
+                for suffix in ([], ["--analytics-default-enabled"],
+                               ["--analytics-default-enabled", "--managed-daemon"])
+            )):
         return record
     return None
 
 
-def launch_rollouts(codex_pids, daemon, candidates):
+def launch_rollouts(codex_pids, daemon, candidates, observation=None):
     opens = collect_open_rollouts(codex_pids | ({daemon["pid"]} if daemon else set()))
+    if observation is not None:
+        observation.update({pid: dict(paths) for pid, paths in opens.items()})
     if daemon:
         # The shared daemon holds unrelated threads too. Filenames only bound
-        # reads; session_meta must still corroborate each explicit launch UUID.
-        opens[daemon["pid"]] = {path for path in opens.get(daemon["pid"], ())
-                               if any(path.endswith(f"-{sid}.jsonl") for sid in candidates)}
+        # reads; session_meta must still corroborate each launch or view UUID.
+        opens[daemon["pid"]] = {
+            path: identity for path, identity in opens.get(daemon["pid"], {}).items()
+            if any(path.endswith(f"-{sid}.jsonl") for sid in candidates)
+        }
     return opens
+
+
+VIEW_FORMAT = (
+    "#{pane_id}\t#{pane_in_mode}\t#{cursor_flag}\t#{pane_width}\t#{pane_height}\t"
+    "#{e|-|:#{pane_height},#{cursor_y}}\t#{alternate_on}\t#{pane_title}"
+)
+TITLE_ID = re.compile(r" \| ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                      r"[0-9a-f]{5}(?:\.\.\.|[0-9a-f]{7}))$")
+
+
+def collect_views(physical):
+    """Read native footer or goal choices for panes advertising an OSC thread ID."""
+    if not physical:
+        return {}
+    views, frames = {}, {}
+    for line in records(run([TMUX, "list-panes", "-a", "-F", VIEW_FORMAT], required=False)):
+        fields = line.split("\t", 7)
+        if len(fields) != 8 or fields[0] not in physical:
+            continue
+        pane, mode, cursor, width, height, distance, alternate, title = fields
+        suffix = TITLE_ID.search(title)
+        if not suffix:
+            continue
+        # A partial or hidden view is a veto, never permission to fall back
+        # to an older CLI writer still open in this foreground process.
+        views[pane] = None
+        if (mode != "0" or cursor not in ("0", "1") or alternate not in ("0", "1")
+                or not re.fullmatch(r"[0-9]{2,4}", width) or int(width) < 48
+                or not re.fullmatch(r"[0-9]{2,4}", height)
+                or not re.fullmatch(r"[0-9]{1,4}", distance)):
+            continue
+        if cursor == "0":
+            if alternate != "0" or distance != "1" or int(width) < 76:
+                continue
+        elif not 4 <= int(distance) <= int(height) or (alternate == "1" and int(distance) > 6):
+            continue
+        frames[pane] = (width, height, distance, alternate, suffix[1], cursor, title)
+    if not frames:
+        return views
+
+    # Read at most four physical rows. No scrollback, composer input, buffer
+    # copies or key injection. Limit batches below tmux's command-size ceiling.
+    items = list(frames.items())
+    for batch_start in range(0, len(items), 32):
+        batch = dict(items[batch_start:batch_start + 32])
+        args = [TMUX]
+        counts = {}
+        for pane, (_, _, distance, alternate, _, cursor, _) in batch.items():
+            # Inline clients can end well above the terminal bottom. Alternate
+            # screens wrap the status line onto up to three rows above the hints.
+            count = 4 if cursor == "0" else int(distance) - 2 if alternate == "1" else 2
+            counts[pane] = count
+            start = "#{e|-|:#{pane_height},4}" if cursor == "0" else "#{e|+|:#{cursor_y},2}"
+            end = "#{e|-|:#{pane_height},1}" if cursor == "0" else f"#{{e|+|:#{{cursor_y}},{count + 1}}}"
+            args.extend(["capture-pane", "-p", "-t", pane, "-S", start, "-E", end,
+                         ";", "display-message", "-p", "-t", pane, VIEW_FORMAT, ";"])
+        lines = records(run(args[:-1], required=False))
+        if len(lines) != sum(counts.values()) + len(batch):
+            continue
+        offset = 0
+        for pane, frame in batch.items():
+            width, height, distance, alternate, suffix, cursor, title = frame
+            count = counts[pane]
+            captured = lines[offset:offset + count]
+            status, hint = captured[0], captured[-1]
+            check = lines[offset + count].split("\t", 7)
+            offset += count + 1
+            if (len(check) != 8 or check[:7] != [pane, "0", cursor, width, height, distance, alternate]
+                    or not check[7].endswith(" | " + suffix)):
+                continue
+            if cursor == "0":
+                # The centered native dialog is 72 columns wide. Read only its
+                # final choices/hint, discarding any underlying text left of it.
+                left = (int(width) - 72) // 2
+                selection = "› 1. Resume goal   Mark it active and continue when idle"
+                other = "2. Leave paused  Keep it paused; use /goal resume later"
+                if (check[7] == title and status[left:] == selection
+                        and captured[1] == " " * (left + 2) + other
+                        and captured[2] == ""
+                        and hint == " " * (left + 2) + "enter select · esc back"):
+                    views[pane] = (None, frame, tuple(check))
+                continue
+            if not hint.startswith(("  ← for agents", "  ? for shortcuts")):
+                continue
+            # The title truncates to 29 UUID characters plus "...". Never expand
+            # it by searching daemon IDs. The full ID must be the first status item.
+            sid = status[2:38]
+            if (SID_RE.fullmatch(sid) and status.startswith(f"  {sid} · ")
+                    and suffix in (sid, sid[:29] + "...")):
+                views[pane] = (sid, frame[:5])
+    return views
+
+
+def read_goal_record(sid, prefix):
+    """Corroborate an explicit ID without reading goal objectives or transcripts."""
+    if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or prefix not in (sid, sid[:29]):
+        return None
+    queries = (
+        ("state_5.sqlite", "SELECT id, source, archived, attached_thread_parent_id FROM threads "
+         "WHERE id >= ? AND id < ? ORDER BY id LIMIT 2"),
+        ("goals_1.sqlite", "SELECT thread_id, goal_id, status FROM thread_goals "
+         "WHERE thread_id >= ? AND thread_id < ? ORDER BY thread_id LIMIT 2"),
+    )
+    evidence = []
+    try:
+        for name, query in queries:
+            path = CODEX_HOME / name
+            before = path.lstat()
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_mode & 0o022):
+                return None
+            connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
+            try:
+                connection.set_progress_handler(lambda: 1, 10000)
+                rows = connection.execute(query, (prefix, prefix + "\uffff")).fetchall()
+            finally:
+                connection.close()
+            after = path.lstat()
+            identity = (before.st_dev, before.st_ino)
+            if identity != (after.st_dev, after.st_ino) or len(rows) != 1 or rows[0][0] != sid:
+                return None
+            evidence.append((identity, rows[0]))
+        thread, goal = evidence[0][1], evidence[1][1]
+        if (thread[1] not in ("cli", "vscode") or thread[2:] != (0, None)
+                or not isinstance(goal[1], str) or not SID_RE.fullmatch(goal[1])
+                or goal[2] not in ("paused", "blocked", "usage_limited")):
+            return None
+        return evidence
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
+def resolve_goal_views(views, panes, jobs, commands, context):
+    resolved = dict(views)
+    for target, pane in panes.items():
+        view = views.get(pane[1])
+        if not view or view[0] is not None:
+            continue
+        resolved[pane[1]] = None
+        job = jobs[target]
+        if len(job) != 1 or job[0].kind != "codex":
+            continue
+        saved = context[1].get(target)
+        parsed = launch_arguments(commands.get(job[0].pid, ""), pane[6])
+        if (not parsed or not saved or saved[0] != pane[1] or not saved[1]
+                or launch_arguments(saved[1], pane[6]) != parsed):
+            continue
+        sid, _ = parsed
+        suffix = view[1][4]
+        if suffix not in (sid, sid[:29] + "..."):
+            continue
+        try:
+            goal = json.loads(run(
+                [sys.executable, str(pathlib.Path(__file__).resolve()), "--read-goal-record"],
+                input_text=json.dumps([sid, suffix.removesuffix("...")]),
+            ))
+        except (SnapshotError, ValueError):
+            continue
+        if goal:
+            resolved[pane[1]] = (sid, view[1], (view[2], saved, goal))
+    return resolved
+
+
+def unique_writer(sid, pid, daemon, opens, metadata):
+    matches = []
+    for owner, paths in opens.items():
+        for path in paths:
+            meta = metadata.get(path)
+            if (isinstance(meta, dict) and meta.get("id") == sid
+                    and (meta.get("source") == "cli" or
+                         (meta.get("source") == "vscode" and meta.get("originator") == "codex-tui"))):
+                matches.append((owner, path, meta))
+    if len(matches) != 1 or matches[0][0] not in (pid, daemon and daemon["pid"]):
+        return None
+    return matches[0]
+
+
+def view_evidence(pane, job, commands, opens, metadata, context, daemon, views):
+    view = views.get(pane[1])
+    if not view or len(job) != 1 or job[0].kind != "codex":
+        return None
+    pid = job[0].pid
+    command = commands.get(pid, "")
+    identities = context[0]
+    if pid not in identities:
+        return None
+    match = unique_writer(view[0], pid, daemon, opens, metadata)
+    if not match:
+        return None
+    owner, path, meta = match
+    # Unlike a foreground writer, the daemon has no physical relationship
+    # to the client. Reject arbitrary commands and remote backend overrides.
+    if owner != pid and not (
+        launch_arguments(command, pane[6])
+        or re.fullmatch(r"(?:/\S*/)?codex(?: --no-alt-screen)?", command)
+    ):
+        return None
+    # Resumed threads can use a different directory from their session_meta.
+    # Both metadata and the current pane CWD must still match across samples.
+    creation_cwd = meta.get("cwd")
+    if (meta.get("originator") != "codex-tui" or not isinstance(creation_cwd, str)
+            or not pathlib.PurePath(creation_cwd).is_absolute()
+            or not opens[owner][path] or opens[owner][path] != meta.get("file_identity")
+            or not path.endswith(f"-{view[0]}.jsonl")):
+        return None
+    return view, identities[pid], command, identities[owner], commands.get(owner), path, meta
 
 
 def launch_reference(pane, job, commands, opens, metadata, context, daemon):
@@ -621,26 +877,16 @@ def launch_reference(pane, job, commands, opens, metadata, context, daemon):
     if (saved_pane != pane[1] or any(char in saved_command for char in "\t\r\n\0")
             or (saved_command and launch_arguments(saved_command, pane[6]) != parsed)):
         return None
-    owners = {pid: "foreground"}
-    if daemon:
-        owners[daemon["pid"]] = "local-daemon"
-    matches = []
-    for owner, paths in opens.items():
-        for path in paths:
-            meta = metadata.get(path)
-            if (isinstance(meta, dict) and meta.get("id") == parsed[0]
-                    and (meta.get("source") == "cli" or
-                         (meta.get("source") == "vscode" and meta.get("originator") == "codex-tui"))):
-                matches.append((owner, path, meta))
-    if len(matches) != 1 or matches[0][0] not in owners:
+    match = unique_writer(parsed[0], pid, daemon, opens, metadata)
+    if not match:
         return None
-    owner, path, meta = matches[0]
+    owner, path, meta = match
     # /new and /resume can leave the launch thread open. This proves only a
     # launch reference, never the TUI's current thread or recovery authority.
     reference = {"session_id": parsed[0], "pane": pane[1], "preferences": parsed[1],
                  "cwd_sha256": hashlib.sha256(pane[6].encode()).hexdigest(),
                  "foreground": identities[pid], "writer": identities[owner],
-                 "provenance": owners[owner]}
+                 "provenance": "foreground" if owner == pid else "local-daemon"}
     return reference, path, meta, commands.get(pid), commands.get(owner)
 
 
@@ -738,7 +984,8 @@ def previous_exit_rows(identity):
     return retained
 
 
-def build_rows(*, live_only=False, identity=None, launch_references=None):
+def build_rows(*, live_only=False, identity=None, launch_references=None, view_sources=None,
+               outside_context=None):
     panes = collect_panes()
     processes = collect_processes()
     jobs = {pane_id: foreground_job(pane, processes) for pane_id, pane in panes.items()}
@@ -746,26 +993,45 @@ def build_rows(*, live_only=False, identity=None, launch_references=None):
     codex_pids = {
         process.pid for job in jobs.values() for process in job if process.kind == "codex"
     }
+    physical = {panes[key][1] for key, job in jobs.items()
+                if len(job) == 1 and job[0].kind == "codex"}
+    views = collect_views(physical)
+    extended = launch_references is not None or bool(views)
     daemon_command = [sys.executable, str(pathlib.Path(__file__).resolve()), "--read-daemon-record"]
-    daemon = json.loads(run(daemon_command)) if launch_references is not None else None
+    daemon = json.loads(run(daemon_command)) if extended else None
     evidence_pids = codex_pids | ({daemon["pid"]} if daemon else set())
     commands = collect_commands(pids | evidence_pids)
-    context = collect_launch_context(evidence_pids) if launch_references is not None else None
+    context = collect_launch_context(evidence_pids) if extended else None
     daemon = verified_daemon(processes, commands, context, daemon) if daemon else None
+    if extended:
+        views = resolve_goal_views(views, panes, jobs, commands, context)
     candidates = {parsed[0] for pane_id, pane in panes.items() if len(jobs[pane_id]) == 1
                   if (parsed := launch_arguments(commands.get(jobs[pane_id][0].pid, ""), pane[6]))}
-    open_rollouts = launch_rollouts(codex_pids, daemon, candidates)
+    candidates.update(view[0] for view in views.values() if view)
+    first_opens = {} if outside_context is not None else None
+    second_opens = {} if outside_context is not None else None
+    open_rollouts = launch_rollouts(codex_pids, daemon, candidates, first_opens)
     metadata = collect_metadata({path for paths in open_rollouts.values() for path in paths})
-    current_rollouts = launch_rollouts(codex_pids, None, ()) if launch_references is None else None
+    current_rollouts = launch_rollouts(codex_pids, None, ()) if not extended else None
     current_processes = collect_processes()
     current_panes = collect_panes()
-    if launch_references is not None:
+    if extended:
         current_commands = collect_commands(pids | evidence_pids)
         current_context = collect_launch_context(evidence_pids)
         current_daemon = verified_daemon(current_processes, current_commands, current_context,
                                          json.loads(run(daemon_command)))
-        current_rollouts = launch_rollouts(codex_pids, current_daemon, candidates)
+        current_rollouts = launch_rollouts(codex_pids, current_daemon, candidates, second_opens)
         current_metadata = collect_metadata({path for paths in current_rollouts.values() for path in paths})
+    current_views = collect_views(physical)
+    if extended:
+        current_jobs = {key: foreground_job(pane, current_processes) for key, pane in current_panes.items()}
+        current_views = resolve_goal_views(current_views, current_panes, current_jobs,
+                                          current_commands, current_context)
+    observed = defaultdict(set)
+    for sample in (views, current_views):
+        for physical_id, view in sample.items():
+            if view:
+                observed[view[0]].add(physical_id)
     if {key: value[:4] + value[7:] for key, value in panes.items()} != {
         key: value[:4] + value[7:] for key, value in current_panes.items()
     }:
@@ -807,7 +1073,21 @@ def build_rows(*, live_only=False, identity=None, launch_references=None):
                 if has_flag(job, commands, "--dangerously-bypass-approvals-and-sandbox")
                 else ""
             )
-            session_id = exact_session(job, open_rollouts, metadata) if stable else ""
+            if pane[1] in views or pane[1] in current_views:
+                if stable and extended and pane[6] == panes[pane_id][6]:
+                    first = view_evidence(pane, job, commands, open_rollouts, metadata,
+                                          context, daemon, views)
+                    if first and first == view_evidence(
+                        pane, current_job, current_commands, current_rollouts, current_metadata,
+                        current_context, current_daemon, current_views,
+                    ) and len(observed[first[0][0]]) == 1:
+                        session_id = first[0][0]
+                        if view_sources is not None:
+                            view_sources[target] = (
+                                "foreground" if first[1] == first[3] else "local-daemon"
+                            ) + ("-goal-modal" if len(first[0]) == 3 else "")
+            elif stable:
+                session_id = exact_session(job, open_rollouts, metadata)
             if session_id:
                 status = "exact"
                 restore = (
@@ -855,7 +1135,386 @@ def build_rows(*, live_only=False, identity=None, launch_references=None):
         for target, reference in list(launch_references.items()):
             if len(owners[reference["session_id"]]) != 1:
                 del launch_references[target]
+    if outside_context is not None and extended:
+        outside_context.update(
+            panes=[[int(pane[2]), pane[3]] for pane in current_panes.values() if pane[7] == "0"],
+            opens={path: file_id for pid, paths in first_opens.items()
+                   if context[0].get(pid) and context[0].get(pid) == current_context[0].get(pid)
+                   and processes.get(pid) == current_processes.get(pid)
+                   and (pid != (daemon or {}).get("pid") or daemon == current_daemon)
+                   for path, file_id in paths.items()
+                   if file_id and second_opens.get(pid, {}).get(path) == file_id},
+        )
     return rows
+
+
+OUTSIDE_PREFIX = "# outside-inventory\t"
+OUTSIDE_VERSION = 1
+OUTSIDE_BYTES = 512 * 1024
+OUTSIDE_LIMIT = 1024
+RECENT_LIMIT = 512
+OUTSIDE_ISSUES = frozenset(("collection-unavailable", "budget-exhausted", "database-unavailable",
+                            "terminal-unavailable", "terminal-partial", "terminal-truncated", "open-truncated",
+                            "recent-truncated", "inventory-too-large"))
+TTY_RE = re.compile(r"(?:pts/[0-9]+|tty[A-Za-z0-9]+)")
+
+
+def outside_text(value, limit=120):
+    return value if isinstance(value, str) and len(value) <= limit and value.isprintable() else ""
+
+
+def outside_result(issue=None):
+    return {"version": OUTSIDE_VERSION, "status": "unavailable" if issue else "complete",
+            "issues": [issue] if issue else [], "terminal": [], "open": [], "recent": []}
+
+
+def terminal_arguments(kind, command):
+    """Return a launch reference, an unknown ID, or a known noninteractive form."""
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return ""
+    if not args or pathlib.PurePath(args[0]).name != kind:
+        return ""
+    values = {"-m", "--model", "-c", "--config", "-C", "--cd", "-p", "--profile",
+              "-s", "--sandbox", "-a", "--ask-for-approval", "--enable", "--disable",
+              "--add-dir", "-i", "--image"} if kind == "codex" else {
+                  "--model", "--permission-mode", "--add-dir", "--setting-sources"}
+    flags = {"--no-alt-screen", "--no-daemon", "--full-auto", "--search", "--oss",
+             "--dangerously-bypass-approvals-and-sandbox", "--last", "--all"} if kind == "codex" else {
+                 "--dangerously-skip-permissions", "--continue", "-c", "--verbose"}
+    services = {"exec", "e", "review", "login", "logout", "git-credential", "mcp", "plugin",
+                "app-server", "remote-control", "app", "completion", "update", "doctor", "sandbox",
+                "debug", "execpolicy", "queue", "archive", "delete", "migrate-rollouts",
+                "migrate-nfs-db", "unarchive", "responses-api-proxy", "exec-server", "features", "tcp-tunnel"}
+    if kind == "claude":
+        services = {"mcp", "auth", "update", "doctor", "install", "setup-token", "plugin", "remote-control"}
+    positional, mode, unknown, index = [], "", False, 1
+    while index < len(args):
+        arg = args[index]
+        flag = arg.split("=", 1)[0]
+        if flag in ("--help", "-h", "--version", "-V") or (kind == "claude" and flag in (
+                "-p", "--print", "--output-format", "--input-format", "--sdk-url", "--agent-id")):
+            return None
+        if flag in values:
+            if "=" in arg:
+                index += 1
+            elif index + 1 < len(args):
+                index += 2
+            else:
+                return ""
+        elif arg in flags:
+            index += 1
+        elif kind == "claude" and arg in ("--resume", "-r"):
+            unknown |= bool(mode)
+            mode = "resume"
+            index += 1
+        elif arg.startswith("-"):
+            unknown = True
+            index += 1
+        else:
+            positional.append(arg)
+            index += 1
+    if positional and positional[0] in services:
+        return None
+    if kind == "codex" and positional and positional[0] in ("resume", "fork"):
+        mode = positional.pop(0)
+    # --last reinterprets its positional as a prompt. Fork IDs name the source,
+    # and unfamiliar syntax cannot establish a launch UUID. Keep the job as FYI.
+    if (mode == "resume" and not unknown and "--last" not in args and "--continue" not in args
+            and positional and SID_RE.fullmatch(positional[0])):
+        return positional[0]
+    return ""
+
+
+def outside_terminals(processes, panes):
+    roots = {int(pane[0]) for pane in panes}
+    ttys = {pane[1].removeprefix("/dev/") for pane in panes}
+    candidates = {}
+    for pid, process in processes.items():
+        if (not process.kind or not process.running or not TTY_RE.fullmatch(process.tty)
+                or process.tty in ttys or process.group != process.foreground):
+            continue
+        parent, seen = process.parent, {pid}
+        while parent > 1 and parent not in seen:
+            seen.add(parent)
+            ancestor = processes.get(parent)
+            if ancestor is None:
+                break
+            name = pathlib.PurePath(ancestor.executable).name
+            if parent in roots or ancestor.kind or name == "tmux" or name.startswith("tmux: "):
+                break
+            parent = ancestor.parent
+        else:
+            if parent in (0, 1):
+                candidates[pid] = process
+    return candidates
+
+
+def outside_terminal_sample(panes):
+    candidates = outside_terminals(collect_processes(), panes)
+    limited = len(candidates) > OUTSIDE_LIMIT
+    candidates = dict(sorted(candidates.items())[:OUTSIDE_LIMIT])
+    # The shared process list includes other users. Only same-user identities
+    # returned by the existing start-time reader may enter this inventory.
+    identities = collect_process_identities(set(candidates))
+    commands = collect_commands(set(identities))
+    result = {}
+    partial = set(identities) != set(candidates) or set(commands) != set(identities)
+    for pid, process in candidates.items():
+        if not outside_text(commands.get(pid, ""), 16384):
+            partial = True
+            continue
+        sid = terminal_arguments(process.kind, commands.get(pid, ""))
+        if pid in identities and sid is not None:
+            result[pid] = (process, identities[pid], sid)
+    opens = collect_open_rollouts({pid for pid, item in result.items() if item[0].kind == "codex"})
+    return result, opens, limited, partial
+
+
+def outside_database(ids, excluded):
+    """Read explicit names and root metadata only, never prompt-derived titles."""
+    path = CODEX_HOME / "state_5.sqlite"
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_mode & 0o022:
+        raise ValueError("unsafe local database")
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
+    root = ("archived = 0 AND source IN ('cli', 'vscode') AND agent_path IS NULL "
+            "AND attached_thread_parent_id IS NULL AND agent_role IS NULL AND agent_nickname IS NULL "
+            "AND (thread_source IS NULL OR thread_source = 'user') "
+            "AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = threads.id)")
+    fields = "id, name, cwd, updated_at, rollout_path"
+    try:
+        connection.set_progress_handler(lambda: 1, 100000)
+        found = connection.execute(
+            f"SELECT {fields} FROM threads INDEXED BY sqlite_autoindex_threads_1 WHERE id IN ({','.join('?' for _ in ids)}) AND {root}",
+            sorted(ids),
+        ).fetchall() if ids else []
+        # The archived index otherwise causes a full candidate sort. This
+        # native date index bounds work to the requested recent interval.
+        recent = connection.execute(
+            f"SELECT {fields} FROM threads INDEXED BY idx_threads_updated_at "
+            f"WHERE updated_at >= ? AND {root} "
+            f"AND id NOT IN ({','.join('?' for _ in excluded)}) "
+            "ORDER BY updated_at DESC, id DESC LIMIT ?",
+            [int(time.time()) - 72 * 3600, *sorted(excluded), RECENT_LIMIT + 1],
+        ).fetchall()
+    finally:
+        connection.close()
+    after = path.lstat()
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise ValueError("local database replaced")
+    return {row[0]: row for row in found}, recent
+
+
+def outside_thread(row):
+    sid, name, cwd, updated, _ = row
+    if (not isinstance(sid, str) or not SID_RE.fullmatch(sid)
+            or not isinstance(cwd, str) or not pathlib.PurePath(cwd).is_absolute()
+            or type(updated) is not int or not 0 <= updated <= 4102444800):
+        return None
+    return {"id": sid, "name": outside_text(name),
+            "project": outside_text(pathlib.PurePath(cwd).name, 80), "updated_at": updated}
+
+
+def collect_outside_inventory(context):
+    result = outside_result()
+    excluded = set(context["excluded"])
+    opens = dict(context["opens"])
+    try:
+        first, first_opens, limited, partial = outside_terminal_sample(context["panes"])
+        second, second_opens, second_limited, second_partial = outside_terminal_sample(context["panes"])
+        groups = {}
+        kinds = defaultdict(set)
+        for process, _, sid in first.values():
+            kinds[sid].add(process.kind)
+        for pid, item in sorted(first.items()):
+            if item != second.get(pid):
+                continue
+            process, _, sid = item
+            if len(kinds[sid]) > 1:
+                sid = ""
+            key = sid or pid
+            entry = groups.setdefault(key, {"kind": process.kind, "id": sid or None,
+                                           "name": "", "project": "", "terminals": [],
+                                           "in_cockpit": bool(sid and sid in excluded)})
+            entry["terminals"].append({"pid": pid, "tty": process.tty})
+            for path, file_id in first_opens.get(pid, {}).items():
+                if file_id and second_opens.get(pid, {}).get(path) == file_id:
+                    opens[path] = file_id
+        result["terminal"] = list(groups.values())
+        if partial or second_partial or first != second:
+            result["issues"].append("terminal-partial")
+        if limited or second_limited:
+            result["issues"].append("terminal-truncated")
+    except (SnapshotError, OSError, ValueError):
+        deliver_interrupt()
+        result["issues"].append("terminal-unavailable")
+    terminal_ids = {entry["id"] for entry in result["terminal"] if entry["id"]}
+    if len(opens) > OUTSIDE_LIMIT:
+        result["issues"].append("open-truncated")
+    opens = dict(sorted(opens.items())[:OUTSIDE_LIMIT])
+    open_ids = {match[1] for path in opens
+                if (match := re.search(r"-([0-9a-f-]{36})\.jsonl$", path)) and SID_RE.fullmatch(match[1])}
+    try:
+        metadata, recent = outside_database(terminal_ids | open_ids, excluded | terminal_ids)
+        for entry in result["terminal"]:
+            row = metadata.get(entry["id"])
+            thread = outside_thread(row) if row else None
+            if thread and entry["kind"] == "codex":
+                entry.update(name=thread["name"], project=thread["project"])
+        assigned = excluded | terminal_ids
+        for sid in sorted(open_ids - assigned):
+            row = metadata.get(sid)
+            thread = outside_thread(row) if row else None
+            if not thread or row[4] not in opens:
+                continue
+            try:
+                file = pathlib.Path(row[4]).lstat()
+                if (stat.S_ISREG(file.st_mode) and file.st_uid == os.getuid()
+                        and [file.st_dev, file.st_ino] == opens[row[4]]):
+                    result["open"].append(thread)
+            except OSError:
+                continue
+        assigned.update(entry["id"] for entry in result["open"])
+        result["recent"] = [thread for row in recent[:RECENT_LIMIT]
+                            if row[0] not in assigned and (thread := outside_thread(row))]
+        if len(recent) > RECENT_LIMIT:
+            result["issues"].append("recent-truncated")
+    except (OSError, ValueError, sqlite3.Error):
+        result["issues"].append("database-unavailable")
+    if result["issues"]:
+        result["status"] = "partial" if any(result[key] for key in ("terminal", "open", "recent")) else "unavailable"
+    return result
+
+
+def valid_outside(value):
+    if (not isinstance(value, dict) or set(value) != {"version", "status", "issues", "terminal", "open", "recent"}
+            or type(value["version"]) is not int or value["version"] != 1
+            or value["status"] not in ("complete", "partial", "unavailable")
+            or not isinstance(value["issues"], list) or len(value["issues"]) > len(OUTSIDE_ISSUES)
+            or any(not isinstance(issue, str) or issue not in OUTSIDE_ISSUES for issue in value["issues"])):
+        return False
+    seen = set()
+    for group in ("terminal", "open", "recent"):
+        entries = value[group]
+        if not isinstance(entries, list) or len(entries) > (RECENT_LIMIT if group == "recent" else OUTSIDE_LIMIT):
+            return False
+        for entry in entries:
+            fields = {"id", "name", "project", "kind", "terminals", "in_cockpit"} if group == "terminal" else {
+                "id", "name", "project", "updated_at"}
+            if not isinstance(entry, dict) or set(entry) != fields:
+                return False
+            sid = entry["id"]
+            if sid is not None:
+                if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or sid in seen:
+                    return False
+                seen.add(sid)
+            elif group != "terminal":
+                return False
+            if (not isinstance(entry["name"], str) or outside_text(entry["name"]) != entry["name"]
+                    or not isinstance(entry["project"], str) or outside_text(entry["project"], 80) != entry["project"]
+                    or "/" in entry["project"]):
+                return False
+            if group == "terminal":
+                terminals = entry["terminals"]
+                if (entry["kind"] not in ("codex", "claude") or type(entry["in_cockpit"]) is not bool
+                        or not isinstance(terminals, list) or not 1 <= len(terminals) <= OUTSIDE_LIMIT):
+                    return False
+                for terminal in terminals:
+                    if (not isinstance(terminal, dict) or set(terminal) != {"pid", "tty"}
+                            or type(terminal["pid"]) is not int or terminal["pid"] <= 0
+                            or not isinstance(terminal["tty"], str) or not TTY_RE.fullmatch(terminal["tty"])):
+                        return False
+            elif type(entry["updated_at"]) is not int or not 0 <= entry["updated_at"] <= 4102444800:
+                return False
+    return True
+
+
+def optional_outside(context, rows, references):
+    if not context:
+        return outside_result("collection-unavailable")
+    remaining = DEADLINE - time.monotonic()
+    if remaining < 7:
+        return outside_result("budget-exhausted")
+    context["excluded"] = sorted({row[5] for row in rows if row[5]} |
+                                 {ref["session_id"] for ref in references.values()})
+    try:
+        value = json.loads(run(
+            [sys.executable, str(pathlib.Path(__file__).resolve()), "--collect-outside"],
+            input_text=json.dumps(context), timeout_seconds=min(4, remaining - 5),
+        ))
+        if valid_outside(value):
+            return value
+    except (SnapshotError, OSError, ValueError):
+        deliver_interrupt()
+    return outside_result("collection-unavailable")
+
+
+def outside_header(value, core_bytes):
+    value = dict(value)
+    value["issues"] = list(value["issues"])
+    def encode():
+        return OUTSIDE_PREFIX + json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
+    header = encode()
+    limit = min(OUTSIDE_BYTES, 8 * 1024 * 1024 - core_bytes)
+    # Live terminal context takes priority over optional histories and extra
+    # open roots. Never let this comment make a core restore file unreadable.
+    for group in ("recent", "open"):
+        if len(header.encode()) <= limit:
+            break
+        value[group] = []
+        value["issues"].append(group + "-truncated")
+        value["status"] = "partial"
+        header = encode()
+    if len(header.encode()) > limit:
+        header = OUTSIDE_PREFIX + json.dumps(outside_result("inventory-too-large")) + "\n"
+    return header if core_bytes + len(header.encode()) <= 8 * 1024 * 1024 else ""
+
+
+def show_outside(path, summary=False):
+    try:
+        lines = [line[len(OUTSIDE_PREFIX):] for line in records(read_document(path))
+                 if line.startswith(OUTSIDE_PREFIX)]
+        if not lines:
+            print("outside FYI: not captured in this snapshot (tt outside)")
+            return
+        value = json.loads(lines[0]) if len(lines) == 1 and len(lines[0].encode()) <= OUTSIDE_BYTES else None
+        if not valid_outside(value):
+            raise ValueError("invalid inventory")
+    except (SnapshotError, OSError, ValueError, RecursionError):
+        print("outside FYI: unavailable or invalid (tt outside)")
+        return
+    terminals = sum(len(entry["terminals"]) for entry in value["terminal"])
+    if value["status"] == "unavailable":
+        print("outside FYI: unavailable (tt outside)")
+    else:
+        terminal_count = "unavailable" if "terminal-unavailable" in value["issues"] else str(terminals)
+        open_count = "unavailable" if "database-unavailable" in value["issues"] else str(len(value["open"]))
+        recent_count = "unavailable" if "database-unavailable" in value["issues"] else str(len(value["recent"]))
+        print(f"outside FYI: {terminal_count} terminal jobs, {open_count} unassigned open threads, "
+              f"{recent_count} recent histories · {value['status']} (tt outside)")
+    if summary:
+        return
+    if value["issues"]:
+        print("coverage: " + ", ".join(value["issues"]))
+    for group, heading in (
+        ("terminal", "Interactive terminal jobs · startup IDs are launch references, not current-thread proof"),
+        ("open", "Unassigned open Codex rollouts · current view and terminal placement unknown"),
+        ("recent", "Recent Codex histories within 72 hours · placement and liveness unknown"),
+    ):
+        print("\n" + heading)
+        for entry in value[group]:
+            label = entry["name"] or "unnamed"
+            details = f"{entry['id'] or 'unknown ID'} · {label} · project {entry['project'] or 'unknown'}"
+            if group == "terminal":
+                details = entry["kind"] + " · " + details
+                details += " · " + ", ".join(f"{item['tty']} pid {item['pid']}" for item in entry["terminals"])
+                if entry["in_cockpit"]:
+                    details += " · launch ID also appears in cockpit"
+            else:
+                details += " · changed " + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(entry["updated_at"]))
+            print(details)
 
 
 def write_snapshot(rows, output=OUTPUT, header=None):
@@ -1887,8 +2546,12 @@ def main():
             return 0
         identity = restore_identity()
         launch_references = {}
-        rows = build_rows(identity=identity, launch_references=launch_references)
+        view_sources = {}
+        outside_context = {}
+        rows = build_rows(identity=identity, launch_references=launch_references,
+                          view_sources=view_sources, outside_context=outside_context)
         colors = collect_markers(rows, identity)
+        outside = optional_outside(outside_context, rows, launch_references)
         if identity != restore_identity():
             raise SnapshotError("restore identities changed during collection")
         validate_linked_rows(rows, identity)
@@ -1896,9 +2559,13 @@ def main():
                   "status\trestore\towner_state\texit_status\n")
         header += "# restore-identity\t" + json.dumps(identity, sort_keys=True) + "\n"
         header += marker_header(rows, colors)
+        if view_sources:
+            header += "# codex-view\t" + json.dumps(view_sources, sort_keys=True) + "\n"
         if launch_references:
             header += "# codex-launch\t" + json.dumps(launch_references, sort_keys=True,
                                                       separators=(",", ":")) + "\n"
+        core_bytes = len(header.encode()) + sum(len("\t".join(row).encode()) + 1 for row in rows)
+        header += outside_header(outside, core_bytes)
         write_snapshot(rows, header=header)
         record_snapshot_history()
     except SnapshotError as error:
@@ -1955,6 +2622,12 @@ def dispatch():
     elif sys.argv[1:] == ["--read-metadata"]:
         sys.stdout.reconfigure(encoding="utf-8", errors="strict")
         print(json.dumps(read_metadata(json.load(sys.stdin)), ensure_ascii=False))
+    elif sys.argv[1:] == ["--read-goal-record"]:
+        print(json.dumps(read_goal_record(*json.load(sys.stdin))))
+    elif sys.argv[1:] == ["--collect-outside"]:
+        print(json.dumps(collect_outside_inventory(json.load(sys.stdin))))
+    elif sys.argv[1:2] == ["--outside"] and len(sys.argv) in (3, 4):
+        show_outside(sys.argv[2], summary=len(sys.argv) == 4 and sys.argv[3] == "--summary")
     elif sys.argv[1:2] == ["--control-query"]:
         queries = {
             "server-pid": ["display-message", "-p", "#{pid}"],
