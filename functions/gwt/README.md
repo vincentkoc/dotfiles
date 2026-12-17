@@ -1078,6 +1078,11 @@ Published-stack closeout uses its own admission workflow.
 
 Manual closeout filters one bounded native `lsof` scan to checkout/admin paths
 and file identities, with the operator's explicit finalized-task declaration.
+The census streams at most 128MiB of combined stdout/stderr through a bounded
+parser, keeping at most one 32MiB record and 8MiB of stderr. It never buffers
+the full census. The 30-second scan timeout and admission deadline still apply.
+Malformed or oversized records, late visibility errors and truncated output
+retain the checkout; an earlier holder match never skips later validation.
 An exit-zero scan is not sufficient: error or unrecognized descriptors, missing
 device/inode identity for CWD, text or mapping records, and inline access errors
 retain the checkout as `manual-holder-visibility-unknown`, even with empty

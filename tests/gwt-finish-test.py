@@ -34,6 +34,15 @@ FINISH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FINISH)
 
 
+def holder_output(result, kwargs):
+    sink = kwargs.get("stdout_sink")
+    if sink is not None:
+        for offset in range(0, len(result.stdout), 65536):
+            sink.write(result.stdout[offset:offset + 65536])
+        return types.SimpleNamespace(**{**vars(result), "stdout": b""})
+    return result
+
+
 def git(repo, *args):
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -4122,7 +4131,7 @@ class MissingContainerRecoveryTests(unittest.TestCase):
             stdout=f"p7\0\nf3\0D0x{device:x}\0i{inode}\0n/fixture/alias\0\n".encode(), stderr=b"")
         run, which = FINISH.run, shutil.which
         def aliased(command, **kwargs):
-            return observed if command[0] == "/fixture/lsof" else run(command, **kwargs)
+            return holder_output(observed, kwargs) if command[0] == "/fixture/lsof" else run(command, **kwargs)
         with mock.patch.object(FINISH, "manual_holders", self.holders.temp_original), \
                 mock.patch.object(FINISH.shutil, "which", side_effect=lambda name:
                                   "/fixture/lsof" if name == "lsof" else which(name)), \
@@ -4948,7 +4957,8 @@ class FinalizedRemovalTests(unittest.TestCase):
         with FINISH.ledger(self.state) as db:
             snap = FINISH.revalidate(FINISH.get_row(db, self.wt))
         with mock.patch.object(FINISH.shutil, "which", return_value="/fixture/lsof"), \
-                mock.patch.object(FINISH, "run", return_value=observed):
+                mock.patch.object(FINISH, "run",
+                                  side_effect=lambda *args, **kwargs: holder_output(observed, kwargs)):
             with self.assertRaisesRegex(FINISH.Retain, "pending-departure"):
                 FINISH.manual_holders(snap, contents, {}, time.monotonic() + 10)
 
@@ -6608,9 +6618,9 @@ class FinalizedRemovalTests(unittest.TestCase):
                  b"fNOFD\0n/proc/7/fd (opendir: Permission denied)", True, "visibility-unknown")):
             def observe(command, **kwargs):
                 if command[0] in ("/fixture/lsof", "/fixture/sudo"):
-                    return types.SimpleNamespace(
+                    return holder_output(types.SimpleNamespace(
                         stdout=b"p7\0\n" + record + b"\0\n", stderr=b"",
-                        returncode=0, failure=None)
+                        returncode=0, failure=None), kwargs)
                 return native(command, **kwargs)
 
             with self.subTest(record=record), \
@@ -6907,9 +6917,9 @@ class FinalizedRemovalTests(unittest.TestCase):
             commands.append(command)
             if command[0] == "/fixture/sudo":
                 scans.append((command, kwargs))
-                return types.SimpleNamespace(
+                return holder_output(types.SimpleNamespace(
                     stdout=b"p7\0\nf3\0D0x8\0i22\0n/elsewhere\0\n", stderr=b"",
-                    returncode=0, failure=None, proof={"pid": 123})
+                    returncode=0, failure=None, proof={"pid": 123}), kwargs)
             return native(command, **kwargs)
 
         with mock.patch.object(FINISH.sys, "platform", "linux"), \
@@ -6945,8 +6955,8 @@ class FinalizedRemovalTests(unittest.TestCase):
             def observe(command, **kwargs):
                 commands.append(command)
                 if command[0] == "/fixture/sudo":
-                    return types.SimpleNamespace(stdout=stdout, stderr=b"", returncode=code,
-                                                 failure=failure, proof={"pid": 123})
+                    return holder_output(types.SimpleNamespace(stdout=stdout, stderr=b"", returncode=code,
+                                                 failure=failure, proof={"pid": 123}), kwargs)
                 return native(command, **kwargs)
 
             with self.subTest(reason=reason), \
@@ -8414,7 +8424,8 @@ class ManualHolderTests(unittest.TestCase):
                 mock.patch.object(FINISH, "trusted_holder_binary",
                                   side_effect=["/usr/bin/sudo", "/usr/sbin/lsof"]), \
                 mock.patch.object(FINISH.shutil, "which", return_value="/usr/sbin/lsof"), \
-                mock.patch.object(FINISH.safety(), "supervise", return_value=result) as child:
+                mock.patch.object(FINISH.safety(), "supervise",
+                                  side_effect=lambda *args, **kwargs: holder_output(result, kwargs)) as child:
             try:
                 FINISH.manual_holders(self.snap, self.contents, self.admin, float("inf"),
                                       sudo_holder_scan_enabled=sudo)
@@ -8422,7 +8433,7 @@ class ManualHolderTests(unittest.TestCase):
                 self.assertEqual(child.call_count, 1)
                 prefix = ["/usr/bin/sudo", "-n", "-u", "#0", "--"] if sudo else []
                 self.assertEqual(child.call_args.args[0], prefix + ["/usr/sbin/lsof", "-nP", "+w", "-F0pfnDi"])
-                self.assertEqual(child.call_args.kwargs["limit"], 32 * 1024 * 1024)
+                self.assertEqual(child.call_args.kwargs["limit"], 128 * 1024 * 1024)
 
     def test_each_process_requires_a_file_set(self):
         complete_process = b"p7\0\nf3\0n/elsewhere\0\n"
@@ -8628,6 +8639,110 @@ class ManualHolderTests(unittest.TestCase):
                     self.observe(output)
 
 
+class StreamingManualHolderTests(unittest.TestCase):
+    setUp = ManualHolderTests.setUp
+
+    def census(self, tail=b"", *, sudo=False, size=33 * 1024 * 1024, stderr=b"", code=0):
+        record = b"f3\0D0x8\0i22\0n/elsewhere/" + b"x" * 1000 + b"\0\n"
+        script = ("import sys\nsys.stdout.buffer.write(b'p7\\0\\n')\n"
+                  f"record = {record!r}\n"
+                  f"for _ in range({size // len(record) + 1}): sys.stdout.buffer.write(record)\n"
+                  f"sys.stdout.buffer.write({tail!r})\nsys.stdout.buffer.flush()\n"
+                  f"sys.stderr.buffer.write({stderr!r})\nsys.exit({code})\n")
+        native = FINISH.safety().supervise
+        observations = []
+
+        def supervise(command, **kwargs):
+            result = native([sys.executable, "-I", "-c", script], **kwargs)
+            observations.append(result)
+            return result
+
+        with mock.patch.object(FINISH.sys, "platform", "linux"), \
+                mock.patch.object(FINISH.shutil, "which", return_value="/fixture/lsof"), \
+                mock.patch.object(FINISH, "trusted_holder_binary", return_value="/fixture/tool"), \
+                mock.patch.object(FINISH.safety(), "supervise", side_effect=supervise):
+            try:
+                FINISH.manual_holders(self.snap, self.contents, self.admin, time.monotonic() + 30,
+                                      sudo_holder_scan_enabled=sudo)
+            finally:
+                self.assertEqual(len(observations), 1)
+                observed = observations[0]
+                self.assertEqual(observed.stdout, b"")
+                self.assertGreater(observed.stdout_bytes, 32 * 1024 * 1024)
+                self.assertTrue(observed.proof["reaped"])
+                if sudo:
+                    self.assertIsNone(observed.failure)
+                    self.assertEqual(observed.proof["privileged_termination"], "command-returned")
+        return observed
+
+    def test_large_valid_census_streams_through_real_supervisor_on_both_routes(self):
+        for sudo in (False, True):
+            with self.subTest(sudo=sudo):
+                observed = self.census(sudo=sudo)
+                self.assertIsNone(observed.failure)
+                self.assertEqual(observed.returncode, 0)
+
+    def test_large_census_still_validates_late_holder_errors_and_truncation(self):
+        held = b"f3\0D0x9\0i22\0n/external/hardlink\0\n"
+        unknown = b"f3\0n/elsewhere (stat: Permission denied)\0\n"
+        for tail, reason in ((held, "pending-departure"), (unknown, "visibility-unknown"),
+                             (held + unknown, "visibility-unknown"),
+                             (held + b"p8\0", "visibility-unknown")):
+            with self.subTest(tail=tail):
+                with self.assertRaisesRegex(FINISH.Retain, reason):
+                    self.census(tail)
+
+    def test_large_census_stderr_and_failed_exit_still_refuse(self):
+        for kwargs, reason in (({"stderr": b"warning\n"}, "visibility-unknown"),
+                               ({"code": 1}, "lsof-failed")):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(FINISH.Retain, reason):
+                self.census(**kwargs)
+
+    def test_total_output_cap_still_refuses(self):
+        with self.assertRaisesRegex(FINISH.Retain, "lsof-failed") as raised:
+            self.census(size=128 * 1024 * 1024)
+        self.assertEqual(raised.exception._gwt_child_diagnostic["cause"], "output-limit")
+
+    def stream(self):
+        return FINISH.ManualHolderStream(set(), set(), (), time.monotonic() + 5, False)
+
+    def test_all_chunk_boundaries_preserve_framing_and_embedded_newlines(self):
+        output = b"p7\0\nf3\0D0x8\0i22\0n/line\nbreak\0\n"
+        for position in range(len(output) + 1):
+            with self.subTest(position=position):
+                stream = self.stream()
+                stream.write(output[:position])
+                stream.write(output[position:])
+                stream.finish(b"")
+
+    def test_record_limit_and_nul_spam_fail_with_bounded_carry_then_drain(self):
+        for record in (b"x" * 65536, b"\0" * 65536):
+            stream = self.stream()
+            stream.write(b"p7\0\n")
+            for _ in range(513):
+                self.assertEqual(stream.write(record), len(record))
+                self.assertLessEqual(len(stream.pending), 32 * 1024 * 1024)
+            stream.write(b"\0\nf3\0n/elsewhere\0\n")
+            self.assertTrue(stream.invalid)
+            self.assertEqual(stream.pending, b"")
+            with self.assertRaisesRegex(FINISH.Retain, "visibility-unknown"):
+                stream.finish(b"")
+
+    def test_malformed_sudo_census_drains_without_termination_cleanup(self):
+        with self.assertRaisesRegex(FINISH.Retain, "manual-holder-visibility-unknown"):
+            self.census(b"fNOFD\0n/error\0\n", sudo=True)
+
+    def test_unprivileged_scan_forwards_deadline_and_sink(self):
+        until = time.monotonic() + 5
+        result = types.SimpleNamespace(stdout=b"p7\0\nf3\0n/elsewhere\0\n", stderr=b"")
+        with mock.patch.object(FINISH.shutil, "which", return_value="/fixture/lsof"), \
+                mock.patch.object(FINISH, "run", side_effect=lambda *args, **kwargs:
+                                  holder_output(result, kwargs)) as run:
+            FINISH.manual_holders(self.snap, self.contents, self.admin, until)
+        self.assertEqual(run.call_args.kwargs["deadline"], until)
+        self.assertIsInstance(run.call_args.kwargs["stdout_sink"], FINISH.ManualHolderStream)
+
+
 class SudoHolderTests(unittest.TestCase):
     def setUp(self):
         platform = mock.patch.object(FINISH.sys, "platform", "linux")
@@ -8650,7 +8765,7 @@ class SudoHolderTests(unittest.TestCase):
         child.assert_called_once_with(
             ["/usr/bin/sudo", "-n", "-u", "#0", "--", "/usr/bin/lsof", "-nP", "+w", "-F0pfnDi"],
             cwd="/", env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"},
-            limit=32 * 1024 * 1024, sudo_monitor=True, deadline=float("inf"))
+            limit=32 * 1024 * 1024, sudo_monitor=True, deadline=float("inf"), stdout_sink=None)
         ordinary.assert_not_called()
 
     def test_auth_failure_spawn_failure_and_uncertain_termination_never_fall_back(self):
@@ -8717,22 +8832,25 @@ class SudoHolderTests(unittest.TestCase):
         ]
         for result, reason in cases:
             with self.subTest(reason=reason, output=result.stdout), \
-                    mock.patch.object(FINISH, "sudo_holder_scan", return_value=result) as elevated, \
+                    mock.patch.object(FINISH, "sudo_holder_scan",
+                                      side_effect=lambda *args, **kwargs: holder_output(result, kwargs)) as elevated, \
                     mock.patch.object(FINISH, "run") as ordinary:
                 with self.assertRaisesRegex(FINISH.Retain, reason):
                     FINISH.manual_holders(snap, contents, {}, float("inf"),
                                           sudo_holder_scan_enabled=True)
                 elevated.assert_called_once()
                 ordinary.assert_not_called()
-        with mock.patch.object(FINISH, "sudo_holder_scan", return_value=self.result()):
+        with mock.patch.object(FINISH, "sudo_holder_scan",
+                               side_effect=lambda *args, **kwargs: holder_output(self.result(), kwargs)):
             FINISH.manual_holders(snap, contents, {}, float("inf"), sudo_holder_scan_enabled=True)
 
     def test_manual_scan_forwards_its_absolute_admission_deadline(self):
         until = time.monotonic() + 5
-        with mock.patch.object(FINISH, "sudo_holder_scan", return_value=self.result()) as elevated:
+        with mock.patch.object(FINISH, "sudo_holder_scan",
+                               side_effect=lambda *args, **kwargs: holder_output(self.result(), kwargs)) as elevated:
             FINISH.manual_holders({"path": "/fixture/worktree", "gitdir": "/fixture/admin"},
                                   {"entries": {}}, {}, until, sudo_holder_scan_enabled=True)
-        elevated.assert_called_once_with(until)
+        elevated.assert_called_once_with(until, stdout_sink=mock.ANY)
 
     def resolve(self, selected, *, changed=None, links=None):
         modes = {
@@ -9145,7 +9263,7 @@ class ExactOrphanLockTests(unittest.TestCase):
 
         def run(command, **kwargs):
             if Path(command[0]).name == "lsof":
-                return types.SimpleNamespace(stdout=self.output, stderr=b"")
+                return holder_output(types.SimpleNamespace(stdout=self.output, stderr=b""), kwargs)
             return original(command, **kwargs)
 
         self.scan = mock.patch.object(FINISH, "run", side_effect=run)
@@ -9840,7 +9958,8 @@ spec.loader.exec_module(finish)
 original = finish.run
 def run(command, **kwargs):
     if Path(command[0]).name == "lsof":
-        return types.SimpleNamespace(stdout=b"p1\\0\\nf1\\0n/fixture/unrelated\\0\\n", stderr=b"")
+        kwargs["stdout_sink"].write(b"p1\\0\\nf1\\0n/fixture/unrelated\\0\\n")
+        return types.SimpleNamespace(stdout=b"", stderr=b"")
     return original(command, **kwargs)
 with mock.patch.object(finish, "storage_guard"), mock.patch.object(finish, "run", side_effect=run):
     sys.exit(finish.main(sys.argv[2:]))
