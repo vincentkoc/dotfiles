@@ -21,7 +21,7 @@ import textwrap
 import time
 import unittest
 from collections import defaultdict
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tt_menu_test import MenuTests
 
@@ -883,7 +883,9 @@ class OutsideInventoryTests(Fixture):
             db.execute("CREATE INDEX idx_threads_updated_at ON threads(updated_at DESC, id DESC)")
             db.execute("CREATE INDEX idx_threads_archived ON threads(archived)")
             db.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT)")
-        self.context = {"panes": [], "opens": {}, "excluded": []}
+        self.context = {"candidates": [], "processes": [], "opens": {}, "excluded": [],
+                        "terminal_partial": False, "terminal_truncated": False,
+                        "terminal_deadline": time.monotonic() + 4}
 
     @contextlib.contextmanager
     def database(self):
@@ -903,10 +905,10 @@ class OutsideInventoryTests(Fixture):
 
     def sample(self, sid=SID, kind="codex", pid=10):
         process = writer.Process(pid, 1, pid, pid, "S", f"ttys{pid}", kind)
-        return {pid: (process, {"pid": pid, "start": "stable"}, sid)}, {}, False, False
+        return {pid: (process, {"pid": pid, "start": "stable"}, sid)}, {}, False
 
     def inventory(self, first=None, second=None):
-        first = first if first is not None else ({}, {}, False, False)
+        first = first if first is not None else ({}, {}, False)
         with patch.object(writer, "outside_terminal_sample", side_effect=[first, second or first]):
             return writer.collect_outside_inventory(self.context)
 
@@ -945,12 +947,17 @@ class OutsideInventoryTests(Fixture):
         }
         self.assertEqual(set(writer.outside_terminals(processes, [])), {11})
         self.assertEqual(writer.outside_terminals(processes, [[10, "/dev/ttys1"]]), {})
-        with patch.object(writer, "collect_processes", return_value=processes), patch.object(
-            writer, "collect_process_identities", return_value={}
-        ), patch.object(writer, "collect_commands", return_value={}), patch.object(writer, "collect_open_rollouts", return_value={}):
-            result, _, _, partial = writer.outside_terminal_sample([])
+        facts = {pid: writer.outside_process(p) for pid, p in processes.items()}
+        with patch.object(writer, "run", return_value=""), patch.object(
+            writer, "collect_commands", return_value={}
+        ) as commands, patch.object(writer, "collect_open_rollouts", return_value={}):
+            result, _, partial = writer.outside_terminal_sample({11: facts[11]}, facts)
         self.assertEqual(result, {})
         self.assertTrue(partial)
+        if sys.platform == "darwin":
+            commands.assert_not_called()
+        else:
+            commands.assert_called_once_with(set())
 
     def test_dedupe_overlap_unknown_jobs_and_stable_open_inode(self):
         self.thread()
@@ -1058,6 +1065,187 @@ class OutsideInventoryTests(Fixture):
         with patch.object(writer, "run", side_effect=writer.CollectorCancelled(signal.SIGTERM)):
             with self.assertRaises(writer.CollectorCancelled):
                 writer.optional_outside(dict(self.context), rows, {})
+
+    def test_reused_core_tables_bound_candidates_and_keep_both_pane_exclusions(self):
+        first = {
+            10: writer.Process(10, 1, 10, 11, "S", "pts/1", "/private/shell"),
+            11: writer.Process(11, 10, 11, 11, "S", "pts/1", "/private/codex"),
+            20: writer.Process(20, 1, 20, 21, "S", "pts/2", "/private/shell"),
+            21: writer.Process(21, 20, 21, 21, "S", "pts/2", "/private/claude"),
+        }
+        pane = ["cockpit:1.1", "%1", "20", "/dev/pts/2", "", "", "", "0", ""]
+        result = writer.outside_candidates(first, first, {}, {"pane": pane})
+        self.assertEqual(result["candidates"], [11])
+        self.assertTrue(result["terminal_partial"])
+        self.assertNotIn("/private/", json.dumps(result))
+        with patch.object(writer, "OUTSIDE_LIMIT", 2):
+            result = writer.outside_candidates(first, first, {}, {})
+        self.assertEqual(result["candidates"], [11])
+        self.assertEqual(len(result["processes"]), 2)
+        self.assertTrue(result["terminal_truncated"])
+        changed = dict(first)
+        changed[10] = writer.Process(10, 99, 10, 11, "S", "pts/1", "/private/shell")
+        result = writer.outside_candidates(first, changed, {}, {})
+        self.assertNotIn(11, result["candidates"])
+        self.assertTrue(result["terminal_partial"])
+
+    def test_targeted_identity_rejects_foreign_reused_or_changed_foreground_before_argv(self):
+        facts = {20: writer.Process(20, 1, 20, 30, "S", "pts/1", "other"),
+                 30: writer.Process(30, 20, 30, 30, "S", "pts/1", "codex")}
+        parent = f"20 {os.getuid()} 1 20 30 S pts/1 Mon Jan 1 00:00:00 2024 /bin/sh\n"
+        child = f"30 {os.getuid()} 20 30 30 S pts/1 Mon Jan 1 00:00:00 2024 codex\n"
+        for output in ("", "invalid\n", parent,
+                       parent + child.replace(f"30 {os.getuid()} ", f"30 {os.getuid() + 1} "),
+                       parent + child.replace("30 30 S", "30 31 S"),
+                       parent + child.replace("30 30 S", "30 30 T"),
+                       parent + child.replace("codex", "claude"),
+                       parent.replace("/bin/sh", "tmux: server") + child,
+                       parent.replace("20 " + str(os.getuid()) + " 1", "20 " + str(os.getuid()) + " 99") + child):
+            with self.subTest(output=output), patch.object(writer, "run", return_value=output), patch.object(
+                writer, "collect_commands", return_value={}
+            ) as commands, patch.object(writer, "collect_open_rollouts", return_value={}):
+                result, _, partial = writer.outside_terminal_sample({30: facts[30]}, facts)
+            self.assertEqual(result, {})
+            self.assertTrue(partial)
+            if sys.platform == "darwin":
+                commands.assert_not_called()
+            else:
+                commands.assert_called_once_with(set())
+
+    def test_small_darwin_argv_queries_keep_platform_and_size_bounds(self):
+        for platform, count in (("darwin", 1), ("darwin", 16), ("darwin", 17), ("darwin", 48), ("darwin", 49), ("linux", 12)):
+            facts = {pid: writer.Process(pid, 1, pid, pid, "S", f"pts/{pid}", "codex")
+                     for pid in range(10, 10 + count)}
+            output = "".join(f"{pid} {os.getuid()} 1 {pid} {pid} S pts/{pid} Mon Jan 1 00:00:00 2024 codex\n"
+                             for pid in facts)
+            def commands(pids):
+                return {pid: f"codex resume {SID}" for pid in pids}
+            with self.subTest(platform=platform, count=count), patch.object(sys, "platform", platform), patch.object(
+                writer, "run", return_value=output
+            ) as identities, patch.object(writer, "collect_commands", side_effect=commands) as argv, patch.object(
+                writer, "collect_open_rollouts", return_value={}
+            ):
+                first = writer.outside_terminal_sample(facts, facts)
+                second = writer.outside_terminal_sample(facts, facts)
+            self.assertEqual(first, second)
+            self.assertEqual(set(first[0]), set(facts))
+            self.assertFalse(first[2])
+            expected = [{pid} for pid in facts] if platform == "darwin" and count <= 16 else [set(facts)]
+            self.assertEqual([call.args[0] for call in argv.call_args_list], expected * 2)
+            identity_pids = [str(pid) for pid in facts] if platform == "darwin" and count <= 48 else [",".join(map(str, facts))]
+            self.assertEqual([call.args[0][3] for call in identities.call_args_list], identity_pids * 2)
+
+    def test_terminal_timeout_reaps_own_reader_and_preserves_database_inventory(self):
+        self.thread()
+        path = self.thread(OTHER_SID)
+        self.context.update(candidates=[10], processes=[[10, 1, 10, 10, "S", "pts/1", "codex"]])
+        self.context["opens"][str(path)] = [path.stat().st_dev, path.stat().st_ino]
+        original_popen = subprocess.Popen
+        for ignore_term in (False, True):
+            children = []
+            def popen(args, **kwargs):
+                self.assertEqual(args[0], "ps")
+                program = "import signal,time; "
+                if ignore_term:
+                    program += "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                child = original_popen([sys.executable, "-c", program + "time.sleep(10)"], **kwargs)
+                children.append(child)
+                return child
+            before, deadline, started = self.db_path.read_bytes(), writer.DEADLINE, time.monotonic()
+            self.context["terminal_deadline"] = started + 0.6
+            with self.subTest(ignore_term=ignore_term), patch.object(sys, "argv", ["writer", "--collect-outside"]), patch.object(
+                writer.subprocess, "Popen", side_effect=popen
+            ), patch.object(writer, "stop_collector") as core_cleanup:
+                result = writer.collect_outside_inventory(self.context)
+            core_cleanup.assert_not_called()
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(writer.DEADLINE, deadline)
+            self.assertEqual(len(children), 1)
+            self.assertEqual(children[0].returncode, -signal.SIGKILL if ignore_term else -signal.SIGTERM)
+            self.assertEqual(result["status"], "partial")
+            self.assertIn("terminal-unavailable", result["issues"])
+            self.assertEqual([entry["id"] for entry in result["open"]], [OTHER_SID])
+            self.assertEqual([entry["id"] for entry in result["recent"]], [SID])
+            self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_optional_reader_never_abandons_an_unreaped_child(self):
+        child = Mock(returncode=None, stdin=None, stdout=None, stderr=None)
+        child.wait.side_effect = [subprocess.TimeoutExpired("ps", 0.25),
+                                  subprocess.TimeoutExpired("ps", 0.25)]
+        with patch.object(writer, "abort_optional_group", side_effect=writer.SnapshotError("abort")) as abort:
+            with self.assertRaisesRegex(writer.SnapshotError, "abort"):
+                writer.stop_optional_reader(child)
+        abort.assert_called_once_with()
+        self.assertEqual([call[0] for call in child.mock_calls], ["terminate", "wait", "kill", "wait"])
+        self.assertEqual([call.kwargs for call in child.wait.call_args_list],
+                         [{"timeout": 0.25}, {"timeout": 0.25}])
+        for owned, session, group in ((True, 123, 123), (False, 123, 123), (True, 124, 123), (True, 123, 124)):
+            with patch.object(writer, "_outside_worker", owned), patch.object(writer.os, "getpid", return_value=123), patch.object(
+                writer.os, "getsid", return_value=session
+            ), patch.object(writer.os, "getpgrp", return_value=group), patch.object(writer.os, "killpg") as kill:
+                with self.assertRaises(writer.SnapshotError):
+                    writer.abort_optional_group()
+            self.assertEqual(kill.call_count, int(owned and session == group == 123))
+
+    def test_forking_optional_lsof_remains_owned_until_parent_group_cleanup(self):
+        stub = self.root / "bin"
+        stub.mkdir()
+        pids = self.root / "reader-pids"
+        ps = stub / "ps"
+        ps.write_text(f"#!{sys.executable}\nimport sys\n"
+                      f"print('10 {os.getuid()} 1 10 10 S pts/1 Mon Jan 1 00:00:00 2024 codex' "
+                      f"if sys.argv[-1].endswith('comm=') else '10 codex resume {SID}')\n")
+        ps.chmod(0o700)
+        lsof = stub / "lsof"
+        lsof.write_text(f"#!{sys.executable}\nimport os,signal,time\n"
+                        "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                        "child=os.fork()\n"
+                        f"if child: open({str(pids)!r},'w').write(str(os.getpid())+' '+str(child))\n"
+                        "time.sleep(30)\n")
+        lsof.chmod(0o700)
+        context = dict(self.context, candidates=[10], processes=[[10, 1, 10, 10, "S", "pts/1", "codex"]])
+        def running(pid):
+            result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
+            return result.returncode == 0 and not result.stdout.strip().startswith("Z")
+        owned = []
+        try:
+            with patch.dict(os.environ, dict(self.env, PATH=str(stub) + ":/usr/bin:/bin")):
+                result = writer.optional_outside(context, [self.row()], {})
+            owned = [int(pid) for pid in pids.read_text().split()]
+            self.assertEqual(len(owned), 2)
+            self.assertIn("collection-unavailable", result["issues"])
+            self.assertFalse(any(running(pid) for pid in owned))
+        finally:
+            if pids.exists():
+                for pid in map(int, pids.read_text().split()):
+                    if running(pid):
+                        os.kill(pid, signal.SIGKILL)
+
+    def test_standalone_optional_worker_refuses_without_starting_readers(self):
+        with patch.object(sys, "argv", ["writer", "--collect-outside"]), patch.object(
+            sys, "stdin", io.StringIO(json.dumps(self.context))
+        ), patch.object(writer, "collect_outside_inventory") as collect, contextlib.redirect_stdout(io.StringIO()) as output:
+            writer.dispatch()
+        collect.assert_not_called()
+        self.assertIn("collection-unavailable", json.loads(output.getvalue())["issues"])
+
+    def test_absolute_terminal_deadline_includes_startup_and_invalid_facts_are_visible(self):
+        def collect(args, **kwargs):
+            context = json.loads(kwargs["input_text"])
+            self.assertEqual(context["terminal_deadline"], 103)
+            self.assertEqual(kwargs["timeout_seconds"], 4)
+            return json.dumps(writer.outside_result())
+        with patch.object(writer.time, "monotonic", return_value=100), patch.object(
+            writer, "DEADLINE", 130
+        ), patch.object(writer, "run", side_effect=collect):
+            self.assertTrue(writer.valid_outside(writer.optional_outside(dict(self.context), [self.row()], {})))
+        self.thread()
+        for changes in ({"terminal_deadline": float("nan")}, {"candidates": None},
+                        {"processes": [[10, 1, 10, 10, "S", "pts/1", "unknown"]]}):
+            with self.subTest(changes=changes):
+                result = writer.collect_outside_inventory(dict(self.context, **changes))
+            self.assertIn("terminal-unavailable", result["issues"])
+            self.assertEqual(result["recent"][0]["id"], SID)
 
     def test_stored_reader_is_offline_and_legacy_missing_reader_is_nonfatal(self):
         self.thread()
@@ -1199,20 +1387,17 @@ class OutsideInventoryTests(Fixture):
         path = self.thread()
         file = path.stat()
         for platform, tty in (("darwin", "ttys007"), ("linux", "pts/7"), ("wsl", "pts/17")):
-            output = (
-                f"20 1 20 30 S {tty} /bin/sh\n"
-                f"30 20 30 30 S {tty} /usr/local/bin/codex\n"
-                "40 1 40 -1 S ?? tmux: server\n"
-                "41 40 41 42 S pts/20 /bin/sh\n"
-                "42 41 42 42 S pts/20 codex\n"
-                "50 30 50 50 S pts/30 claude\n"
-            )
+            shell = writer.Process(20, 1, 20, 30, "S", tty, "other")
+            codex = writer.Process(30, 20, 30, 30, "S", tty, "codex")
+            facts = {20: shell, 30: codex}
+            calls = []
             def read(args, **kwargs):
-                if args[0] == "ps" and args[1] == "-ax":
-                    return output
-                if args[-1] == "pid=,uid=,lstart=":
-                    return f"30 {os.getuid()} Mon Jan  1 00:00:00 2024\n"
+                calls.append(args)
+                if args[-1] == "pid=,uid=,ppid=,pgid=,tpgid=,state=,tty=,lstart=,comm=":
+                    return (f"20 {os.getuid()} 1 20 30 S {tty} Mon Jan  1 00:00:00 2024 /bin/sh\n"
+                            f"30 {os.getuid()} 20 30 30 S {tty} Mon Jan  1 00:00:00 2024 /usr/local/bin/codex\n")
                 if args[-1] == "pid=,command=":
+                    self.assertEqual(args[3], "30")
                     return f"30 /usr/local/bin/codex resume --no-alt-screen {SID}\n"
                 if args[0] == "lsof":
                     self.assertEqual(args[-1], "30")
@@ -1221,12 +1406,17 @@ class OutsideInventoryTests(Fixture):
             with self.subTest(platform=platform), patch.object(writer, "run", side_effect=read), patch.object(
                 writer, "CODEX_SESSION_DIRS", (self.home,)
             ):
-                terminals, opens, truncated, partial = writer.outside_terminal_sample([])
+                terminals, opens, partial = writer.outside_terminal_sample({30: codex}, facts)
+                repeated = writer.outside_terminal_sample({30: codex}, facts)
+            self.assertEqual((terminals, opens, partial), repeated)
             self.assertEqual(set(terminals), {30})
             self.assertEqual(terminals[30][0].tty, tty)
             self.assertEqual(terminals[30][2], SID)
             self.assertEqual(opens[30][str(path)], [file.st_dev, file.st_ino])
-            self.assertFalse(truncated or partial)
+            self.assertFalse(partial)
+            self.assertEqual([args[0] for args in calls],
+                             (["ps", "ps", "ps", "lsof"] if sys.platform == "darwin" else ["ps", "ps", "lsof"]) * 2)
+
 
     def test_private_stable_history_and_header_size_preserve_core_limit(self):
         self.thread()
@@ -1349,7 +1539,7 @@ class SnapshotTests(Fixture):
                                 "file_identity": [1, 2]}},
         }
 
-    def capture_launch(self, first, second=None, *, references_enabled=True):
+    def capture_launch(self, first, second=None, *, references_enabled=True, outside_context=None):
         second = copy.deepcopy(first) if second is None else second
         references = {}
         observations = iter((first, second))
@@ -1378,8 +1568,21 @@ class SnapshotTests(Fixture):
             stack.enter_context(patch.object(writer, "run", side_effect=read))
             self.sources = {}
             rows = writer.build_rows(launch_references=references if references_enabled else None,
-                                     view_sources=self.sources)
+                                     view_sources=self.sources, outside_context=outside_context)
         return rows, references
+
+    def test_optional_discovery_failure_preserves_core_rows_and_launch_references(self):
+        observation, context = self.launch_observation(), {}
+        expected = self.capture_launch(observation, outside_context=context)
+        self.assertEqual(context["candidates"], [])
+        self.assertEqual(context["processes"], [])
+        with patch.object(writer, "outside_candidates", side_effect=ValueError("optional discovery")):
+            actual = self.capture_launch(observation, outside_context=context)
+        self.assertEqual(actual, expected)
+        self.assertIsNone(context["candidates"])
+        with patch.object(writer, "outside_candidates", side_effect=writer.SnapshotError("deadline")):
+            with self.assertRaisesRegex(writer.SnapshotError, "deadline"):
+                self.capture_launch(observation, outside_context={})
 
     def test_native_view_requires_matching_title_status_and_active_footer(self):
         title = "working | project | " + SID[:29] + "..."
