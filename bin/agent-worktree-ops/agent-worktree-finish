@@ -1658,7 +1658,7 @@ def trusted_holder_binary(name):
     return str(current)
 
 
-def sudo_holder_scan(until):
+def sudo_holder_scan(until, *, stdout_sink=None):
     if sys.platform != "linux":
         raise Retain("sudo-holder-scan-requires-linux")
     safety().tick(until)
@@ -1666,7 +1666,8 @@ def sudo_holder_scan(until):
                trusted_holder_binary("lsof"), "-nP", "+w", "-F0pfnDi"]
     observed = safety().supervise(
         command, cwd="/", env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"},
-        limit=32 * 1024 * 1024, sudo_monitor=True, deadline=until)
+        limit=(128 if stdout_sink is not None else 32) * 1024 * 1024,
+        sudo_monitor=True, deadline=until, stdout_sink=stdout_sink)
     if observed.failure:
         if observed.proof.get("pid") is not None:
             raise Retain("sudo-holder-scan-termination-unknown")
@@ -1676,54 +1677,68 @@ def sudo_holder_scan(until):
     return observed
 
 
-def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=False):
-    paths, inodes = set(), {tuple(item) for item in contents.get("discarded_inodes", ())}
-    for key, entries in (("path", contents["entries"]), ("gitdir", admin)):
-        for name, entry in entries.items():
-            identity = entry if key == "path" else entry[0]
-            # Unlinking a symlink does not delete the external target held by
-            # another process. Never traverse it for this checkout's scan.
-            if not stat.S_ISLNK(identity[2]):
-                paths.add(os.fsencode(Path(snap[key]) / name))
-                inodes.add(tuple(identity[:2]))
-    roots = tuple(os.fsencode(snap[key]) for key in ("path", "gitdir"))
-    safety().tick(until)
-    # One native scan avoids repeating libproc's entire process walk for each
-    # filename batch. Inode matching also catches holders through hardlink aliases.
-    if sudo_holder_scan_enabled:
-        observed = sudo_holder_scan(until)
-    else:
-        executable = shutil.which("lsof")
-        if executable is None:
-            raise Retain("manual-closeout-needs-lsof")
-        observed = run([executable, "-nP", "+w", "-F0pfnDi"], limit=32 * 1024 * 1024)
-    if observed.stderr or not observed.stdout.endswith(b"\0\n"):
-        raise Retain("manual-holder-visibility-unknown")
-    pid = None
-    has_file_set = False
-    held = False
-    # lsof -F0 terminates fields with NUL, then each process/file set with LF.
-    # Split sets first so embedded newlines in names remain ordinary filename bytes.
-    for record in observed.stdout[:-2].split(b"\0\n"):
-        safety().tick(until)
+class ManualHolderStream:
+    record_limit = 32 * 1024 * 1024
+
+    def __init__(self, paths, inodes, roots, until, sudo):
+        self.paths, self.inodes, self.roots = paths, inodes, roots
+        self.until, self.sudo = until, sudo
+        self.pending = bytearray()
+        self.has_file_set = False
+        self.pid = None
+        self.held = self.invalid = False
+
+    def write(self, data):
+        size, offset = len(data), 0
+        while offset < size and not self.invalid:
+            safety().tick(self.until)
+            search = max(0, len(self.pending) - 1)
+            count = min(size - offset, self.record_limit - len(self.pending))
+            self.pending.extend(data[offset:offset + count])
+            offset += count
+            while not self.invalid:
+                end = self.pending.find(b"\0\n", search)
+                if end < 0:
+                    break
+                record = bytes(self.pending[:end])
+                del self.pending[:end + 2]
+                safety().tick(self.until)
+                try:
+                    self.record(record)
+                except (Retain, ValueError):
+                    self.invalid = True
+                search = 0
+            if len(self.pending) == self.record_limit:
+                self.invalid = True
+        if self.invalid:
+            self.pending.clear()
+        return size
+
+    def finish(self, stderr):
+        if stderr or self.invalid or self.pending or not self.has_file_set:
+            raise Retain("manual-holder-visibility-unknown")
+        if self.held:
+            raise Retain("pending-departure")
+
+    def record(self, record):
         fields = {}
-        for field in record.split(b"\0"):
+        for field in record.split(b"\0", 5):
             key, value = field[:1], field[1:]
             if (key not in (b"p", b"f", b"D", b"i", b"n") or key in fields
                     or (not value and key != b"n")):
                 raise Retain("manual-holder-visibility-unknown")
             fields[key] = value
         if record.startswith(b"p"):
-            if pid is not None and not has_file_set:
+            if self.pid is not None and not self.has_file_set:
                 raise Retain("manual-holder-visibility-unknown")
             if set(fields) != {b"p"} or not re.fullmatch(rb"[1-9][0-9]*", fields[b"p"]):
                 raise Retain("manual-holder-visibility-unknown")
-            pid = fields[b"p"]
-            has_file_set = False
-            continue
-        if pid is None or not record.startswith(b"f") or b"p" in fields:
+            self.pid = fields[b"p"]
+            self.has_file_set = False
+            return
+        if self.pid is None or not record.startswith(b"f") or b"p" in fields:
             raise Retain("manual-holder-visibility-unknown")
-        has_file_set = True
+        self.has_file_set = True
         device, inode, name = fields.get(b"D"), fields.get(b"i"), fields.get(b"n", b"")
         if ((device is not None and not re.fullmatch(rb"0x[0-9a-fA-F]+", device))
                 or (inode is not None and not re.fullmatch(rb"[0-9]+", inode))):
@@ -1731,16 +1746,16 @@ def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=Fal
         descriptor = fields[b"f"]
         # Linux lsof omits the ENOENT annotation for a root-owned missing exe.
         # Only this txt record is absent; every sibling still needs validation.
-        if (sys.platform == "linux" and sudo_holder_scan_enabled
-                and fields == {b"f": b"txt", b"n": b"/proc/" + pid + b"/exe"}):
-            continue
+        if (sys.platform == "linux" and self.sudo
+                and fields == {b"f": b"txt", b"n": b"/proc/" + self.pid + b"/exe"}):
+            return
         # Linux lsof reports a procfs FD lookup ENOENT with this exact shape.
         # Exempt only that record; sibling references still need validation.
-        if (sys.platform == "linux" and sudo_holder_scan_enabled
+        if (sys.platform == "linux" and self.sudo
                 and set(fields) == {b"f", b"n"} and re.fullmatch(rb"0|[1-9][0-9]*", descriptor)
-                and re.fullmatch(rb"/proc/" + pid + rb"(?:/task/[1-9][0-9]*)?/fd/"
+                and re.fullmatch(rb"/proc/" + self.pid + rb"(?:/task/[1-9][0-9]*)?/fd/"
                                  + descriptor + rb" \(readlink: No such file or directory\)", name)):
-            continue
+            return
         ordinary = re.fullmatch(rb"[0-9]+|\*[0-9]{3}|fp\.", descriptor)
         if not ordinary and (
                 not re.fullmatch(rb"cwd|rtd|pd|tr|txt|ltx|mem|DEL|twd|ctty|jld|v86|m86|mmap"
@@ -1757,13 +1772,36 @@ def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=Fal
         if re.search(rb"(?:^| )\((?:opendir|readlink|stat|lstat|fstat|fopen):", name):
             raise Retain("manual-holder-visibility-unknown")
         # Non-files (sockets, pipes, etc.) may legitimately omit device/inode.
-        held |= (device is not None and inode is not None
-                 and (int(device, 16), int(inode)) in inodes)
-        held |= name in paths or any(name == root or name.startswith(root + b"/") for root in roots)
-    if not has_file_set:
-        raise Retain("manual-holder-visibility-unknown")
-    if held:
-        raise Retain("pending-departure")
+        self.held |= (device is not None and inode is not None
+                      and (int(device, 16), int(inode)) in self.inodes)
+        self.held |= name in self.paths or any(
+            name == root or name.startswith(root + b"/") for root in self.roots)
+
+
+def manual_holders(snap, contents, admin, until, *, sudo_holder_scan_enabled=False):
+    paths, inodes = set(), {tuple(item) for item in contents.get("discarded_inodes", ())}
+    for key, entries in (("path", contents["entries"]), ("gitdir", admin)):
+        for name, entry in entries.items():
+            identity = entry if key == "path" else entry[0]
+            # Unlinking a symlink does not delete the external target held by
+            # another process. Never traverse it for this checkout's scan.
+            if not stat.S_ISLNK(identity[2]):
+                paths.add(os.fsencode(Path(snap[key]) / name))
+                inodes.add(tuple(identity[:2]))
+    roots = tuple(os.fsencode(snap[key]) for key in ("path", "gitdir"))
+    safety().tick(until)
+    # One native scan avoids repeating libproc's entire process walk for each
+    # filename batch. Inode matching also catches holders through hardlink aliases.
+    stream = ManualHolderStream(paths, inodes, roots, until, sudo_holder_scan_enabled)
+    if sudo_holder_scan_enabled:
+        observed = sudo_holder_scan(until, stdout_sink=stream)
+    else:
+        executable = shutil.which("lsof")
+        if executable is None:
+            raise Retain("manual-closeout-needs-lsof")
+        observed = run([executable, "-nP", "+w", "-F0pfnDi"], limit=128 * 1024 * 1024,
+                       deadline=until, stdout_sink=stream)
+    stream.finish(observed.stderr)
 
 
 def missing_finalized_snapshot(row, until, lock_reason):
