@@ -466,13 +466,12 @@ _gwt_sparse_register_shell_hook() {
 }
 
 _gwt_worktrees_root() {
-    local guard_path configured_root selected_root selected_by
+    local configured_root selected_root selected_by
     if (( $# > 1 )) || { (( $# == 1 )) && [[ "$1" != --explain ]]; }; then
         echo "Usage: gwt root [--explain]" >&2
         return 1
     fi
-    guard_path=$(_gwt_tool_path worktree-storage-guard) || return 127
-    configured_root=$("$guard_path" --print-worktree-root) || return
+    configured_root=$(_gwt_require_worktree_storage --print-worktree-root) || return
     # Older login shells exported the internal default as though it were an override.
     if [[ -n "${DOTFILES_WORKTREES_ROOT:-}" && "$DOTFILES_WORKTREES_ROOT" != "$HOME/.codex/worktrees" ]]; then
         selected_root="$DOTFILES_WORKTREES_ROOT"
@@ -509,7 +508,7 @@ _gwt_codex_repo_worktree_root() {
 
 _gwt_discover_worktree_paths() {
     local repo_root="${1:-}"
-    local worktree_path main_worktree
+    local registry record worktree_path main_worktree=""
 
     if [[ -z "$repo_root" ]]; then
         repo_root=$(_gwt_git_probe rev-parse --show-toplevel 2>/dev/null) || return 1
@@ -517,16 +516,24 @@ _gwt_discover_worktree_paths() {
         repo_root=$(_gwt_git_probe -C "$repo_root" rev-parse --show-toplevel 2>/dev/null) || return 1
     fi
 
-    main_worktree=$(_gwt_main_worktree_path -C "$repo_root" 2>/dev/null) || return 1
-    _gwt_git_probe -C "$repo_root" worktree list --porcelain 2>/dev/null \
-        | awk '/^worktree / {print substr($0, 10)}' \
-        | while IFS= read -r worktree_path; do
+    # A failed registry read can emit partial rows. Check its exit before
+    # presenting any paths, using the first record of the same read as main.
+    registry=$(_gwt_git_probe -C "$repo_root" worktree list --porcelain) || return
+    while IFS= read -r record; do
+        [[ "$record" == "worktree "* ]] || continue
+        worktree_path="${record#worktree }"
+        if [[ -z "$main_worktree" ]]; then
+            main_worktree="$worktree_path"
+            continue
+        fi
         [[ -n "$worktree_path" && -d "$worktree_path" ]] || continue
         [[ "$worktree_path" == "$main_worktree" ]] && continue
         printf '%s\n' "$worktree_path"
-    done
-
-    return 0
+    done <<< "$registry"
+    [[ -n "$main_worktree" ]] || {
+        echo "gwt: Git returned no main worktree" >&2
+        return 1
+    }
 }
 
 _gwt_common_dir() {
@@ -628,7 +635,7 @@ _gwt_require_worktree_storage() {
         echo "gwt: worktree-storage-guard not found" >&2
         return 127
     }
-    "$guard_path"
+    "$guard_path" "$@"
 }
 
 _gwt_finish_tool() {
@@ -819,7 +826,7 @@ _gwt_find_path() {
 _gwt_fzf_table() {
     local repo_root="${1:-}"
     local worktree_path branch epoch human source
-    local stat_line codex_repo_root
+    local stat_line codex_repo_root worktree_paths
     local table
 
     if [[ -z "$repo_root" ]]; then
@@ -827,7 +834,9 @@ _gwt_fzf_table() {
     else
         repo_root=$(_gwt_git_probe -C "$repo_root" rev-parse --show-toplevel 2>/dev/null) || return 1
     fi
-    codex_repo_root=$(_gwt_codex_repo_worktree_root "$repo_root" 2>/dev/null || true)
+    codex_repo_root=$(_gwt_codex_repo_worktree_root "$repo_root") || return
+    worktree_paths=$(_gwt_discover_worktree_paths "$repo_root") || return
+    [[ -n "$worktree_paths" ]] || return 0
 
     table=$(
     while IFS= read -r worktree_path; do
@@ -860,7 +869,7 @@ _gwt_fzf_table() {
             branch=$(_gwt_worktree_branch_label "$worktree_path")
         fi
         printf '%s\t%s\t%s\t%s\t%s\n' "$epoch" "$worktree_path" "$human" "$branch" "$source"
-    done < <(_gwt_discover_worktree_paths "$repo_root") | /usr/bin/sort -t$'\t' -k1,1nr
+    done <<< "$worktree_paths" | /usr/bin/sort -t$'\t' -k1,1nr
     ) || return 1
 
     [[ -z "$table" ]] || printf '%s\n' "$table"
@@ -1595,7 +1604,7 @@ gwt() {
                         ;;
                 esac
             done
-            list_table=$(_gwt_fzf_table "$repo_root") || return 1
+            list_table=$(_gwt_fzf_table "$repo_root") || return
             if [[ "$color_mode" == "raw" ]]; then
                 printf '%s\n' "$list_table"
             else
@@ -1622,7 +1631,7 @@ gwt() {
                     "$cleaner_path" --repo "$repo_root" "$@" || return 1
                 return 0
             fi
-            audit_table=$(_gwt_fzf_table "$repo_root" 2>/dev/null || true)
+            audit_table=$(_gwt_fzf_table "$repo_root") || return
             if [[ -n "$audit_table" ]]; then
                 worktree_count=$(printf '%s\n' "$audit_table" | awk 'NF {count++} END {print count+0}')
             else
@@ -1937,16 +1946,18 @@ gwt() {
             _gwt_tmux_sync_context
             ;;
         cd)
-            local target="$1"
-            local selected target_path
+            local target="${1:-}"
+            local selected target_path picker_table
 
             if [[ -z "$target" ]]; then
                 if command -v fzf > /dev/null 2>&1; then
-                    selected=$(_gwt_fzf_table "$(_gwt_git_probe rev-parse --show-toplevel 2>/dev/null)" | fzf \
+                    picker_table=$(_gwt_fzf_table) || return
+                    [[ -n "$picker_table" ]] || return 1
+                    selected=$(fzf \
                         --delimiter=$'\t' \
                         --with-nth=2,3,4,5 \
                         --prompt='worktree> ' \
-                        --header=$'PATH\tLAST MOD\tBRANCH\tSOURCE')
+                        --header=$'PATH\tLAST MOD\tBRANCH\tSOURCE' <<< "$picker_table") || return 1
                     [[ -z "$selected" ]] && return 1
                     target=$(printf '%s\n' "$selected" | cut -f2)
                 else

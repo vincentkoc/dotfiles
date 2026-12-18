@@ -736,10 +736,17 @@ Key responsibilities:
 - shared `node_modules` bootstrap for pnpm repos
 - pretty/default worktree listing with `--raw`, `--plain`, `--color`, and `--no-color`
 - metadata-immutable `-h`/`--help` handling before repository probes or command dispatch
-- unified worktree discovery across:
-  - the current repository's registered Git worktrees
+- discovery of registered linked worktrees with directories present on disk
 - agent worktree cleanup front doors
-- fail-closed external worktree storage validation for mutating and audit commands
+- external storage validation for placement, listing, audit and cleanup
+
+`gwt ls` and `gwt list` report existing linked directories in this repository.
+Registrations for missing directories and tasks in other repositories can
+still exist when the list is empty. Compare it with
+`git worktree list --porcelain` and the lifecycle inventory below.
+If required storage is unavailable or Git fails while
+reading registrations, listing and the human audit stop without displaying
+partial rows. Interactive `gwt cd` stops before opening the picker.
 
 Sparse profile authority and explicit application behavior are documented in
 [`git-sparse/README.md`](../../git-sparse/README.md). Profiles default to the
@@ -900,9 +907,12 @@ The empty-path check protects callers using older GWT versions.
 ```
 
 An explicit root replaces AgentRinse's default selection. Include other reviewed
-roots explicitly. A ledger can retain rows after a checkout disappears, and
-native tools can own checkouts outside GWT. Resolve unmatched records with
-their owners. Age and directory counts alone cannot establish eligibility.
+roots explicitly. Check `data.summary.gwtPathCoverage` when available.
+`outsideSelectedPaths` counts supplied paths outside the requested roots.
+`unrepresentedSelectedPaths` counts paths inside them with no inventory entry.
+Resolve both with their owners. Missing coverage data leaves the comparison
+unverified. A represented path may itself be missing, historical or unresolved.
+Age and directory counts alone cannot establish eligibility.
 
 Verify the host's actual job registration, enabled state, report or apply mode
 and last result independently. An installed helper, a policy file or a past

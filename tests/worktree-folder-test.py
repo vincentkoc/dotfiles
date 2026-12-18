@@ -115,6 +115,70 @@ class FolderStorageTests(unittest.TestCase):
                 self.assertIn("worktree-storage-guard:", report.stderr)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_root_inventory_propagates_storage_and_registration_failures(self):
+        self.assertEqual(self.guard().returncode, 0)
+        owner = self.base / "owner"
+        owner.mkdir()
+        env = dict(self.environment, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+        env.pop("DOTFILES_GWT_LOADED", None)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(owner), *args], env=env, check=True,
+                                  capture_output=True, text=True).stdout
+
+        git("init", "-q", "-b", "main")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture", "--allow-empty")
+        shell = '''source "$1"; shift
+        fzf() { echo "unexpected picker" >&2; return 93; }
+        _gwt_finish_tool() { echo "unexpected lifecycle call" >&2; return 97; }
+        _gwt_tool_path() {
+            if [[ "$1" == agent-worktree-clean ]]; then echo /bin/false
+            else echo "$DOTFILES_GWT_CHECKOUT_ROOT/bin/agent-worktree-ops/$1"; fi
+        }
+        # Simulate a volume disappearing after the audit's first storage check.
+        _gwt_require_worktree_storage() {
+            [[ $# -eq 0 ]] || "$(_gwt_tool_path worktree-storage-guard)" "$@"
+        }
+        if [[ "$1" == failed-list ]]; then
+            _gwt_git_probe() {
+                command git "$@" || return
+                if [[ "$*" == *"worktree list --porcelain"* ]]; then
+                    echo "incomplete registry" >&2
+                    return 71
+                fi
+            }
+        fi
+        shift
+        gwt "$@"'''
+
+        def query(*args, probe="normal"):
+            return subprocess.run(["zsh", "-f", "-c", shell, "fixture",
+                                   str(ROOT / "functions/gwt/gwt.zsh"), probe, *args],
+                                  cwd=owner, env=env, capture_output=True, text=True)
+
+        empty = query("ls", "--raw")
+        self.assertEqual((empty.returncode, empty.stdout.strip()), (0, ""), empty.stderr)
+        checkout = self.root / "owner" / "topic"
+        git("worktree", "add", "-qb", "topic", str(checkout))
+        before = git("worktree", "list", "--porcelain")
+        healthy = query("ls", "--raw")
+        self.assertEqual(healthy.returncode, 0, healthy.stderr)
+        self.assertIn(f"\t{checkout}\t", healthy.stdout)
+        self.assertTrue(healthy.stdout.rstrip().endswith("\tcodex"))
+        for probe, code, reason in (("failed-list", 71, "incomplete registry"),
+                                    ("normal", 78, "worktree-storage-guard:")):
+            if probe == "normal":
+                self.observed_file.write_text(json.dumps({**self.observation, "mounted": False}))
+            for args in (("ls", "--raw"), ("ls", "--plain"), ("list",), ("audit",), ("cd",)):
+                with self.subTest(probe=probe, args=args):
+                    result = query(*args, probe=probe)
+                    self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertNotIn("unexpected", result.stderr)
+        self.assertEqual(before, git("worktree", "list", "--porcelain"))
+
     def test_root_empty_environment_keeps_user_policy_and_storage_refusals(self):
         user = self.home / module.USER_CONFIG_RELATIVE
         user.parent.mkdir(parents=True, mode=0o700)

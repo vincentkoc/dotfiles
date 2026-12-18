@@ -19,6 +19,11 @@ for obsolete in (
         raise SystemExit(f"obsolete task policy remains: {obsolete}")
 
 for required in (
+    "older than 48 hours",
+    "gwt finish-status --all --read-only --inventory-json",
+    "data.summary.gwtPathCoverage",
+    "consumer, its mode and last result",
+    "grant no removal authority",
     "never an automatic recovery step",
     "another cleanup command such as `gwt rm` just ran",
     "canonical repository set",
