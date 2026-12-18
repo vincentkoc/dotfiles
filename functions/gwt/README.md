@@ -788,6 +788,9 @@ Only the managed folder and its children require private ownership and mode
 Missing disks, symlinks, nested mounts and invalid policies refuse allocation;
 there is no internal fallback. Simultaneous user and legacy system policies
 are an error. The root-owned v2 direct-mount contract remains supported.
+An empty `WORKTREE_STORAGE_CONFIG` has the same effect as leaving it unset.
+The guard still checks both policy locations. An explicit empty `--config`
+argument fails. Nonempty overrides remain restricted to guard tests.
 
 GWT resolves this guarded root before making directories. A custom
 `DOTFILES_WORKTREES_ROOT` still takes precedence. Its literal

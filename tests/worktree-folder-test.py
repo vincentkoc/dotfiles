@@ -115,6 +115,52 @@ class FolderStorageTests(unittest.TestCase):
                 self.assertIn("worktree-storage-guard:", report.stderr)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_root_empty_environment_keeps_user_policy_and_storage_refusals(self):
+        user = self.home / module.USER_CONFIG_RELATIVE
+        user.parent.mkdir(parents=True, mode=0o700)
+        user.write_text(json.dumps(self.config))
+        user.chmod(0o600)
+        system = self.base / "system-policy"
+
+        def resolve(env, observation):
+            output = io.StringIO()
+            with (mock.patch.dict(os.environ, {"HOME": str(self.home), **env}, clear=True),
+                  mock.patch.object(module, "DEFAULT_CONFIG", system),
+                  mock.patch.object(module, "live_observation", return_value=observation),
+                  mock.patch("sys.argv", [str(GUARD), "--print-worktree-root"]),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO())):
+                return module.main(), output.getvalue()
+
+        for env in ({}, {"WORKTREE_STORAGE_CONFIG": ""}):
+            with self.subTest(env=env):
+                self.assertEqual(resolve(env, self.observation), (0, f"{self.root}\n"))
+                for change in ({"mounted": False}, {"volume_uuid": "wrong"}):
+                    self.assertEqual(resolve(env, {**self.observation, **change}), (78, ""))
+        empty = {"WORKTREE_STORAGE_CONFIG": ""}
+        system.write_text("{}")
+        self.assertEqual(resolve(empty, self.observation), (78, ""))
+        system.unlink()
+        user.write_text("{")
+        self.assertEqual(resolve(empty, self.observation), (78, ""))
+        user.unlink()
+        with mock.patch.object(module, "load_config", wraps=module.load_config) as load:
+            self.assertEqual(resolve(empty, {"mounted": False}), (0, ""))
+            load.assert_called_once_with(system, production_default=True)
+
+    def test_root_rejects_empty_config_argument_without_probing_storage(self):
+        with (mock.patch.dict(os.environ, {"WORKTREE_STORAGE_CONFIG": ""}, clear=True),
+              mock.patch.object(module, "policy_present", side_effect=AssertionError("unexpected probe")),
+              mock.patch.object(module, "load_config", side_effect=AssertionError("unexpected config read")),
+              contextlib.redirect_stderr(io.StringIO())):
+            for args in (["--config", ""], ["--capabilities", "--json", "--config="]):
+                with mock.patch("sys.argv", [str(GUARD), *args]):
+                    self.assertEqual(module.main(), 78)
+            output = io.StringIO()
+            with (mock.patch("sys.argv", [str(GUARD), "--capabilities", "--json"]),
+                  contextlib.redirect_stdout(output)):
+                self.assertEqual(module.main(), 0)
+                self.assertEqual(json.loads(output.getvalue())["storage_schema"], module.SCHEMA)
+
     def test_child_attestation_preserves_shared_volume(self):
         sibling = self.volume / "existing.txt"
         sibling.write_bytes(b"keep")
