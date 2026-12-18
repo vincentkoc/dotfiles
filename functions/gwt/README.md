@@ -207,10 +207,20 @@ That check now also needs an owner (`CODEX_THREAD_ID`, `GWT_OWNER_ID` or
 `--owner`), so the common `set-GWT_OWNER_ID-or-pass-owner` refusal no longer
 leaves a locked checkout behind.
 
-If enrollment still refuses after creation, `gwt new` releases exactly its own
-`gwt-finish.v2:<token>` lock and retains the checkout as an ordinary
-unenrolled worktree. Ordinary non-force `gwt rm` then applies. When the release
-itself cannot run (for example `lifecycle-busy`), `gwt new` prints the retry:
+If enrollment refuses after creation, `gwt new` asks the lifecycle helper to
+release its own `gwt-finish.v2:<token>` lock. When that succeeds, the checkout
+remains an ordinary unenrolled worktree. Ordinary non-force `gwt rm` then applies.
+
+A failing post-checkout hook can leave a directory and registration even when Git
+returns an error. A later setup failure can also leave a creation lock before
+enrollment starts. In either case, or when lock release cannot run,
+`gwt new` prints the status and recovery commands for the original creator.
+
+Check the literal path, branch, HEAD and lock in `git worktree list --porcelain`.
+Run `gwt finish-status --worktree /absolute/task/path --read-only`.
+A busy ledger means the outcome is unknown. Wait for the current operation
+to finish and recheck. Run the following command only after confirming
+`not-enrolled` and the exact creation token for your own failed attempt.
 
 ```sh
 gwt finish-abandon-creation --worktree /absolute/task/path --creation-token <uuid>
@@ -912,7 +922,10 @@ roots explicitly. Check `data.summary.gwtPathCoverage` when available.
 `unrepresentedSelectedPaths` counts paths inside them with no inventory entry.
 Resolve both with their owners. Missing coverage data leaves the comparison
 unverified. A represented path may itself be missing, historical or unresolved.
-Age and directory counts alone cannot establish eligibility.
+Check `data.summary.unreportedGwtLocks` for observed linked checkouts with
+a GWT lock but no matching path in the supplied inventory. A new checkout
+can be between creation and enrollment. Keep the lock and check with the
+creator. Age and directory counts alone cannot establish eligibility.
 
 Verify the host's actual job registration, enabled state, report or apply mode
 and last result independently. An installed helper, a policy file or a past

@@ -22,6 +22,9 @@ for required in (
     "older than 48 hours",
     "gwt finish-status --all --read-only --inventory-json",
     "data.summary.gwtPathCoverage",
+    "data.summary.unreportedGwtLocks",
+    "use checkout creation time for the shortlist",
+    "A busy ledger leaves enrollment unknown",
     "consumer, its mode and last result",
     "grant no removal authority",
     "never an automatic recovery step",
@@ -56,7 +59,7 @@ for section, required_rules in (
         "### Owners and creation",
         (
             "path, owner and enrollment",
-            "`gwt finish-status --read-only` if the evidence is incomplete",
+            "`gwt finish-status --worktree <path> --read-only` if the evidence is incomplete",
             "lock and registration before retrying",
         ),
     ),
