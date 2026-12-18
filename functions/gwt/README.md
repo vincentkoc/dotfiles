@@ -33,8 +33,11 @@ when working offline. Cached refs do not prove freshness.
 
 ## Account-specific worktree roots
 
-`DOTFILES_WORKTREES_ROOT` selects the parent for new shell-GWT worktrees;
-`gwt root` reports its effective value. The default remains `~/.codex/worktrees`.
+`gwt root` prints the parent for new shell-GWT worktrees. Use
+`gwt root --explain` to see why GWT chose that path and whether an explicit
+`DOTFILES_WORKTREES_ROOT` overrides a guarded storage root. The built-in
+default is `~/.codex/worktrees`. Both forms return the storage guard's
+failure status without printing a path when required storage is unavailable.
 Keep server-specific paths in the host's private configuration and set the
 variable in the invoking account's environment, not in shared workstation defaults.
 
@@ -63,7 +66,7 @@ A shared parent directory does not give different allocators the same lifecycle.
 
 | Producer | Placement and retention owner |
 | --- | --- |
-| Shell GWT | `DOTFILES_WORKTREES_ROOT` controls new GWT paths. Use GWT's task closeout and recorded ownership. |
+| Shell GWT | `gwt root` resolves new paths. Use GWT's task closeout and recorded ownership. |
 | Codex CLI | In [0.166.0](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/worktree/src/settings.rs), `--worktree` shares the desktop root setting or defaults to `$CODEX_HOME/worktrees`, but CLI automatic cleanup is disabled. CLI exit does not imply removal. |
 | Codex desktop app | [Codex-managed chats](https://learn.chatgpt.com/docs/environments/git-worktrees#worktree-cleanup) have app-owned cleanup. The default keeps the latest 15 trees; pinned and active chats are protected. Archiving a chat can trigger cleanup. |
 | Claude Code | Native `--worktree` uses `<project>/.claude/worktrees/`. [Interactive exit](https://code.claude.com/docs/en/worktrees#clean-up-worktrees) removes a clean unnamed tree; named or work-bearing trees prompt. Noninteractive `-p` runs leave the tree and creation lock for later owner closeout. |
@@ -872,7 +875,38 @@ Dependency compatibility:
   platform changes and uncertain state require a separate qualified install.
   Do not run an install through a shared symlink.
 
-Cleanup behavior:
+### Investigate recurring disk growth
+
+Measure free space on the volume that grew. Compare the writer and destination
+with `gwt root --explain`. A managed folder on an external volume can coexist
+with Git pack files in the owner, repository-local `.worktrees`, PR dependency
+installs and tool scratch on internal storage. Check those locations separately.
+Use the producer's own inventory and keep shared bytes out of reclaim estimates.
+
+For a 48-hour review, compare the selected root with Git registrations and
+the read-only GWT ledger. With AgentRinse available, run this in Bash or Zsh.
+The empty-path check protects callers using older GWT versions.
+
+```sh
+(
+  set -o pipefail || exit 1
+  worktree_root=$(gwt root) && [ -n "$worktree_root" ] || exit 1
+  gwt finish-status --all --read-only --inventory-json |
+    agentrinse worktrees --root "$worktree_root" --gwt-status-stdin --json --redact
+)
+```
+
+An explicit root replaces AgentRinse's default selection. Include other reviewed
+roots explicitly. A ledger can retain rows after a checkout disappears, and
+native tools can own checkouts outside GWT. Resolve unmatched records with
+their owners. Age and directory counts alone cannot establish eligibility.
+
+Verify the host's actual job registration, enabled state, report or apply mode
+and last result independently. An installed helper, a policy file or a past
+inventory cannot establish that a consumer is running. A missing or disabled
+consumer provides no scheduled retry. Keep unknown coverage explicit.
+
+### Cleanup behavior
 
 - `gwt audit` is metadata-immutable, rejects `--apply`, and reports foreign or stale paths.
 - `gwt audit --machine` suppresses the wrapper preamble and emits the cleaner's

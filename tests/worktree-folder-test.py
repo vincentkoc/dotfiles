@@ -59,6 +59,62 @@ class FolderStorageTests(unittest.TestCase):
         self.observed_file.write_text(json.dumps(self.observation))
         return subprocess.run([str(GUARD), *args], env=self.environment, capture_output=True, text=True)
 
+    def query_root(self, *args):
+        env = dict(self.environment)
+        env.pop("DOTFILES_GWT_LOADED", None)
+        shell = '''source "$1"; shift
+        _gwt_finish_tool() { echo "unexpected lifecycle call" >&2; return 97; }
+        _gwt_git_probe() { echo "unexpected Git probe" >&2; return 97; }
+        gwt root "$@"'''
+        return subprocess.run(["zsh", "-f", "-c", shell, "fixture",
+                               str(ROOT / "functions/gwt/gwt.zsh"), *args],
+                              cwd=self.home, env=env, capture_output=True, text=True)
+
+    def test_root_explains_placement_without_allocating_or_claiming_cleanup(self):
+        legacy = self.home / ".codex/worktrees"
+        override = self.home / "custom folder"
+        self.observed_file.write_text(json.dumps({"mounted": False}))
+        self.assertEqual(self.query_root().stdout, f"{legacy}\n")
+        self.assertIn("built-in default", self.query_root("--explain").stdout)
+
+        self.assertEqual(self.guard().returncode, 0)
+        for value, selected, source in (
+            ("", self.root, "storage guard"),
+            (str(legacy), self.root, "storage guard"),
+            (str(override), override, "DOTFILES_WORKTREES_ROOT"),
+        ):
+            with self.subTest(value=value):
+                self.environment["DOTFILES_WORKTREES_ROOT"] = value
+                self.assertEqual(self.query_root().stdout, f"{selected}\n")
+                report = self.query_root("--explain")
+                self.assertEqual((report.returncode, report.stderr), (0, ""))
+                self.assertIn(f"New shell GWT worktrees  {selected}\n", report.stdout)
+                self.assertIn(f"Selected by  {source}\n", report.stdout)
+                self.assertIn("native PR worktrees", report.stdout)
+                self.assertIn("dependency caches", report.stdout)
+                self.assertIn("cleanup consumer not checked", report.stdout)
+                self.assertIn("agentrinse worktrees --root", report.stdout)
+                self.assertNotIn(self.uuid, report.stdout)
+                if selected == override:
+                    self.assertIn(f"Overridden storage root  {self.root}\n", report.stdout)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_root_refuses_invalid_arguments_and_unavailable_storage(self):
+        for args in (("--apply",), ("--explain", "--explain"), ("--explain", "extra"), ("",)):
+            report = self.query_root(*args)
+            self.assertNotEqual(report.returncode, 0)
+            self.assertEqual(report.stdout, "")
+            self.assertIn("Usage: gwt root [--explain]", report.stderr)
+        self.assertEqual(self.guard().returncode, 0)
+        self.environment["DOTFILES_WORKTREES_ROOT"] = str(self.home / "custom")
+        for change in ({"mounted": False}, {"volume_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}):
+            self.observed_file.write_text(json.dumps({**self.observation, **change}))
+            for args in ((), ("--explain",)):
+                report = self.query_root(*args)
+                self.assertEqual((report.returncode, report.stdout), (78, ""))
+                self.assertIn("worktree-storage-guard:", report.stderr)
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_child_attestation_preserves_shared_volume(self):
         sibling = self.volume / "existing.txt"
         sibling.write_bytes(b"keep")

@@ -16,19 +16,22 @@ Bins in this folder:
     removal-intent records; old report-only entries cannot be adopted
   - `gwt_finish_safety.py` owns bounded byte/index admission, observed Darwin
     process references and supervised native non-force Git removal
-  - unattended Mac deletion remains blocked by unqualified mapping coverage;
-    an external policy or activation receipt cannot override that native hold
+  - new macOS enrollments can record bounded native holder coverage.
+    Unattended removal still requires qualified host activation, owner releases,
+    merged proof and fresh admission. Older records keep their original contract.
   - never expires claims, adopts old worktrees, deletes branches or prunes
     metadata; unknown or partial removal requires read-only reconciliation
   - see [the completion guide](../../functions/gwt/README.md)
 - `worktree-storage-guard`
-  - reads the private system policy
-    `external-worktree-storage.v2`; schema v1 is rejected
-  - reads the root-owned, non-writable policy at
+  - validates either a user-owned `external-worktree-storage.v3` folder on
+    a shared external volume or a system `external-worktree-storage.v2` direct
+    mount. Conflicting policies fail closed. See [folder placement](../../functions/gwt/README.md#shared-external-volume-folders)
+    and use `gwt root --explain` for the shell's effective selection.
+  - for a legacy direct mount, reads the root-owned, non-writable v2 policy at
     `/Library/Application Support/agent-worktree-ops/external-worktree-storage.json`
   - treats a missing contract as unconfigured only when the canonical path has
     neither a direct mount nor the sealed `root:wheel` mode-0000 backing directory
-  - requires the exact UUID to be mounted directly at canonical
+  - v2 requires the exact UUID to be mounted directly at canonical
     `~/.codex/worktrees` as case-insensitive APFS with policy-matching
     encryption, ownership enabled, and a user-owned mode-0700 mounted root
   - requires policy `encrypted` to be an exact JSON boolean and requires the
@@ -41,9 +44,9 @@ Bins in this folder:
     `worktree-storage-guard --capabilities --json`; this returns the v1 exact-
     boolean capability contract before reading environment configuration,
     filesystem state, or `diskutil`, and rejects runtime options
-  - requires at least 200 GiB and 10% free, an exact host marker, external-device
-    location, disabled Spotlight indexing, and a UUID-tracked Time Machine volume
-    exclusion verified with `tmutil isexcluded`
+  - requires at least 200 GiB and 10% free, an exact host marker and external-device
+    location. Legacy v2 also requires disabled Spotlight indexing and a UUID-tracked
+    Time Machine volume exclusion verified with `tmutil isexcluded`
   - requires the exact `openclaw-managed` and `.pnpm-store/openclaw` child
     contracts; every path component must remain a real, user-owned mode-0700
     directory on the mounted volume's filesystem
@@ -53,7 +56,7 @@ Bins in this folder:
     missing, overlapping, symlinked, cross-filesystem, wrongly owned, or
     wrongly permissioned children, writable internal fallback, and hot
     disappearance
-  - when absent, the underlying mountpoint must remain `root:wheel` mode `0000`
+  - when a v2 volume is absent, the underlying mountpoint must remain `root:wheel` mode `0000`
 - `agent-worktree-clean`
   - dry-run/apply cleanup of idle worktrees and stale artifacts
   - only registered, non-main worktrees from the selected Git common dir are actionable
@@ -93,6 +96,10 @@ Bins in this folder:
   - pass `--skip-legacy-purge` to leave legacy quarantine cleanup to a separate job
 - `agent-worktree-maintain`
   - pressure-aware maintenance runner using the cleaner's registered inventory
+  - the default two-day minimum age is a filter for checkout removal.
+    The pressure check reads free space on the repository volume. A triggered
+    run invokes the cleaner with `--apply`. Use [read-only inventory](../../functions/gwt/README.md#investigate-recurring-disk-growth)
+    to review older trees without starting maintenance.
   - pass `--state-dir` to keep its private lock and log outside `~/.codex`
   - always coordinates through the canonical Codex lock first; a distinct
     state directory adds a second private lock acquired after it

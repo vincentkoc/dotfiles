@@ -466,15 +466,37 @@ _gwt_sparse_register_shell_hook() {
 }
 
 _gwt_worktrees_root() {
-    local guard_path configured_root
+    local guard_path configured_root selected_root selected_by
+    if (( $# > 1 )) || { (( $# == 1 )) && [[ "$1" != --explain ]]; }; then
+        echo "Usage: gwt root [--explain]" >&2
+        return 1
+    fi
     guard_path=$(_gwt_tool_path worktree-storage-guard) || return 127
     configured_root=$("$guard_path" --print-worktree-root) || return
     # Older login shells exported the internal default as though it were an override.
     if [[ -n "${DOTFILES_WORKTREES_ROOT:-}" && "$DOTFILES_WORKTREES_ROOT" != "$HOME/.codex/worktrees" ]]; then
-        printf '%s\n' "$DOTFILES_WORKTREES_ROOT"
+        selected_root="$DOTFILES_WORKTREES_ROOT"
+        selected_by=DOTFILES_WORKTREES_ROOT
+    elif [[ -n "$configured_root" ]]; then
+        selected_root="$configured_root"
+        selected_by="storage guard"
     else
-        printf '%s\n' "${configured_root:-$HOME/.codex/worktrees}"
+        selected_root="$HOME/.codex/worktrees"
+        selected_by="built-in default"
     fi
+
+    if (( $# == 0 )); then
+        printf '%s\n' "$selected_root"
+        return
+    fi
+    printf 'New shell GWT worktrees  %s\nSelected by  %s\n' "$selected_root" "$selected_by"
+    if [[ -n "$configured_root" && "$selected_root" != "$configured_root" ]]; then
+        printf 'Overridden storage root  %s\n' "$configured_root"
+    fi
+    printf '%s\n' \
+        'Existing checkouts stay in place. Repository-native PR worktrees, dependency caches and tool scratch have separate placement.' \
+        'Finish enrollment and cleanup consumer not checked.' \
+        'For inventory, pass this path explicitly to agentrinse worktrees --root <path>.'
 }
 
 _gwt_codex_repo_worktree_root() {
@@ -1264,7 +1286,7 @@ Usage: gwt <command> [args]
 
 Commands:
   gwt clone <repo> [dest] [--checkout <profile>|--full] [--history full|blobless]
-  gwt new <branch> [start-point]   Create/add worktree under ~/.codex/worktrees
+  gwt new <branch> [start-point]   Create/add worktree under the selected GWT root
   gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]
   gwt new|add <branch> [start-point] --dependency-source <absolute-install-root>
   gwt new <branch> [start-point] --cow-from <immutable-seed>  Experimental APFS sharing
@@ -1352,7 +1374,7 @@ Commands:
   gwt sparse set <profile>          Apply a sparse profile to the current worktree
   gwt sparse add <path...>          Expand the current sparse checkout with extra paths
   gwt sparse full                   Disable sparse checkout for the current worktree
-  gwt root                          Print configured worktree root
+  gwt root [--explain]              Print the selected root or explain its scope
   gwt owner [--repo <path>]          Validate the preferred owner for new work
   gwt dependencies check --source <install-root> --target <worktree>
   gwt dependencies record --source <install-root> --after-frozen-install
@@ -1410,7 +1432,8 @@ gwt() {
             return $?
             ;;
         root)
-            _gwt_worktrees_root
+            _gwt_worktrees_root "$@"
+            return $?
             ;;
         recover-failed-creation|reconcile-orphan)
             _gwt_finish_tool "$subcommand" "$@"
@@ -1520,7 +1543,7 @@ gwt() {
     esac
 
     case "$subcommand" in
-        ""|help|-h|--help|root|clone)
+        clone)
             ;;
         finish|release|cancel|resume|finish-pin|finish-unpin)
             local lifecycle_command="${subcommand#finish-}"

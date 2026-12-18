@@ -129,6 +129,7 @@
 - Prefer scoped tests and targeted verification; do not run repo-wide heavy gates unless explicitly asked or clearly required.
 - Do not start duplicate heavy checks if another session is likely already running them.
 - Under disk pressure, read `/System/Volumes/Data` on macOS, sample free space before and after each step, and find active writers before reclaiming. Use the installed `private-fleet-cleanup` skill for the reclaim order and protected state.
+- For recurring growth, match the writing job to its physical destination. Use `gwt root --explain` for shell placement. Check Git pack staging, repository-local PR worktrees, dependency installs and tool scratch separately. Stop root-dependent work on a failed or empty root. Separate observed bytes from verified recovery.
 
 ### Codebase discovery
 
@@ -190,6 +191,7 @@
 
 ### Maintenance
 
+- When reviewing worktrees older than 48 hours, compare the selected roots and Git registrations with `gwt finish-status --all --read-only --inventory-json`. Separate live checkouts from recorded lifecycle rows. Verify the actual consumer, its mode and last result before claiming automatic cleanup. Age, enrollment and an AgentRinse inventory alone grant no removal authority.
 - Worktree maintenance is a broad destructive mutation, never an automatic recovery step. Do not run `agent-worktree-maintain` because disk is low, the worktree count is high, state looks stale, or another cleanup command such as `gwt rm` just ran.
 - Before invoking worktree maintenance, resolve the exact host, canonical repository set, target worktree paths, owner session or PIDs, lock owner, and stop condition. A live maintainer/cleaner process or lock is contention: do not start a second process, kill it, or clear its lock; wait for the owner to finish unless the user gives current-turn permission naming that exact process or lock.
 - Run worktree maintenance only with current-turn user authorization naming the exact host, repository/worktree scope, and destructive mode. Restrict cleanup to paths owned by the current task or exact paths explicitly authorized; age, merged branches, missing panes, and low disk never prove ownership.
