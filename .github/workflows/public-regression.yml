@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/public-regression.yml"
+      - ".codex/AGENTS.md"
       - "install.sh"
       - ".local/state/tt/AGENTS.md"
       - ".exports"
@@ -33,6 +34,9 @@ on:
       - "functions/gwt/**"
       - "git-sparse/**"
       - "tests/gwt-storage-test.py"
+      - "tests/gwt-help-test.zsh"
+      - "tests/worktree-folder-test.py"
+      - "tests/worktree-maintenance-policy-test.py"
       - "tests/gwt-sparse-test.py"
       - "tests/gwt-finish-test.py"
       - "tests/gwt-finish-native-test.py"
@@ -81,6 +85,9 @@ jobs:
           bash tests/install-foundations-test.sh
           bash tests/install-tt-recovery-guidance-test.sh
           bash tests/agent-worktree-maintain-test.sh
+          python3 tests/worktree-maintenance-policy-test.py
+          zsh tests/gwt-help-test.zsh
+          python3 tests/worktree-folder-test.py -k test_root
           python3 tests/gwt-storage-test.py
           python3 tests/gwt-sparse-test.py
           python3 tests/gwt-finish-test.py

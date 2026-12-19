@@ -22,12 +22,15 @@ chmod +x "$maintainer"
 
 real_git="$(command -v git)"
 export TEST_REAL_GIT="$real_git"
+export TEST_GIT_PATH="$PATH"
 export TEST_GIT_LOG="$temporary/git.log"
 export TEST_MAINTAIN_LOG="$temporary/maintain.log"
 export TEST_TT_LOG="$temporary/tt.log"
 cat >"$fake_bin/git" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$TEST_GIT_LOG"
+# A Git shim may discover its backend on PATH. Keep it out of this recorder.
+export PATH="$TEST_GIT_PATH"
 exec "$TEST_REAL_GIT" "$@"
 EOF
 cat >"$fake_bin/tt" <<'EOF'
@@ -87,6 +90,7 @@ cases=(
   'help-long|help --help'
   'help-help|help help'
   'root|root --help'
+  'root-explain|root --explain --help'
   'clone|clone https://example.invalid/repo.git clone-dest --help'
   'ls|ls --help'
   'list-alias|list -h'
@@ -140,6 +144,7 @@ for test_case in "${cases[@]}"; do
   ' zsh "$gwt_source" "$repo" "$invocation" >"$output"
 
   grep -Fq 'Usage: gwt <command> [args]' "$output"
+  grep -Fq 'gwt root [--explain]' "$output"
   grep -Fq -- '--dependency-source <absolute-install-root>' "$output"
   grep -Fq -- 'gwt prune --orphan-locks [--apply]' "$output"
   grep -Fq -- '--acknowledge-repository-rename <old>=<new>' "$output"
