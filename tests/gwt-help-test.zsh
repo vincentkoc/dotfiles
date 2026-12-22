@@ -22,12 +22,15 @@ chmod +x "$maintainer"
 
 real_git="$(command -v git)"
 export TEST_REAL_GIT="$real_git"
+export TEST_GIT_PATH="$PATH"
 export TEST_GIT_LOG="$temporary/git.log"
 export TEST_MAINTAIN_LOG="$temporary/maintain.log"
 export TEST_TT_LOG="$temporary/tt.log"
 cat >"$fake_bin/git" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$TEST_GIT_LOG"
+# A Git shim may discover its backend on PATH. Keep it out of this recorder.
+export PATH="$TEST_GIT_PATH"
 exec "$TEST_REAL_GIT" "$@"
 EOF
 cat >"$fake_bin/tt" <<'EOF'
@@ -91,6 +94,7 @@ cases=(
   'ls|ls --help'
   'list-alias|list -h'
   'audit|audit --help'
+  'pack-audit|pack-audit --help'
   'clean|clean -h'
   'new|new help-branch --help'
   'add-alias|add help-branch -h'
@@ -141,6 +145,7 @@ for test_case in "${cases[@]}"; do
 
   grep -Fq 'Usage: gwt <command> [args]' "$output"
   grep -Fq -- '--dependency-source <absolute-install-root>' "$output"
+  grep -Fq 'gwt pack-audit [--pack <name>] [--json]' "$output"
   grep -Fq -- 'gwt prune --orphan-locks [--apply]' "$output"
   grep -Fq -- '--acknowledge-repository-rename <old>=<new>' "$output"
   grep -Fq -- '--preserve-ref refs/heads/<branch>' "$output"

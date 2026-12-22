@@ -126,12 +126,46 @@ def healthy_owner(repo, data):
     if partial.returncode not in (0, 1):
         raise ValueError("cannot inspect owner partial-clone configuration")
     if partial.stdout:
-        raise ValueError("owner has partial-clone configuration")
+        raise ValueError("owner has partial-clone configuration. Use a full owner for new work. "
+                         "Inspect the affected checkout with gwt pack-audit")
     if (repo / ".git/objects/info/alternates").exists():
         raise ValueError("owner borrows another object store")
     if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
         raise ValueError("external object alternates are not supported")
     return repo
+
+
+def pack_audit(args):
+    # The preferred owner can be a different clone. Diagnose the store that
+    # this checkout actually writes to, including a rejected partial clone.
+    root = direct(value(".", "rev-parse", "--show-toplevel"))
+    marker = root / ".git"
+    # Git resolves a symlinked marker in its absolute common-dir response.
+    # Verify the original marker before accepting that physical path.
+    if not inside(Path.cwd(), root) or marker.is_symlink() or marker.stat().st_uid != os.getuid():
+        raise ValueError("pack-audit requires a direct checkout with its own .git marker")
+    store = direct(value(".", "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if store.name != ".git" or not store.is_dir() or store.stat().st_uid != os.getuid():
+        raise ValueError("pack-audit requires a current-user checkout with a physical .git directory")
+    if common(store.parent) != store or direct(value(store.parent, "rev-parse", "--show-toplevel")) != store.parent:
+        raise ValueError("could not verify the checkout's common Git directory")
+    if root != store.parent:
+        admin = direct(value(".", "rev-parse", "--absolute-git-dir"))
+        if not marker.is_file() or admin.parent != store / "worktrees":
+            raise ValueError("pack-audit requires a registered linked checkout")
+        records = git(store.parent, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
+        if b"worktree " + os.fsencode(root) not in records:
+            raise ValueError("pack-audit cannot verify the linked checkout registration")
+    if args.pack is not None and not re.fullmatch(r"pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.pack", args.pack):
+        raise ValueError("--pack requires one literal pack-<hash>.pack basename")
+    argv = ["agentrinse", "git-inventory", "--repo", str(store.parent),
+            "--pack-headers", "--promisor-index", args.pack or "auto", "--redact"]
+    if args.json:
+        argv.append("--json")
+    try:
+        os.execvpe(argv[0], argv, ENV)
+    except FileNotFoundError as error:
+        raise ValueError("install AgentRinse with git-inventory --promisor-index support") from error
 
 
 def commit(repo, ref):
@@ -785,6 +819,9 @@ def main():
     owner.add_argument("--repo", default=".")
     owner.add_argument("--branch", default="")
     owner.add_argument("--start", default="")
+    audit = commands.add_parser("pack-audit", help="inspect the current Git store with AgentRinse", allow_abbrev=False)
+    audit.add_argument("--pack", help="marked pack basename to compare with the multi-pack index")
+    audit.add_argument("--json", action="store_true")
     snap = commands.add_parser("snapshot", help="create a local snapshot without source history")
     snap.add_argument("--source", default=".")
     snap.add_argument("--ref", default="HEAD")
@@ -815,7 +852,7 @@ def main():
                    "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
         if any(name in os.environ for name in routing):
             raise ValueError("unset repository-routing Git environment variables before using gwt-storage")
-        {"owner": select, "snapshot": snapshot, "cow": cow, "agent-checkout": checkout_files,
+        {"owner": select, "pack-audit": pack_audit, "snapshot": snapshot, "cow": cow, "agent-checkout": checkout_files,
          "checkout": checkout_files,
          "dependencies": dependencies}[args.command](args)
     except (ValueError, OSError, json.JSONDecodeError, subprocess.SubprocessError) as error:

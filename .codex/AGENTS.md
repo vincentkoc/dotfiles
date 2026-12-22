@@ -255,6 +255,7 @@
 ## Low Data Mode
 
 - Check `low-data status` before downloads, including Git history. On protected or unknown paths, avoid huge WAN clones, bulk history hydration and unnecessary fetches. Reuse local Git objects, caches and one shared artifact instead of downloading it repeatedly per worktree. Cached refs are not proof of the latest head. Task-required additive fetch/unshallow may proceed within existing authority with automatic maintenance/pruning off; it does not authorize GC, repacking, pruning or owner consolidation.
+- If repeated fetches grow a Git store, run `gwt pack-audit` in the affected checkout before fetching again. Report unmarked selections or missing evidence. Preserve packs, markers and indexes. Any repair needs separate review and verification against the same sample.
 - Normal commits, pushes, API requests, curl, package installs, and agent/model traffic are not banned by this policy. Do not pause sessions on its behalf.
 - `gh` and `ghx` also guard bulk repository, release, and artifact downloads before dispatch. Normal metadata, PR/issue, auth, and stdin-payload routes remain available. Reuse cached archives instead of downloading per worktree.
 - `low-data on` forces protection. `auto` respects macOS constrained/expensive paths and fails closed when native status is unavailable. `off` disables it.
