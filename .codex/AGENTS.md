@@ -193,7 +193,6 @@
 
 ### Maintenance
 
-- If repeated fetches grow a Git store, run `gwt pack-audit` in the affected checkout before fetching again. Report unmarked selections or missing evidence. Preserve packs, markers and indexes. Any repair needs separate review and verification against the same sample.
 - Worktree maintenance is a broad destructive mutation, never an automatic recovery step. Do not run `agent-worktree-maintain` because disk is low, the worktree count is high, state looks stale, or another cleanup command such as `gwt rm` just ran.
 - Before invoking worktree maintenance, resolve the exact host, canonical repository set, target worktree paths, owner session or PIDs, lock owner, and stop condition. A live maintainer/cleaner process or lock is contention: do not start a second process, kill it, or clear its lock; wait for the owner to finish unless the user gives current-turn permission naming that exact process or lock.
 - Run worktree maintenance only with current-turn user authorization naming the exact host, repository/worktree scope, and destructive mode. Restrict cleanup to paths owned by the current task or exact paths explicitly authorized; age, merged branches, missing panes, and low disk never prove ownership.
@@ -256,6 +255,7 @@
 ## Low Data Mode
 
 - Check `low-data status` before downloads, including Git history. On protected or unknown paths, avoid huge WAN clones, bulk history hydration and unnecessary fetches. Reuse local Git objects, caches and one shared artifact instead of downloading it repeatedly per worktree. Cached refs are not proof of the latest head. Task-required additive fetch/unshallow may proceed within existing authority with automatic maintenance/pruning off; it does not authorize GC, repacking, pruning or owner consolidation.
+- If repeated fetches grow a Git store, run `gwt pack-audit` in the affected checkout before fetching again. Report unmarked selections or missing evidence. Preserve packs, markers and indexes. Any repair needs separate review and verification against the same sample.
 - Normal commits, pushes, API requests, curl, package installs, and agent/model traffic are not banned by this policy. Do not pause sessions on its behalf.
 - `gh` and `ghx` also guard bulk repository, release, and artifact downloads before dispatch. Normal metadata, PR/issue, auth, and stdin-payload routes remain available. Reuse cached archives instead of downloading per worktree.
 - `low-data on` forces protection. `auto` respects macOS constrained/expensive paths and fails closed when native status is unavailable. `off` disables it.
