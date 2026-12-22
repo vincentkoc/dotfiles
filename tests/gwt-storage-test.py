@@ -76,6 +76,67 @@ class StorageTest(unittest.TestCase):
         self.configure({"github.com/example/project": str(target)})
         return target
 
+    def pack_audit_probe(self):
+        probe = self.root / "agentrinse"
+        probe.write_text(
+            '#!/bin/sh\n'
+            'test "$GIT_OPTIONAL_LOCKS:$GIT_NO_LAZY_FETCH" = 0:1 || exit 65\n'
+            'printf "%s\\n" "$@"\n'
+            'exit "$PROBE_RESULT"\n'
+        )
+        probe.chmod(0o755)
+        self.env.update(PATH=str(self.root) + os.pathsep + self.env["PATH"], PROBE_RESULT="0")
+
+    def test_pack_audit_follows_actual_partial_store_from_linked_checkout(self):
+        self.pack_audit_probe()
+        linked = self.root / "linked checkout"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(linked))
+        self.other_owner()
+        self.git(self.repo, "config", "remote.origin.promisor", "true")
+        before = self.git(self.repo, "worktree", "list", "--porcelain")
+        nested = linked / "nested"
+        nested.mkdir()
+        args = ["git-inventory", "--repo", str(self.repo), "--pack-headers", "--promisor-index"]
+        self.assertEqual(self.gwt("pack-audit", cwd=nested).stdout.splitlines(), args + ["auto", "--redact"])
+        for width in (40, 64):
+            name = "pack-" + "a" * width + ".pack"
+            result = self.gwt("pack-audit", "--json", "--pack", name, cwd=linked)
+            self.assertEqual(result.stdout.splitlines(), args + [name, "--redact", "--json"])
+        self.assertEqual(self.git(self.repo, "worktree", "list", "--porcelain"), before)
+
+    def test_pack_audit_refuses_redirects_and_propagates_failure(self):
+        self.pack_audit_probe()
+        for args in (["--pack", ""], ["--pack", "../pack-" + "a" * 40 + ".pack"],
+                     ["--apply"], ["--repo", str(self.repo)]):
+            self.assertEqual(self.gwt("pack-audit", *args, ok=False).stdout, "")
+        self.env["PROBE_RESULT"] = "23"
+        self.assertEqual(self.gwt("pack-audit", ok=False).returncode, 23)
+        self.env["GIT_OBJECT_DIRECTORY"] = str(self.root)
+        result = self.gwt("pack-audit", ok=False)
+        self.assertIn("repository-routing", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_pack_audit_hint_does_not_admit_partial_owners(self):
+        self.git(self.repo, "config", "remote.other.promisor", "true")
+        result = self.gwt("owner", ok=False)
+        self.assertIn("gwt pack-audit", result.stderr)
+
+    def test_pack_audit_refuses_indirect_or_unregistered_checkout(self):
+        self.pack_audit_probe()
+        alias = self.root / "alias"
+        alias.mkdir()
+        marker = alias / ".git"
+        marker.symlink_to(self.repo / ".git")
+        self.assertEqual(self.gwt("pack-audit", cwd=alias, ok=False).stdout, "")
+        marker.unlink()
+        linked = self.root / "linked"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(linked))
+        marker.write_bytes((linked / ".git").read_bytes())
+        self.assertEqual(self.gwt("pack-audit", cwd=alias, ok=False).stdout, "")
+        self.git(self.repo, "config", "core.worktree", str(alias))
+        self.assertEqual(self.gwt("pack-audit", cwd=self.repo, ok=False).stdout, "")
+        self.assertEqual(self.gwt("pack-audit", cwd=linked, ok=False).stdout, "")
+
     def test_routes_only_new_work(self):
         self.gwt("new", "existing", "HEAD", "--full")
         old = self.home / ".codex/worktrees/example-project/existing"

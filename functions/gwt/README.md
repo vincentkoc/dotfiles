@@ -31,6 +31,30 @@ Refreshes disable automatic maintenance, tags, pruning, and shared `FETCH_HEAD`
 writes. A failed refresh stops creation. Pass a verified local commit explicitly
 when working offline. Cached refs do not prove freshness.
 
+### Investigate a growing Git store
+
+If repeated fetches fill a disk, run `gwt pack-audit` in the affected checkout
+before fetching again. A linked checkout writes to its owner's shared
+`.git/objects/pack` directory, even if the working files live on another disk.
+The audit follows that directory. `gwt owner` may prefer a different clone for
+new work.
+
+Upgrade AgentRinse first. Check for `--promisor-index` in
+`agentrinse git-inventory --help` before rolling out this command.
+It reports temporary pack counts and compares one marked pack's object index
+with the multi-pack index. `--json` gives structured output. Both forms redact
+paths and identifiers. To compare the same known pack again, pass
+`--pack pack-<hash>.pack` using the original local basename. If needed, get
+that basename privately from `sample.id` in the owner's unredacted
+`agentrinse git-inventory --repo "$PWD" --promisor-index auto --json` result.
+
+If the index selects unmarked copies of objects also in the marked sample,
+investigate fetch-time repacking. A fresh index timestamp or a successful
+index write alone cannot confirm a repair. An unavailable sample leaves the
+question open. The audit does no fetch, repack, repair or deletion. Preserve
+pack files, indexes and sidecars. Review any repair separately and verify
+selection against the same sample afterwards.
+
 ## Account-specific worktree roots
 
 `DOTFILES_WORKTREES_ROOT` selects the parent for new shell-GWT worktrees;

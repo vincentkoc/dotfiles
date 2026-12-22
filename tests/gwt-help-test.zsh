@@ -22,12 +22,16 @@ chmod +x "$maintainer"
 
 real_git="$(command -v git)"
 export TEST_REAL_GIT="$real_git"
+export TEST_REAL_GIT_PATH="$PATH"
 export TEST_GIT_LOG="$temporary/git.log"
 export TEST_MAINTAIN_LOG="$temporary/maintain.log"
 export TEST_TT_LOG="$temporary/tt.log"
 cat >"$fake_bin/git" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$TEST_GIT_LOG"
+# The installed low-data wrapper discovers Git through PATH. Keep this
+# recording shim out of its backend search to avoid a recursive exec.
+export PATH="$TEST_REAL_GIT_PATH"
 exec "$TEST_REAL_GIT" "$@"
 EOF
 cat >"$fake_bin/tt" <<'EOF'
@@ -91,6 +95,7 @@ cases=(
   'ls|ls --help'
   'list-alias|list -h'
   'audit|audit --help'
+  'pack-audit|pack-audit --help'
   'clean|clean -h'
   'new|new help-branch --help'
   'add-alias|add help-branch -h'
