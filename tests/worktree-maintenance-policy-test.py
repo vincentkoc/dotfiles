@@ -41,6 +41,12 @@ for section, required_rules in (
         (
             "without asking or announcing",
             "one private directory in the task worktree",
+            "project's established remote-build routing",
+            "total peak additional bytes per actual output volume",
+            "Check each output volume",
+            'task-runtime admit --path "$out" --planned-bytes "$bytes"',
+            "Do not rely on the launch working directory or treat capacity admission as mount authorization",
+            "stop the new write without bypass or silent fallback",
             "Avoid `/tmp`",
             "`trap` or `finally`",
             "Do not redirect global `TMPDIR`",
