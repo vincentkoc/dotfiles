@@ -170,10 +170,21 @@ _gwt_worktree_source_checkout_risk() {
     printf '%s\n' "${(j: :)reasons}"
 }
 
+_gwt_creation_recovery() {
+    # Setup can fail after Git locks the checkout but before there is a ledger row.
+    # Recovery must verify both. A busy or unavailable ledger proves neither.
+    printf 'gwt: inspect the registration and run gwt finish-status --worktree %q --read-only\n' "$1" >&2
+    printf 'gwt: only for this failed creation with a matching lock and not-enrolled status, run gwt finish-abandon-creation --worktree %q --creation-token %q\n' "$1" "$2" >&2
+}
+
 _gwt_preserve_failed_worktree() {
     local worktree_path="$1"
-    echo "gwt: setup failed; preserved worktree and registration at $worktree_path" >&2
-    echo "gwt: inspect the path before retrying setup or explicitly removing it" >&2
+    printf 'gwt: setup failed; preserved worktree and registration at %s\n' "$worktree_path" >&2
+    if [[ -n "${2:-}" ]]; then
+        _gwt_creation_recovery "$worktree_path" "$2"
+    else
+        echo "gwt: inspect the path before retrying setup or explicitly removing it" >&2
+    fi
 }
 
 _gwt_sparse_profile_file() {
@@ -466,15 +477,36 @@ _gwt_sparse_register_shell_hook() {
 }
 
 _gwt_worktrees_root() {
-    local guard_path configured_root
-    guard_path=$(_gwt_tool_path worktree-storage-guard) || return 127
-    configured_root=$("$guard_path" --print-worktree-root) || return
+    local configured_root selected_root selected_by
+    if (( $# > 1 )) || { (( $# == 1 )) && [[ "$1" != --explain ]]; }; then
+        echo "Usage: gwt root [--explain]" >&2
+        return 1
+    fi
+    configured_root=$(_gwt_require_worktree_storage --print-worktree-root) || return
     # Older login shells exported the internal default as though it were an override.
     if [[ -n "${DOTFILES_WORKTREES_ROOT:-}" && "$DOTFILES_WORKTREES_ROOT" != "$HOME/.codex/worktrees" ]]; then
-        printf '%s\n' "$DOTFILES_WORKTREES_ROOT"
+        selected_root="$DOTFILES_WORKTREES_ROOT"
+        selected_by=DOTFILES_WORKTREES_ROOT
+    elif [[ -n "$configured_root" ]]; then
+        selected_root="$configured_root"
+        selected_by="storage guard"
     else
-        printf '%s\n' "${configured_root:-$HOME/.codex/worktrees}"
+        selected_root="$HOME/.codex/worktrees"
+        selected_by="built-in default"
     fi
+
+    if (( $# == 0 )); then
+        printf '%s\n' "$selected_root"
+        return
+    fi
+    printf 'New shell GWT worktrees  %s\nSelected by  %s\n' "$selected_root" "$selected_by"
+    if [[ -n "$configured_root" && "$selected_root" != "$configured_root" ]]; then
+        printf 'Overridden storage root  %s\n' "$configured_root"
+    fi
+    printf '%s\n' \
+        'Existing checkouts stay in place. Repository-native PR worktrees, dependency caches and tool scratch have separate placement.' \
+        'Finish enrollment and cleanup consumer not checked.' \
+        'For inventory, pass this path explicitly to agentrinse worktrees --root <path>.'
 }
 
 _gwt_codex_repo_worktree_root() {
@@ -487,7 +519,7 @@ _gwt_codex_repo_worktree_root() {
 
 _gwt_discover_worktree_paths() {
     local repo_root="${1:-}"
-    local worktree_path main_worktree
+    local registry record worktree_path main_worktree=""
 
     if [[ -z "$repo_root" ]]; then
         repo_root=$(_gwt_git_probe rev-parse --show-toplevel 2>/dev/null) || return 1
@@ -495,16 +527,24 @@ _gwt_discover_worktree_paths() {
         repo_root=$(_gwt_git_probe -C "$repo_root" rev-parse --show-toplevel 2>/dev/null) || return 1
     fi
 
-    main_worktree=$(_gwt_main_worktree_path -C "$repo_root" 2>/dev/null) || return 1
-    _gwt_git_probe -C "$repo_root" worktree list --porcelain 2>/dev/null \
-        | awk '/^worktree / {print substr($0, 10)}' \
-        | while IFS= read -r worktree_path; do
+    # A failed registry read can emit partial rows. Check its exit before
+    # presenting any paths, using the first record of the same read as main.
+    registry=$(_gwt_git_probe -C "$repo_root" worktree list --porcelain) || return
+    while IFS= read -r record; do
+        [[ "$record" == "worktree "* ]] || continue
+        worktree_path="${record#worktree }"
+        if [[ -z "$main_worktree" ]]; then
+            main_worktree="$worktree_path"
+            continue
+        fi
         [[ -n "$worktree_path" && -d "$worktree_path" ]] || continue
         [[ "$worktree_path" == "$main_worktree" ]] && continue
         printf '%s\n' "$worktree_path"
-    done
-
-    return 0
+    done <<< "$registry"
+    [[ -n "$main_worktree" ]] || {
+        echo "gwt: Git returned no main worktree" >&2
+        return 1
+    }
 }
 
 _gwt_common_dir() {
@@ -606,7 +646,7 @@ _gwt_require_worktree_storage() {
         echo "gwt: worktree-storage-guard not found" >&2
         return 127
     }
-    "$guard_path"
+    "$guard_path" "$@"
 }
 
 _gwt_finish_tool() {
@@ -797,7 +837,7 @@ _gwt_find_path() {
 _gwt_fzf_table() {
     local repo_root="${1:-}"
     local worktree_path branch epoch human source
-    local stat_line codex_repo_root
+    local stat_line codex_repo_root worktree_paths
     local table
 
     if [[ -z "$repo_root" ]]; then
@@ -805,7 +845,9 @@ _gwt_fzf_table() {
     else
         repo_root=$(_gwt_git_probe -C "$repo_root" rev-parse --show-toplevel 2>/dev/null) || return 1
     fi
-    codex_repo_root=$(_gwt_codex_repo_worktree_root "$repo_root" 2>/dev/null || true)
+    codex_repo_root=$(_gwt_codex_repo_worktree_root "$repo_root") || return
+    worktree_paths=$(_gwt_discover_worktree_paths "$repo_root") || return
+    [[ -n "$worktree_paths" ]] || return 0
 
     table=$(
     while IFS= read -r worktree_path; do
@@ -838,7 +880,7 @@ _gwt_fzf_table() {
             branch=$(_gwt_worktree_branch_label "$worktree_path")
         fi
         printf '%s\t%s\t%s\t%s\t%s\n' "$epoch" "$worktree_path" "$human" "$branch" "$source"
-    done < <(_gwt_discover_worktree_paths "$repo_root") | /usr/bin/sort -t$'\t' -k1,1nr
+    done <<< "$worktree_paths" | /usr/bin/sort -t$'\t' -k1,1nr
     ) || return 1
 
     [[ -z "$table" ]] || printf '%s\n' "$table"
@@ -1264,7 +1306,7 @@ Usage: gwt <command> [args]
 
 Commands:
   gwt clone <repo> [dest] [--checkout <profile>|--full] [--history full|blobless]
-  gwt new <branch> [start-point]   Create/add worktree under ~/.codex/worktrees
+  gwt new <branch> [start-point]   Create/add worktree under the selected GWT root
   gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]
   gwt new|add <branch> [start-point] --dependency-source <absolute-install-root>
   gwt new <branch> [start-point] --cow-from <immutable-seed>  Experimental APFS sharing
@@ -1352,7 +1394,7 @@ Commands:
   gwt sparse set <profile>          Apply a sparse profile to the current worktree
   gwt sparse add <path...>          Expand the current sparse checkout with extra paths
   gwt sparse full                   Disable sparse checkout for the current worktree
-  gwt root                          Print configured worktree root
+  gwt root [--explain]              Print the selected root or explain its scope
   gwt owner [--repo <path>]          Validate the preferred owner for new work
   gwt pack-audit [--pack <name>] [--json]
                                     Inspect the current Git store with AgentRinse (read-only)
@@ -1412,7 +1454,8 @@ gwt() {
             return $?
             ;;
         root)
-            _gwt_worktrees_root
+            _gwt_worktrees_root "$@"
+            return $?
             ;;
         recover-failed-creation|reconcile-orphan)
             _gwt_finish_tool "$subcommand" "$@"
@@ -1522,7 +1565,7 @@ gwt() {
     esac
 
     case "$subcommand" in
-        ""|help|-h|--help|root|clone)
+        clone)
             ;;
         finish|release|cancel|resume|finish-pin|finish-unpin)
             local lifecycle_command="${subcommand#finish-}"
@@ -1574,7 +1617,7 @@ gwt() {
                         ;;
                 esac
             done
-            list_table=$(_gwt_fzf_table "$repo_root") || return 1
+            list_table=$(_gwt_fzf_table "$repo_root") || return
             if [[ "$color_mode" == "raw" ]]; then
                 printf '%s\n' "$list_table"
             else
@@ -1601,7 +1644,7 @@ gwt() {
                     "$cleaner_path" --repo "$repo_root" "$@" || return 1
                 return 0
             fi
-            audit_table=$(_gwt_fzf_table "$repo_root" 2>/dev/null || true)
+            audit_table=$(_gwt_fzf_table "$repo_root") || return
             if [[ -n "$audit_table" ]]; then
                 worktree_count=$(printf '%s\n' "$audit_table" | awk 'NF {count++} END {print count+0}')
             else
@@ -1640,10 +1683,9 @@ gwt() {
             local use_sparse=false
             local share_files=false share_scope="${DOTFILES_GWT_COW:-}"
             local checkout_risk=""
-            local created_worktree=false
             local finish_managed=false
             local finish_token=""
-            local -a finish_add_args
+            local -a add_args
             local dependency_source="" binding_state="" expected_head=""
 
             _gwt_require_worktree_storage || return
@@ -1825,26 +1867,31 @@ gwt() {
                     echo "gwt: invalid lifecycle creation token" >&2
                     return 1
                 }
-                finish_add_args=(--lock --reason "gwt-finish.v2:$finish_token")
+                add_args=(--lock --reason "gwt-finish.v2:$finish_token")
+            fi
+            if [[ "$use_sparse" == true || "$share_files" == true ]]; then
+                add_args+=(--no-checkout)
             fi
             if _gwt_git_probe show-ref --verify --quiet "refs/heads/$branch"; then
                 expected_head=$(_gwt_git_probe rev-parse --verify "refs/heads/$branch") || return 1
-                if [[ "$use_sparse" == true || "$share_files" == true ]]; then
-                    ( [[ "$finish_managed" == true ]] && umask 077; git worktree add "${finish_add_args[@]}" --no-checkout "$worktree_path" "$branch" ) || return 1
-                else
-                    ( [[ "$finish_managed" == true ]] && umask 077; git worktree add "${finish_add_args[@]}" "$worktree_path" "$branch" ) || return 1
-                fi
+                add_args+=("$worktree_path" "$branch")
             else
                 local resolved_start_point
                 resolved_start_point=$(_gwt_resolve_start_point "$start_point") || return 1
                 expected_head=$(_gwt_git_probe rev-parse --verify "$resolved_start_point^{commit}") || return 1
-                if [[ "$use_sparse" == true || "$share_files" == true ]]; then
-                    ( [[ "$finish_managed" == true ]] && umask 077; git worktree add "${finish_add_args[@]}" --no-checkout -b "$branch" "$worktree_path" "$resolved_start_point" ) || return 1
-                else
-                    ( [[ "$finish_managed" == true ]] && umask 077; git worktree add "${finish_add_args[@]}" -b "$branch" "$worktree_path" "$resolved_start_point" ) || return 1
-                fi
+                add_args+=(-b "$branch" "$worktree_path" "$resolved_start_point")
             fi
-            created_worktree=true
+            (
+                if [[ "$finish_managed" == true ]]; then umask 077; fi
+                git worktree add "${add_args[@]}"
+            ) || {
+                # A failing post-checkout hook can leave the locked registration.
+                # A path left on disk alone cannot establish who owns it.
+                if [[ -n "$finish_token" && -e "$worktree_path" ]]; then
+                    _gwt_creation_recovery "$worktree_path" "$finish_token"
+                fi
+                return 1
+            }
 
             if [[ "$share_files" == true ]]; then
                 local -a share_args
@@ -1853,7 +1900,7 @@ gwt() {
                     local share_profile="${profile:-$(_gwt_sparse_default_profile "$repo_root")}"
                     local share_profile_file
                     share_profile_file=$(_gwt_sparse_profile_file "$repo_root" "$share_profile") || {
-                        _gwt_preserve_failed_worktree "$worktree_path"
+                        _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                         return 1
                     }
                     share_args+=(--profile-file "$share_profile_file")
@@ -1864,7 +1911,7 @@ gwt() {
                     fi
                     GWT_NEW_WORKTREE="$worktree_path" _gwt_storage "${share_args[@]}"
                 ) || {
-                    _gwt_preserve_failed_worktree "$worktree_path"
+                    _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                     return 1
                 }
             fi
@@ -1875,7 +1922,7 @@ gwt() {
                 fi
                 _gwt_sparse_apply_default_profile "$worktree_path" "$profile"
             ) || {
-                [[ "$created_worktree" == true ]] && _gwt_preserve_failed_worktree "$worktree_path"
+                _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                 return 1
             }
             if [[ "$use_sparse" == true || "$share_files" == true ]]; then
@@ -1885,18 +1932,19 @@ gwt() {
                     fi
                     git -C "$worktree_path" checkout -f >/dev/null 2>&1 || git -C "$worktree_path" read-tree -mu HEAD
                 ) || {
-                    [[ "$created_worktree" == true ]] && _gwt_preserve_failed_worktree "$worktree_path"
+                    _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                     return 1
                 }
             fi
             if [[ -n "$cow_source" ]]; then
                 GWT_NEW_WORKTREE="$worktree_path" _gwt_storage cow --source "$cow_source" --target "$worktree_path" || {
-                    echo "gwt: CoW failed; new checkout retained at $worktree_path" >&2
+                    echo "gwt: CoW failed" >&2
+                    _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                     return 1
                 }
             fi
             _gwt_bootstrap_worktree "$worktree_path" link "$dependency_source" "$binding_state" "$repo_root" "$branch" "$expected_head" || {
-                [[ "$created_worktree" == true ]] && _gwt_preserve_failed_worktree "$worktree_path"
+                _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                 return 1
             }
             if [[ "$finish_managed" == true ]]; then
@@ -1907,7 +1955,7 @@ gwt() {
                         echo "gwt: enrollment failed; creation lock released; unenrolled worktree retained at $worktree_path (ordinary gwt rm applies)" >&2
                     else
                         echo "gwt: enrollment failed; locked worktree retained at $worktree_path" >&2
-                        echo "gwt: retry: gwt finish-abandon-creation --worktree $worktree_path --creation-token $finish_token" >&2
+                        _gwt_creation_recovery "$worktree_path" "$finish_token"
                     fi
                     return 1
                 }
@@ -1916,16 +1964,18 @@ gwt() {
             _gwt_tmux_sync_context
             ;;
         cd)
-            local target="$1"
-            local selected target_path
+            local target="${1:-}"
+            local selected target_path picker_table
 
             if [[ -z "$target" ]]; then
                 if command -v fzf > /dev/null 2>&1; then
-                    selected=$(_gwt_fzf_table "$(_gwt_git_probe rev-parse --show-toplevel 2>/dev/null)" | fzf \
+                    picker_table=$(_gwt_fzf_table) || return
+                    [[ -n "$picker_table" ]] || return 1
+                    selected=$(fzf \
                         --delimiter=$'\t' \
                         --with-nth=2,3,4,5 \
                         --prompt='worktree> ' \
-                        --header=$'PATH\tLAST MOD\tBRANCH\tSOURCE')
+                        --header=$'PATH\tLAST MOD\tBRANCH\tSOURCE' <<< "$picker_table") || return 1
                     [[ -z "$selected" ]] && return 1
                     target=$(printf '%s\n' "$selected" | cut -f2)
                 else
