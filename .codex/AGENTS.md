@@ -142,6 +142,7 @@
 
 ## Git and GitHub
 
+- For ad-hoc Git object or revision inspection (`show`, `log`, `cat-file` and ancestry), use command-scoped `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` on verified Git 2.45+, even when low-data is off. Stop on missing evidence or an unsupported guard. Acquire needed commits only through the authorized owner's bounded negotiating ref fetch, preserving the clone filter. Do not retry missing commits through unguarded raw-SHA lookups or `--refetch`, change lazy-fetch settings globally or automatically unshallow. Needed blobs may be acquired separately through the owner.
 - Before contributing, read `CONTRIBUTING.md` and relevant issue/PR templates. Match repo style. If an issue is linked, use closing refs like `Fixes #123`.
 - Group one logical fix with its tests and documentation in a scoped commit.
 - Use semantic commit messages and PR titles like `fix(ci):` unless rules say otherwise.
