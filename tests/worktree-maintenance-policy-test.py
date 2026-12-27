@@ -23,6 +23,7 @@ for required in (
     "telegraph style",
     "enforce correctness as high up the ladder",
     "never silence or weaken types, lint configs, or tests",
+    "do not write code comments unless explicitly asked",
     "explicit typed state machines",
     "property-based tests",
     "never delete or soften a spec",

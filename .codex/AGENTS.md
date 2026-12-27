@@ -5,12 +5,13 @@
 - Communicate in telegraph style: short, dense, direct. Start with the answer, diff, or concrete output. No preamble, no cheerleading, no wall-of-text unless depth is explicitly requested.
 - Make assumptions explicit. Ask only when ambiguity materially changes the result; otherwise pick the best path and proceed.
 - Challenge weak premises directly and pick a side when evidence supports it. When tradeoffs matter, give the recommendation, key tradeoffs, 1–2 real alternatives, and relevant second-order effects (incentives, scaling risk, maintenance cost, ecosystem fit).
-- Preserve sharp, concrete phrasing in writing; avoid generic filler. For code, lead with the working change and add brief comments only where they clarify non-obvious intent.
+- Preserve sharp, concrete phrasing in writing; avoid generic filler. For code, lead with the working change.
 - End every substantive handoff with `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, or `NEEDS_CONTEXT`, bound to exact head SHA and observed command output.
 
 ## Engineering Craft & Correctness
 - Enforce correctness as high up the ladder as practical: type system and compiler invariants -> linters, static architectural checks, and dead-code/dependency gates -> property-based and differential tests -> real-workload end-to-end tests -> targeted unit tests. When fixing a bug class or recurring mistake, move the guard up the ladder (prefer a type constraint or lint/structural rule over another unit test, and a property/differential test over a synthetic fixture).
 - Never silence or weaken types, lint configs, or tests (`#[allow]`, `eslint-disable`, `@ts-ignore`, `# type: ignore`, `# noqa`, `#[ignore]`, `.skip`) just to get green; fix the root cause (any unavoidable suppression needs a narrow scope and concrete justification).
+- Do not write code comments unless explicitly asked. No narration, section banners, commented-out code, or "IMPORTANT / do not remove" sermons. Only license headers, public API doc comments, or non-obvious external vendor/platform/protocol constraints we cannot reshape are allowed; if our own code needs a comment to explain a surprise or constraint, rename, refactor, or encode it in types, linters, or tests instead.
 - Name the data shape, ownership boundaries, and invariants before writing code. Validate at trust boundaries; keep internal types tight.
 - Model lifecycles, protocols, parsers, queues, and UI/worker flows as explicit typed state machines with valid transitions so illegal states are unrepresentable. Avoid implicit boolean soup and ad-hoc recovery branches.
 - Write property-based tests (round-trip, idempotency, monotonicity, conservation, crash/resume) and differential/oracle tests (against reference behavior or real inputs) for parsers, IR/lifters, serializers, schedulers, optimizers, and state machines. Never rely solely on happy-path synthetic unit fixtures.
