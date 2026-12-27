@@ -80,6 +80,7 @@ esac
         self.assertFalse((self.home / ".config/tokscale").exists())
         report = self.cli(ROOT / "bin/dotfiles-audit", "--agent", "omp")
         self.assertIn("omp.default.approval=ready", report)
+        self.assertIn("omp.default.approvalMode=always-ask-cached", report)
         self.assertIn("omp.tokscale.filter=disabled", report)
         self.assertIn("omp.default.login=missing", report)
         self.assertEqual(report, self.cli(self.exes / "omp-audit"))

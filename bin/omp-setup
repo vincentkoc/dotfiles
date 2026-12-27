@@ -27,6 +27,7 @@ SHARED = HOME / "bin/tt-omp-session"
 EXTRA_SKILLS = ("operations-worktree", "codebase-memory-mcp", "codex-session-recovery",
                 "tmux-agent-lane-orchestrator")
 VERSION = "19.8.14"
+APPROVAL_MODES = ("always-ask-cached", "yolo")
 BINARIES = {
     ("Darwin", "arm64"): "47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d",
     ("Darwin", "x86_64"): "0c148e2de214f04cf3396e202ef3ba41c83b348796ce976ac96d07899d71c385",
@@ -208,7 +209,7 @@ def mapping(data):
         raise Refuse("unreadable or ambiguous YAML, requires Ruby with Psych") from None
 
 
-def merge(data, defaults):
+def merge(data, defaults, *, change_approval=False):
     # Preserve comments, ordering, unknown keys and explicit appearance choices.
     text = data.decode()
     expected = mapping(data)
@@ -228,6 +229,16 @@ def merge(data, defaults):
         for subkey, want in value.items():
             if subkey not in old:
                 missing[subkey] = want
+            elif change_approval and (key, subkey) == ("tools", "approvalMode") and old[subkey] != want:
+                # Change only this scalar. The final parse verifies the result against the expected mapping.
+                if old[subkey] not in APPROVAL_MODES:
+                    raise Refuse("review existing tools.approvalMode")
+                pattern = (r"""(["']?approvalMode["']?[ \t]*:[ \t]*["']?)"""
+                           + re.escape(old[subkey]) + r"""(?=["',} \t\r\n]|$)""")
+                text, count = re.subn(pattern, lambda m: m[1] + want, text)
+                if count != 1:
+                    raise Refuse("ambiguous tools.approvalMode")
+                old[subkey] = want
             elif key in ("tools", "mcp", "retry", "gc", "skills") and old[subkey] != want:
                 raise Refuse(f"conflicting policy for {key}.{subkey}")
         if missing:
@@ -243,7 +254,7 @@ def merge(data, defaults):
     return new
 
 
-def plan(overlay=None, extra_files=None):
+def plan(overlay=None, extra_files=None, *, approval_mode=None):
     installed = version()
     if any(os.environ.get(key) for key in ("PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR")):
         raise Refuse("custom OMP roots need separate review")
@@ -290,9 +301,14 @@ def plan(overlay=None, extra_files=None):
         # An OMP-only install can still identify external terminals.
         add(BRIDGE, helper, 0o700)
         add(LIB / "agent-attn-set", (ROOT / "bin/agent-attn-set").read_bytes(), 0o700)
-    policy = json.loads((BASE / "defaults.json").read_bytes())
-    policy = {key: policy[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
-    policy["skills"]["customDirectories"] = [str(SKILLS)]
+    settings = json.loads((BASE / "defaults.json").read_bytes())
+    settings["skills"]["customDirectories"] = [str(SKILLS)]
+    default_mode = settings["tools"]["approvalMode"]
+    selected = prior.get("approvalMode", default_mode) if approval_mode is None else approval_mode
+    if selected not in APPROVAL_MODES:
+        raise Refuse("unsupported tools.approvalMode")
+    settings["tools"]["approvalMode"] = selected
+    policy = {key: settings[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
     add(LIB / "policy.yml", json.dumps(policy, indent=2).encode() + b"\n")
     completion = native(["completions", "zsh"])
     if not completion.startswith(b"#compdef omp\n"):
@@ -325,16 +341,18 @@ def plan(overlay=None, extra_files=None):
     for conflict in ("config.yaml", "settings.json", "keybindings.yaml", "keybindings.json"):
         if current(agent / conflict):
             raise Refuse("resolve competing configuration " + label(agent / conflict))
-    settings = json.loads((BASE / "defaults.json").read_bytes())
-    settings["skills"]["customDirectories"] = [str(SKILLS)]
     config = agent / "config.yml"
-    add(config, merge((current(config) or (b"",))[0], settings), merged=True)
+    data = (current(config) or (b"",))[0]
+    add(config, merge(data, settings, change_approval=approval_mode is not None), merged=True)
     add(agent / "AGENTS.md", instructions)
     add(agent / "extensions/tt.ts", (BASE / "tt.ts").read_bytes())
 
     for path, (data, mode) in (extra_files or {}).items():
         add(path, data, mode)
-    receipt_data = json.dumps({"files": managed, "private": bool(overlay)}, sort_keys=True, indent=2).encode() + b"\n"
+    record = {"files": managed, "private": bool(overlay)}
+    if selected != default_mode:
+        record["approvalMode"] = selected
+    receipt_data = json.dumps(record, sort_keys=True, indent=2).encode() + b"\n"
     add(RECEIPT, receipt_data, merged=True)
     return installed, changes
 
@@ -370,7 +388,8 @@ def audit():
     except (Refuse, OSError, subprocess.SubprocessError):
         status("omp.binary", "missing")
     receipt = current(RECEIPT)
-    registered = json.loads(receipt[0]).get("files", {}) if receipt else {}
+    record = json.loads(receipt[0]) if receipt else {}
+    registered = record.get("files", {})
 
     def managed(path, mode=0o700):
         found = current(path)
@@ -393,7 +412,16 @@ def audit():
     saved = current(agent / "config.yml")
     status(prefix + "settings", "ready" if saved and saved[1] == 0o600 else "missing" if not saved else "drift")
     conf = mapping(saved[0]) if saved else {}
-    status(prefix + "approval", "ready" if conf.get("tools", {}).get("approvalMode") == "always-ask-cached" else "drift")
+    mode = record.get("approvalMode", "always-ask-cached")
+    policy = current(LIB / "policy.yml")
+    tools = conf.get("tools", {})
+    expected = json.loads(policy[0]).get("tools", {}) if policy else {}
+    ready = (mode in APPROVAL_MODES and tools.get("approvalMode") == expected.get("approvalMode") == mode
+             and tools.get("approval") == expected.get("approval")
+             and expected.get("approval", {}).get("mcp__codebase_memory_mcp_index_repository") == "deny")
+    status(prefix + "approval", "ready" if ready else "drift")
+    if ready:
+        print(prefix + "approvalMode=" + mode)
     retention = ("archive", "blobs", "stale", "compress", "strip", "autoCompress")
     status(prefix + "history", "ready" if all(conf.get("gc", {}).get(k) is False for k in retention) else "drift")
     fallback = ("modelFallback", "rateLimitWalksChain", "usageAwareFallback")

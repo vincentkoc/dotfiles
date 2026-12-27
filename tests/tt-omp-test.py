@@ -237,6 +237,10 @@ class SessionTests(unittest.TestCase):
         binary.parent.mkdir(parents=True)
         binary.write_text('''#!/bin/sh
 if [ "$1" = config ]; then /bin/cat "$HOME/merged.json"; exit; fi
+if [ "$OMP_PROFILE" != default ]; then
+    [ "$1" = --approval-mode ] && [ "$2" = always-ask-cached ] || exit 5
+    shift 2
+fi
 [ "$#" -eq 2 ] && [ "$1" = --resume ] && [ -n "$PI_CONFIG_FILES" ] || exit 2
 [ -z "$PI_PROFILE$PI_CODING_AGENT_DIR$EXAMPLE_API_KEY$FLEET_OP_TOKEN_TEST" ] || exit 3
 [ "$PLANNOTATOR_INBOX_TOOL" = 0 ] && [ "$PLANNOTATOR_SHARE" = disabled ] || exit 4
@@ -245,7 +249,8 @@ printf '%s\\n' "$OMP_PROFILE" "$2"
         binary.chmod(0o700)
         policy = self.home / ".local/lib/omp-dotfiles/policy.yml"
         policy.parent.mkdir(parents=True)
-        policy.write_text("{}")
+        policy.write_text(json.dumps({"tools": {"approvalMode": "always-ask-cached",
+                                                "approval": {"mcp__codebase_memory_mcp_index_repository": "deny"}}}))
         policy.chmod(0o600)
         process = binary.with_name("ps")
         process.write_text("#!/bin/sh\necho '4 ?? /sbin/fixture'\n")
@@ -272,11 +277,13 @@ printf '%s\\n' "$OMP_PROFILE" "$2"
         other = self.session(OTHER, "ultra2")
         self.bind(1, other, OTHER, "ultra2")
         self.assertEqual(self.run_resume(), ["ultra2", str(other)])
+        policy.write_text(policy.read_text().replace("always-ask-cached", "yolo"))
+        self.assertEqual(self.run_resume(), ["ultra2", str(other)])
         policy.chmod(0o644)
         self.assertEqual(self.run_resume(False), [])
 
     def test_project_grants_and_shell_rules_still_gate_native_resume(self):
-        self.native_fixture()
+        policy = self.native_fixture()
         project = Path(self.cwd) / ".omp"
         project.mkdir()
         (project / "settings.json").write_text("{}")
@@ -296,6 +303,19 @@ printf '%s\\n' "$OMP_PROFILE" "$2"
         rules[0]["approval"] = "deny"
         launch(True)
         settings["tools.approvalMode"]["value"] = "yolo"
+        launch(False)
+        policy.write_text(policy.read_text().replace("always-ask-cached", "yolo"))
+        launch(True)
+        grants["bash"] = "allow"
+        launch(False)
+        del grants["bash"]
+        rules[0]["approval"] = "allow"
+        launch(False)
+        rules.clear()
+        settings["tools.approvalMode"]["value"] = "always-ask-cached"
+        launch(False)
+        (project / "settings.json").unlink()
+        policy.write_text(policy.read_text().replace("yolo", "unknown"))
         launch(False)
 
     def test_preview_dry_run_and_omp_topology_gate(self):

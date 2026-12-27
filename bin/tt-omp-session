@@ -286,6 +286,11 @@ def resume_environment(profile):
 
 
 def check_project(binary, env):
+    # Match the effective project mode to the private restore policy.
+    tools = json.loads(Path(env["PI_CONFIG_FILES"]).read_bytes())["tools"]
+    mode = tools["approvalMode"]
+    require(mode in ("always-ask-cached", "yolo")
+            and tools["approval"]["mcp__codebase_memory_mcp_index_repository"] == "deny")
     # OMP merges per-tool grants and project shell rules even with the overlay.
     project = Path.cwd() / ".omp"
     if not any(os.path.lexists(project / name) for name in ("config.yml", "config.yaml", "settings.json")):
@@ -295,7 +300,7 @@ def check_project(binary, env):
     merged = json.loads(config)
     grants = merged["tools.approval"]["value"]
     rules = merged["bash.patterns"]["value"]
-    require(merged["tools.approvalMode"]["value"] == "always-ask-cached"
+    require(merged["tools.approvalMode"]["value"] == mode
             and isinstance(grants, dict)
             and grants.get("mcp__codebase_memory_mcp_index_repository") == "deny"
             and all(value in ("deny", "prompt") for value in grants.values())
@@ -317,7 +322,8 @@ def resume(args):
     no_other_owner(sid)
     # A slow project check must not give a replaced journal a chance to launch.
     parse(command_args, os.getcwd(), sid)
-    os.execve(binary, ["omp", "--resume", args[-1]], env)
+    approval = [] if profile == "default" else ["--approval-mode", "always-ask-cached"]
+    os.execve(binary, ["omp", *approval, "--resume", args[-1]], env)
 
 
 def main():

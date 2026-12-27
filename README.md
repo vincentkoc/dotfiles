@@ -109,6 +109,10 @@ no default shortcut. The status line shows the profile, provider, repo,
 usage and context. Native `omp` honors project settings, so review them before
 launching. During recovery, `tt` applies the managed policy and checks for
 unexpected tool grants and shell rules before resuming the journal.
+Fresh installs use `always-ask-cached`. The default profile and its `tt` restores
+retain a previously selected approval mode on refresh. Check
+`omp.default.approvalMode` in `omp-audit`. Older named profiles keep cached
+approvals during recovery.
 Operational skills are manual. MCP discovery stays restricted. Run
 `omp-audit` or `bin/dotfiles-audit --agent omp` for a redacted readiness report.
 An installed database does not prove a working login. See
