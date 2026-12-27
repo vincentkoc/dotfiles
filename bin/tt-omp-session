@@ -201,7 +201,7 @@ def replace(path, value):
             tmp.unlink(missing_ok=True)
 
 
-def attention(target, activity, profile, pid):
+def attention(target, activity, pid):
     if not target:
         return
     pane = target["pane"]
@@ -213,7 +213,7 @@ def attention(target, activity, profile, pid):
         actions = [f"set-option -pqu -t {pane} @tt_omp_{key}" for key in ("pid", "profile", "state")]
     else:
         actions = [f"set-option -pt {pane} @tt_omp_{key} {value}"
-                   for key, value in (("pid", pid), ("profile", profile), ("state", activity))]
+                   for key, value in (("pid", pid), ("state", activity))]
     capture([*tmux, "if-shell", "-F", "-t", pane, guard, " ; ".join(actions)])
     helper = HELPER.with_name("agent-attn-set")
     if helper.is_file():
@@ -239,7 +239,7 @@ def bind(event):
     target = terminal(owner)
     activity = event["activity"]
     if activity == "clear":
-        attention(target, activity, "", owner["pid"])
+        attention(target, activity, owner["pid"])
         return
     require(activity in ACTIVITY and event["profile"] in ROOTS)
     record = {key: event[key] for key in ("id", "path", "cwd", "profile", "activity")}
@@ -251,7 +251,7 @@ def bind(event):
         # Keep the activity indicator but make the session non-resumable.
         record.update(id="", path="", cwd="")
     replace(path, record)
-    attention(target, activity, record["profile"], owner["pid"])
+    attention(target, activity, owner["pid"])
 
 
 def no_other_owner(sid):
@@ -271,15 +271,53 @@ def no_other_owner(sid):
                     record["profile"], record["path"], record["id"], record["cwd"]))
 
 
+def resume_environment(profile):
+    # Keep recovery independent of inherited provider keys and shell overrides.
+    policy = HOME / ".local/lib/omp-dotfiles/policy.yml"
+    info = policy.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and not info.st_mode & 0o077 and policy.resolve() == policy and os.pathsep not in str(policy))
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("OMP_", "PI_", "FLEET_OP_TOKEN_", "OP_"))
+           and not k.endswith(("_API_KEY", "_OAUTH_TOKEN"))}
+    env.update(OMP_PROFILE=profile, PI_CONFIG_FILES=str(policy),
+               PLANNOTATOR_INBOX_TOOL="0", PLANNOTATOR_SHARE="disabled")
+    return env
+
+
+def check_project(binary, env):
+    # OMP merges per-tool grants and project shell rules even with the overlay.
+    project = Path.cwd() / ".omp"
+    if not any(os.path.lexists(project / name) for name in ("config.yml", "config.yaml", "settings.json")):
+        return
+    config = subprocess.check_output([binary, "config", "list", "--json"], env=env,
+                                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    merged = json.loads(config)
+    grants = merged["tools.approval"]["value"]
+    rules = merged["bash.patterns"]["value"]
+    require(merged["tools.approvalMode"]["value"] == "always-ask-cached"
+            and isinstance(grants, dict)
+            and grants.get("mcp__codebase_memory_mcp_index_repository") == "deny"
+            and all(value in ("deny", "prompt") for value in grants.values())
+            and isinstance(rules, list)
+            and all(isinstance(rule, dict) and rule.get("approval") in ("deny", "prompt") for rule in rules))
+
+
 def resume(args):
-    _, sid = parse(["tt-omp-session", *args], os.getcwd())
-    no_other_owner(sid)
-    # Reapply the managed launch policy, including its higher-precedence overlay.
-    launcher = HOME / ".local/bin" / ("omp2" if args[4:6] == ["--profile", "ultra2"] else "omp1")
-    st = launcher.lstat()
+    command_args = ["tt-omp-session", *args]
+    _, sid = parse(command_args, os.getcwd())
+    # Only previously validated exact records can select a non-default profile.
+    profile = command_args[6] if len(command_args) == 9 else "default"
+    binary = HOME / ".local/bin/omp"
+    st = binary.lstat()
     require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
-            and launcher.resolve() == launcher)
-    os.execv(launcher, [str(launcher), "--resume", args[-1]])
+            and binary.resolve() == binary and os.access(binary, os.X_OK))
+    env = resume_environment(profile)
+    check_project(binary, env)
+    no_other_owner(sid)
+    # A slow project check must not give a replaced journal a chance to launch.
+    parse(command_args, os.getcwd(), sid)
+    os.execve(binary, ["omp", "--resume", args[-1]], env)
 
 
 def main():

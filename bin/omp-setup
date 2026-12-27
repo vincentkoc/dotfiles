@@ -21,7 +21,9 @@ BASE = ROOT / "omp"
 LIB = HOME / ".local/lib/omp-dotfiles"
 RECEIPT = LIB / "managed.json"
 SKILLS = HOME / ".local/share/omp-dotfiles/skills"
-PROFILES = {"default": HOME / ".omp/agent", "ultra2": HOME / ".omp/profiles/ultra2/agent"}
+AGENT = HOME / ".omp/agent"
+BRIDGE = LIB / "tt-omp-session"
+SHARED = HOME / "bin/tt-omp-session"
 EXTRA_SKILLS = ("operations-worktree", "codebase-memory-mcp", "codex-session-recovery",
                 "tmux-agent-lane-orchestrator")
 VERSION = "19.8.14"
@@ -62,6 +64,10 @@ def current(path):
     if not path.exists() and not path.is_symlink():
         return None
     info = path.lstat()
+    if path == BRIDGE and stat.S_ISLNK(info.st_mode):
+        if info.st_uid != os.getuid() or info.st_nlink != 1 or os.readlink(path) != str(SHARED):
+            raise Refuse("unmanaged tt helper link")
+        return str(SHARED).encode(), 0
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
             or info.st_mode & 0o022 or info.st_size > 2 * 1024 * 1024):
         raise Refuse("unsafe file " + label(path))
@@ -84,6 +90,18 @@ def put(path, before, after):
         path.unlink()
         return
     data, mode = after
+    if path == BRIDGE and mode == 0:
+        # Existing interactive extensions must always have a working hook.
+        with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+            link = Path(stage) / path.name
+            link.symlink_to(data.decode())
+            if current(path) != before:
+                raise Refuse("tt helper changed during setup")
+            if before is None:
+                os.link(link, path, follow_symlinks=False)
+            else:
+                os.replace(link, path)
+        return
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         tmp = Path(handle.name)
         try:
@@ -257,21 +275,30 @@ def plan(overlay=None, extra_files=None):
             raise Refuse("expected a reviewed instruction file")
         instructions += b"\n" + overlay.read_bytes()
     add(HOME / ".local/bin/omp-audit", Path(__file__).read_bytes(), 0o700)
-    add(HOME / ".local/bin/tt-omp", (ROOT / "bin/tt-omp").read_bytes(), 0o700)
-    for key in ("tt-omp-session", "agent-attn-set", "tt", "tt-codex-snapshot-writer"):
-        add(LIB / key, (ROOT / "bin" / key).read_bytes(), 0o700)
+    # The native tt writer and every running extension share the same helper.
+    helper = (ROOT / "bin/tt-omp-session").read_bytes()
+    if os.path.lexists(SHARED):
+        target = SHARED.resolve(strict=True)
+        if (SHARED.is_symlink() or not target.is_relative_to(HOME)
+                or not os.access(target, os.X_OK) or current(target)[0] != helper):
+            raise Refuse("install the matching tt helper under ~/bin first")
+        managed[label(SHARED)] = digest(helper)
+        add(BRIDGE, str(SHARED).encode(), 0)
+    else:
+        if BRIDGE.is_symlink():
+            raise Refuse("missing shared tt helper")
+        # An OMP-only install can still identify external terminals.
+        add(BRIDGE, helper, 0o700)
+        add(LIB / "agent-attn-set", (ROOT / "bin/agent-attn-set").read_bytes(), 0o700)
     policy = json.loads((BASE / "defaults.json").read_bytes())
     policy = {key: policy[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
     policy["skills"]["customDirectories"] = [str(SKILLS)]
     add(LIB / "policy.yml", json.dumps(policy, indent=2).encode() + b"\n")
-    for name in ("omp1", "omp2"):
-        add(HOME / ".local/bin" / name, (BASE / "omp-profile").read_bytes(), 0o700)
     completion = native(["completions", "zsh"])
     if not completion.startswith(b"#compdef omp\n"):
         raise Refuse("unexpected native completion output")
-    add(HOME / ".oh-my-zsh/custom/completions/_omp",
-        completion.replace(b"#compdef omp\n", b"#compdef omp omp1 omp2\n", 1))
-    bindings = PROFILES["default"] / "keybindings.yml"
+    add(HOME / ".oh-my-zsh/custom/completions/_omp", completion)
+    bindings = AGENT / "keybindings.yml"
     add(bindings, merge((current(bindings) or (b"",))[0], mapping((BASE / "keybindings.yml").read_bytes())),
         merged=True)
     # Native discovery expects a directory of skills. Point only to the
@@ -294,19 +321,16 @@ def plan(overlay=None, extra_files=None):
         if not path.is_symlink():
             changes[path] = (None, (str(source).encode(), 0))
 
-    for profile, agent in PROFILES.items():
-        for conflict in ("config.yaml", "settings.json", "keybindings.yaml", "keybindings.json"):
-            if current(agent / conflict):
-                raise Refuse("resolve competing configuration " + label(agent / conflict))
-        settings = json.loads((BASE / "defaults.json").read_bytes())
-        if profile == "ultra2":
-            settings["tui"]["titlePrefix"] = "O2 "
-        settings["skills"]["customDirectories"] = [str(SKILLS)]
-        config = agent / "config.yml"
-        add(config, merge((current(config) or (b"",))[0], settings), merged=True)
-        add(agent / "AGENTS.md", instructions)
-        extension = (BASE / "tt.ts").read_text().replace("__OMP_PROFILE__", profile)
-        add(agent / "extensions/tt.ts", extension.encode())
+    agent = AGENT
+    for conflict in ("config.yaml", "settings.json", "keybindings.yaml", "keybindings.json"):
+        if current(agent / conflict):
+            raise Refuse("resolve competing configuration " + label(agent / conflict))
+    settings = json.loads((BASE / "defaults.json").read_bytes())
+    settings["skills"]["customDirectories"] = [str(SKILLS)]
+    config = agent / "config.yml"
+    add(config, merge((current(config) or (b"",))[0], settings), merged=True)
+    add(agent / "AGENTS.md", instructions)
+    add(agent / "extensions/tt.ts", (BASE / "tt.ts").read_bytes())
 
     for path, (data, mode) in (extra_files or {}).items():
         add(path, data, mode)
@@ -354,57 +378,62 @@ def audit():
             return "missing"
         return "ready" if found[1] == mode and registered.get(label(path)) == digest(found[0]) else "drift"
 
-    for name in ("omp1", "omp2", "omp-audit"):
-        status("omp.launcher." + name, managed(HOME / ".local/bin" / name))
+    status("omp.launcher.omp-audit", managed(HOME / ".local/bin/omp-audit"))
     status("omp.policy", managed(LIB / "policy.yml", 0o600))
     for name in ("omp-api", "omp-usage", "omp-backup"):
         key = "omp." + name[4:] + ".helper"
         status(key, managed(HOME / ".local/bin" / name), "~/.local/bin/" + name in registered)
-    binding = current(PROFILES["default"] / "keybindings.yml")
+    binding = current(AGENT / "keybindings.yml")
     keys = mapping(binding[0]) if binding else {}
     status("omp.keybindings", "ready" if keys.get("app.session.delete") == [] and
            "F6" in keys.get("app.model.selectTemporary", []) and "F7" in keys.get("app.plan.toggle", [])
            else "custom" if binding else "missing", False)
-    for profile, agent in PROFILES.items():
-        prefix = "omp." + profile + "."
-        saved = current(agent / "config.yml")
-        status(prefix + "settings", "ready" if saved and saved[1] == 0o600 else "missing" if not saved else "drift")
-        conf = mapping(saved[0]) if saved else {}
-        status(prefix + "approval", "ready" if conf.get("tools", {}).get("approvalMode") == "always-ask-cached" else "drift")
-        retention = ("archive", "blobs", "stale", "compress", "strip", "autoCompress")
-        status(prefix + "history", "ready" if all(conf.get("gc", {}).get(k) is False for k in retention) else "drift")
-        fallback = ("modelFallback", "rateLimitWalksChain", "usageAwareFallback")
-        status(prefix + "fallback", "ready" if all(conf.get("retry", {}).get(k) is False for k in fallback) else "drift")
-        status(prefix + "provider", "ready" if conf.get("modelRoles", {}).get("default", "").startswith("google-ai-ultra/") else "unverified", False)
-        status(prefix + "login", "unverified" if (agent / "agent.db").is_file() else "missing", False)
-        for name in ("AGENTS.md", "extensions/tt.ts"):
-            status(prefix + name, managed(agent / name, 0o600))
-        for name in EXTRA_SKILLS:
-            present = (HOME / ".agents/skills" / name / "SKILL.md").is_file() or any(
-                Path(p) == SKILLS and (SKILLS / name / "SKILL.md").is_file()
-                for p in conf.get("skills", {}).get("customDirectories", []))
-            status(prefix + "skill." + name, "ready" if present else "missing", False)
-        locked = (conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"]
-                  and conf.get("mcp", {}).get("enableProjectConfig") is False)
-        status(prefix + "mcp", "disabled" if locked else "unverified", False)
-        if not locked:
-            failures.append(prefix + "mcp")
-        for name in ("tokenjuice", "@plannotator/pi-extension", "@mcuste/pi-diagram"):
-            status(prefix + name, "present" if (agent.parent / "plugins/node_modules" / name / "package.json").is_file() else "missing", False)
-    manual = [HOME / ".local/bin/tt-omp", LIB / "tt", LIB / "tt-omp-session", LIB / "tt-codex-snapshot-writer"]
-    manual_checks = [managed(path) for path in manual]
-    status("omp.tt.manual", next((s for s in manual_checks if s != "ready"), "ready"))
+    agent = AGENT
+    prefix = "omp.default."
+    saved = current(agent / "config.yml")
+    status(prefix + "settings", "ready" if saved and saved[1] == 0o600 else "missing" if not saved else "drift")
+    conf = mapping(saved[0]) if saved else {}
+    status(prefix + "approval", "ready" if conf.get("tools", {}).get("approvalMode") == "always-ask-cached" else "drift")
+    retention = ("archive", "blobs", "stale", "compress", "strip", "autoCompress")
+    status(prefix + "history", "ready" if all(conf.get("gc", {}).get(k) is False for k in retention) else "drift")
+    fallback = ("modelFallback", "rateLimitWalksChain", "usageAwareFallback")
+    status(prefix + "fallback", "ready" if all(conf.get("retry", {}).get(k) is False for k in fallback) else "drift")
+    status(prefix + "provider", "ready" if conf.get("modelRoles", {}).get("default", "").startswith("google-ai-ultra/") else "unverified", False)
+    status(prefix + "login", "unverified" if (agent / "agent.db").is_file() else "missing", False)
+    for name in ("AGENTS.md", "extensions/tt.ts"):
+        status(prefix + name, managed(agent / name, 0o600))
+    for name in EXTRA_SKILLS:
+        present = (HOME / ".agents/skills" / name / "SKILL.md").is_file() or any(
+            Path(p) == SKILLS and (SKILLS / name / "SKILL.md").is_file()
+            for p in conf.get("skills", {}).get("customDirectories", []))
+        status(prefix + "skill." + name, "ready" if present else "missing", False)
+    locked = (conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"]
+              and conf.get("mcp", {}).get("enableProjectConfig") is False)
+    status(prefix + "mcp", "disabled" if locked else "unverified", False)
+    if not locked:
+        failures.append(prefix + "mcp")
+    for name in ("tokenjuice", "@plannotator/pi-extension", "@mcuste/pi-diagram"):
+        status(prefix + name, "present" if (agent.parent / "plugins/node_modules" / name / "package.json").is_file() else "missing", False)
+    bridge = managed(BRIDGE, 0 if BRIDGE.is_symlink() else 0o700)
+    if bridge == "ready" and not os.access(BRIDGE, os.X_OK):
+        bridge = "missing"
+    if bridge == "ready" and BRIDGE.is_symlink():
+        target = SHARED.resolve(strict=True)
+        if (SHARED.is_symlink() or not target.is_relative_to(HOME)
+                or digest(current(target)[0]) != registered.get(label(SHARED))):
+            bridge = "drift"
+    status("omp.tt.hook", bridge)
     tt = shutil.which("tt")
     writer = Path(tt).resolve().with_name("tt-codex-snapshot-writer") if tt else None
-    status("omp.tt", "ready" if writer and writer.is_file() and b"def omp_sample(" in writer.read_bytes()
-           and writer.with_name("tt-omp-session").is_file() else "unverified", False)
+    sibling = writer.with_name("tt-omp-session") if writer else None
+    integrated = (writer and os.access(writer, os.X_OK) and b"def omp_sample(" in writer.read_bytes()
+                  and sibling.is_file() and bridge == "ready" and sibling.samefile(BRIDGE))
+    status("omp.tt", "ready" if integrated else "unverified", False)
     def config(path):
         saved = current(HOME / path)
         return json.loads(saved[0]) if saved else {}
     tokens = config(".config/tokscale/settings.json")
     status("omp.tokscale.filter", "ready" if "omp" in tokens.get("autosubmit", {}).get("clients", []) else "disabled", False)
-    roots = tokens.get("scanner", {}).get("extraScanPaths", {}).get("omp", [])
-    status("omp.tokscale.ultra2", "ready" if str(PROFILES["ultra2"] / "sessions") in roots else "missing", False)
     bar = config(".codexbar/config.json")
     status("omp.codexbar.pi", "ready" if any(item.get("id") == "pi" and item.get("enabled") is True
            for item in bar.get("providers", [])) else "disabled", False)

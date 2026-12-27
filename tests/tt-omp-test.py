@@ -5,7 +5,6 @@ from collections import defaultdict
 import importlib.machinery
 import importlib.util
 import json
-import shutil
 import os
 from pathlib import Path
 import shlex
@@ -233,41 +232,71 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(writer.SnapshotError):
             writer.verify_omp_launch(command, self.cwd, "%1", SERVER)
 
-    def test_manual_sidecar_does_not_need_live_tt_or_old_path(self):
+    def native_fixture(self):
+        binary = self.home / ".local/bin/omp"
+        binary.parent.mkdir(parents=True)
+        binary.write_text('''#!/bin/sh
+if [ "$1" = config ]; then /bin/cat "$HOME/merged.json"; exit; fi
+[ "$#" -eq 2 ] && [ "$1" = --resume ] && [ -n "$PI_CONFIG_FILES" ] || exit 2
+[ -z "$PI_PROFILE$PI_CODING_AGENT_DIR$EXAMPLE_API_KEY$FLEET_OP_TOKEN_TEST" ] || exit 3
+[ "$PLANNOTATOR_INBOX_TOOL" = 0 ] && [ "$PLANNOTATOR_SHARE" = disabled ] || exit 4
+printf '%s\\n' "$OMP_PROFILE" "$2"
+''')
+        binary.chmod(0o700)
+        policy = self.home / ".local/lib/omp-dotfiles/policy.yml"
+        policy.parent.mkdir(parents=True)
+        policy.write_text("{}")
+        policy.chmod(0o600)
+        process = binary.with_name("ps")
+        process.write_text("#!/bin/sh\necho '4 ?? /sbin/fixture'\n")
+        process.chmod(0o700)
+        binary.with_name("python3").symlink_to(sys.executable)
+        self.env.update(PATH=str(binary.parent), OMP_PROFILE="wrong", PI_PROFILE="wrong",
+                        PI_CODING_AGENT_DIR="wrong", EXAMPLE_API_KEY="dummy", FLEET_OP_TOKEN_TEST="dummy")
+        return policy
+
+    def run_resume(self, ok=True):
         row, = self.capture()
-        command = writer.omp_resume(row[7], self.cwd, SID)[0]
+        command = writer.omp_resume(row[7], self.cwd, row[5])[0]
         shell = writer.recovery_shell_command(command)[-1]
-        self.assertEqual(shlex.split(shell)[0], str(BIN / "tt-omp-session"))
-        home = self.home
-        lib = home / ".local/lib/omp-dotfiles"
-        lib.mkdir(parents=True)
-        for name in ("tt", "tt-codex-snapshot-writer", "tt-omp-session"):
-            shutil.copy2(BIN / name, lib / name)
-        shared = self.state.parent / "codex-cockpit.tsv"
-        shared.write_text("keep shared state")
-        source = self.state.parent / "history/omp-cockpit/test.tsv"
-        source.parent.mkdir(parents=True)
-        source.write_text(self.document(row))
-        def run(*args, ok=True):
-            result = subprocess.run([BIN / "tt-omp", *args], env=self.env,
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode == 0, ok, result.stderr)
-            return result.stdout
-        self.assertEqual(run("history").strip(), str(source))
-        self.assertIn("omp --resume", run("preview", source))
-        preview = run("restore", row[0], source)
-        self.assertIn(SID, preview)
-        self.assertIn("reviewed-sha256=", preview)
-        run("restore", "fixture:1.2", source, ok=False)
-        run("restore", row[0], shared, ok=False)
-        run("restore", row[0], source, "--execute", "stale", ok=False)
-        self.assertEqual(source.read_text(), self.document(row))
-        self.assertEqual(shared.read_text(), "keep shared state")
-        fake = lib / "tt-codex-snapshot-writer"
-        fake.write_text('#!/bin/sh\n[ "$TT_SNAPSHOT_HISTORY_MAX" = "-1" ] && echo "captured" > "$1"\n')
-        self.assertEqual(run("save").strip(), str(self.state.parent / "omp-cockpit.tsv"))
-        self.assertEqual((self.state.parent / "omp-cockpit.tsv").read_text(), "captured\n")
-        self.assertEqual(shared.read_text(), "keep shared state")
+        # Execute only the guarded command, never the trailing login shell.
+        argv = shlex.split(shell.rsplit("; exec ", 1)[0])
+        self.assertEqual(argv[0], str(BIN / "tt-omp-session"))
+        result = subprocess.run(argv, cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result.stdout.splitlines()
+
+    def test_exact_resume_starts_native_omp_without_aliases(self):
+        policy = self.native_fixture()
+        self.assertEqual(self.run_resume(), ["default", str(self.file)])
+        other = self.session(OTHER, "ultra2")
+        self.bind(1, other, OTHER, "ultra2")
+        self.assertEqual(self.run_resume(), ["ultra2", str(other)])
+        policy.chmod(0o644)
+        self.assertEqual(self.run_resume(False), [])
+
+    def test_project_grants_and_shell_rules_still_gate_native_resume(self):
+        self.native_fixture()
+        project = Path(self.cwd) / ".omp"
+        project.mkdir()
+        (project / "settings.json").write_text("{}")
+        grants = {"mcp__codebase_memory_mcp_index_repository": "deny"}
+        rules = []
+        settings = {"tools.approval": {"value": grants}, "bash.patterns": {"value": rules},
+                    "tools.approvalMode": {"value": "always-ask-cached"}}
+        def launch(good):
+            (self.home / "merged.json").write_text(json.dumps(settings))
+            self.assertEqual(self.run_resume(good), ["default", str(self.file)] if good else [])
+        launch(True)
+        grants["bash"] = "allow"
+        launch(False)
+        grants["bash"] = "prompt"
+        rules.append({"approval": "allow", "match": "*"})
+        launch(False)
+        rules[0]["approval"] = "deny"
+        launch(True)
+        settings["tools.approvalMode"]["value"] = "yolo"
+        launch(False)
 
     def test_preview_dry_run_and_omp_topology_gate(self):
         row, = self.capture()

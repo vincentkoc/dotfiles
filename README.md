@@ -106,11 +106,9 @@ The installer leaves authentication, keys and history in place.
 
 F6 picks a temporary model, F7 toggles plan mode and session deletion has
 no default shortcut. The status line shows the profile, provider, repo,
-usage and context. Plain `omp` keeps native project precedence. The optional
-managed launchers `omp1` (default) and `omp2` (`ultra2`) apply policy over
-project settings at startup and reject conflicting flags and merged
-auto-approval rules. Use a second profile only for separate settings,
-logins and journals. Review interactive settings edits as well.
+usage and context. Native `omp` honors project settings, so review them before
+launching. During recovery, `tt` applies the managed policy and checks for
+unexpected tool grants and shell rules before resuming the journal.
 Operational skills are manual. MCP discovery stays restricted. Run
 `omp-audit` or `bin/dotfiles-audit --agent omp` for a redacted readiness report.
 An installed database does not prove a working login. See
@@ -442,7 +440,7 @@ Start `omp` in tmux and use `tt` as usual. The hook at
 `~/.omp/agent/extensions/tt.ts` records the interactive parent, start time,
 foreground terminal and tmux socket/pane. Use `tt title` for the task and
 `tt sync` after changing worktrees. The activity indicator respects pane
-markers. `OM` and `O2` identify profiles, so either account can show `OM`.
+markers. `OM` identifies OMP regardless of the selected account.
 
 The normal autosave and `tt codex-snapshot` include OMP when the integrated
 `tt`, `tt-codex-snapshot-writer` and `tt-omp-session` are installed together.
@@ -463,11 +461,10 @@ the provider account in OMP after recovery. External terminals appear in
 `tt outside` for manual review only. Never resume by most recent directory.
 Keep journals, artifacts and authentication available separately.
 
-On an older host, `tt-omp` is an optional manual helper with a separate
-`omp-cockpit.tsv` and history. It shares the writer lock. Its `save`,
-`history`, `preview` and `outside` commands use that separate map. Its
-`restore <session:window.pane> <saved-map>` dry run covers one exact OMP
-row in an existing dead pane. It cannot rebuild a server.
+The extension and writer use the same `~/bin/tt-omp-session` helper.
+Keep the link in `~/.local/lib/omp-dotfiles/` intact while OMP is running.
+Run the OMP setup plan after updating the shared helper. The audit checks
+the link, the executable and the installed helper digest.
 
 ## Credits
 

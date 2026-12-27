@@ -967,7 +967,7 @@ agent_kind_for_command() {
   local command="$1"
 
   case "$command" in
-    omp|omp\ *|omp1|omp2|*/omp|*/omp\ *|tt-omp-session\ resume\ *)
+    omp|omp\ *|*/omp|*/omp\ *|tt-omp-session\ resume\ *)
       printf 'OMP'
       ;;
     *claude*)
@@ -989,7 +989,7 @@ agent_effective_kind_format() {
 agent_label_format() {
   local kind
   kind="$(agent_effective_kind_format)"
-  printf '#{?#{==:%s,OMP},#{?#{==:#{@tt_omp_profile},ultra2},O2,OM},#{?#{==:%s,CLAUDE},CC,#{?#{==:%s,CODEX},CX,TM}}}' "$kind" "$kind" "$kind"
+  printf '#{?#{==:%s,OMP},OM,#{?#{==:%s,CLAUDE},CC,#{?#{==:%s,CODEX},CX,TM}}}' "$kind" "$kind" "$kind"
 }
 
 agent_ready_format() {
@@ -1259,7 +1259,7 @@ apply_studio_pane_titles() {
   fi
 
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-status top
-  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#{?#{==:#{@tt_omp_profile},ultra2},#e0af68,#ff9e64},#9ece6a}}},bold]$agent_label#[default] #{?@tt_base_title,#{@tt_base_title},#{pane_title}} "
+  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#ff9e64,#9ece6a}}},bold]$agent_label#[default] #{?@tt_base_title,#{@tt_base_title},#{pane_title}} "
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-style "fg=#292e42,bg=default"
   "$TMUX_BIN" set-window-option -t "$target" -q pane-active-border-style "fg=#7aa2f7,bg=default"
 }

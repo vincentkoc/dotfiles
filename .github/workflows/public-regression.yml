@@ -33,7 +33,7 @@ on:
       - "bin/gwt-storage"
       - "bin/tt"
       - "bin/tt-codex-snapshot-writer"
-      - "bin/tt-omp*"
+      - "bin/tt-omp-session"
       - "tests/tt-omp-test.py"
       - "functions/system/deepclean.zsh"
       - "functions/gwt/**"

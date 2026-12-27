@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-const profile = "__OMP_PROFILE__"
+const profile = "default"
 const helper = join(homedir(), ".local", "lib", "omp-dotfiles", "tt-omp-session")
 
 export default function (pi) {
