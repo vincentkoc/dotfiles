@@ -274,11 +274,12 @@ def no_other_owner(sid):
 def resume(args):
     _, sid = parse(["tt-omp-session", *args], os.getcwd())
     no_other_owner(sid)
-    for key in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR",
-                "PI_CODING_AGENT_SESSION_DIR", "PI_SESSION_ID", "PI_SESSION_FILE"):
-        os.environ.pop(key, None)
-    # All flags came through the strict parser above. Never evaluate shell text.
-    os.execvp("omp", args[3:])
+    # Reapply the managed launch policy, including its higher-precedence overlay.
+    launcher = HOME / ".local/bin" / ("omp2" if args[4:6] == ["--profile", "ultra2"] else "omp1")
+    st = launcher.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+            and launcher.resolve() == launcher)
+    os.execv(launcher, [str(launcher), "--resume", args[-1]])
 
 
 def main():

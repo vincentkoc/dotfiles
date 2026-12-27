@@ -102,6 +102,10 @@ native `omp update` for later upgrades and rerun the plan for completions.
 auth database, history or API key is copied. F6 picks a temporary model,
 F7 toggles plan mode and session deletion has no default shortcut.
 The status line identifies the profile, provider, repo, usage and context.
+The shortcuts apply the managed policy over project settings and reject
+conflicting launch flags and merged project auto-approval rules at startup.
+Use them in trusted repositories. A live settings edit still needs review.
+Plain `omp` keeps its native precedence.
 Operational skills are manual. MCP discovery stays restricted. Use
 `bin/dotfiles-audit --agent omp` for a redacted readiness report.
 An installed database does not prove a working login. See

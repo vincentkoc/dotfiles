@@ -22,6 +22,7 @@ class Setup(unittest.TestCase):
         self.omp.write_text("""#!/bin/sh
 case "$*" in
   --version) echo "19.8.14" ;;
+  "config list --json") cat "$HOME/merged.json" ;;
   "completions zsh") echo "#compdef omp" ;;
   *) echo "$OMP_PROFILE" ;;
 esac
@@ -74,11 +75,33 @@ esac
         self.env.update(OMP_PROFILE="wrong", PI_PROFILE="wrong")
         for name, expected in (("omp1", "default"), ("omp2", "ultra2")):
             self.assertEqual(self.cli(self.exes / name).strip(), expected)
-            self.cli(self.exes / name, "--profile=other", good=False)
+            for arg in ("--profile=other", "--config=local", "--yolo", "--auto-approve",
+                        "--plan-yolo", "--approval-mode", "--api-key"):
+                self.cli(self.exes / name, arg, good=False)
         report = self.cli(ROOT / "bin/dotfiles-audit", "--agent", "omp")
         self.assertIn("omp.ultra2.approval=ready", report)
         self.assertIn("omp.tokscale.filter=disabled", report)
         self.assertIn("omp.ultra2.login=missing", report)
+
+    def test_merged_project_grants_are_checked(self):
+        self.setup("apply")
+        (self.home / ".omp/settings.json").write_text("{}")
+        grants = {"mcp__codebase_memory_mcp_index_repository": "deny"}
+        rules = []
+        settings = {"tools.approval": {"value": grants}, "bash.patterns": {"value": rules},
+                    "tools.approvalMode": {"value": "always-ask-cached"}}
+        def launch(good):
+            (self.home / "merged.json").write_text(json.dumps(settings))
+            self.cli(self.exes / "omp2", good=good)
+        launch(True)
+        grants["bash"] = "allow"
+        launch(False)
+        grants["bash"] = "prompt"
+        rules.append({"approval": "allow", "match": "*"})
+        launch(False)
+        rules[0]["approval"] = "deny"
+        launch(True)
+        self.cli(self.exes / "omp2", "--cwd=other", good=False)
 
     def test_conflicting_policy_malformed_or_duplicate_yaml_no_partial_apply(self):
         for bad in ("tools: [\n", "tools:\n  approvalMode: yolo\n", "a: true\na: false\n",

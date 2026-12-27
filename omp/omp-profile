@@ -1,17 +1,50 @@
-#!/bin/sh
-set -eu
-case "${0##*/}" in
-    omp1) profile=default ;;
-    omp2) profile=ultra2 ;;
-    *) exit 2 ;;
-esac
-for arg do
-    case "$arg" in
-        --profile|--profile=*|--alias|--alias=*|--session-dir|--session-dir=*)
-            echo 'Use omp directly for a custom profile or session directory.' >&2
-            exit 2 ;;
-    esac
-done
-unset PI_PROFILE PI_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
-export OMP_PROFILE="$profile"
-exec omp "$@"
+#!/usr/bin/env python3
+"""Account shortcuts. Restore uses the same reviewed policies as a fresh launch."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+profile = {"omp1": "default", "omp2": "ultra2"}.get(Path(sys.argv[0]).name)
+reserved = {"--profile", "--cwd", "--alias", "--session-dir", "--api-key", "--config", "--approval-mode",
+            "--auto-approve", "--yolo", "--plan-yolo", "--only-mcp"}
+if not profile or any(arg.split("=", 1)[0] in reserved for arg in sys.argv[1:]):
+    sys.exit("omp profile: conflicting credential, storage or policy option")
+policy = Path.home() / ".local/lib/omp-dotfiles/policy.yml"
+try:
+    info = policy.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or info.st_mode & 0o077 or policy.resolve() != policy or os.pathsep in str(policy)):
+        raise ValueError
+except (OSError, ValueError):
+    sys.exit("omp profile: missing or unsafe managed policy")
+env = {k: v for k, v in os.environ.items()
+       if not k.startswith(("OMP_", "PI_", "FLEET_OP_TOKEN_", "OP_"))
+       and not k.endswith(("_API_KEY", "_OAUTH_TOKEN"))}
+env.update(OMP_PROFILE=profile, PI_CONFIG_FILES=str(policy),
+           PLANNOTATOR_INBOX_TOOL="0", PLANNOTATOR_SHARE="disabled")
+binary = Path.home() / ".local/bin/omp"
+if not binary.is_file():
+    sys.exit("omp profile: expected the standalone ~/.local/bin/omp")
+# OMP merges per-tool grants and prepends project bash rules even with a
+# higher-priority overlay. Let OMP parse its own merged settings before launch.
+project = Path.cwd() / ".omp"
+if any(os.path.lexists(project / name) for name in ("config.yml", "config.yaml", "settings.json")):
+    try:
+        result = subprocess.run([binary, "config", "list", "--json"], check=True, env=env,
+                                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, timeout=15)
+        merged = json.loads(result.stdout)
+        grants = merged["tools.approval"]["value"]
+        rules = merged["bash.patterns"]["value"]
+        if (merged["tools.approvalMode"]["value"] != "always-ask-cached"
+                or grants.get("mcp__codebase_memory_mcp_index_repository") != "deny"
+                or any(value not in ("deny", "prompt") for value in grants.values())
+                or not isinstance(rules, list)
+                or any(rule.get("approval") not in ("deny", "prompt") for rule in rules)):
+            raise ValueError
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        sys.exit("omp profile: review project tool grants and bash rules before launch")
+os.execve(binary, ["omp", *sys.argv[1:]], env)

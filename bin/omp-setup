@@ -136,8 +136,8 @@ def adopt_binary(source):
 
 
 def native(argv):
-    exe = shutil.which("omp")
-    if not exe:
+    exe = HOME / ".local/bin/omp"
+    if not exe.is_file() or not os.access(exe, os.X_OK):
         raise Refuse("omp missing, install the standalone release first")
     # CLI startup must not migrate the user's existing config during a preview.
     with tempfile.TemporaryDirectory(prefix="omp-setup-") as temp:
@@ -258,6 +258,10 @@ def plan(overlay=None, extra_files=None):
         instructions += b"\n" + overlay.read_bytes()
     for key in ("tt-omp-session", "agent-attn-set"):
         add(LIB / key, (ROOT / "bin" / key).read_bytes(), 0o700)
+    policy = json.loads((BASE / "defaults.json").read_bytes())
+    policy = {key: policy[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
+    policy["skills"]["customDirectories"] = [str(SKILLS)]
+    add(LIB / "policy.yml", json.dumps(policy, indent=2).encode() + b"\n")
     for name in ("omp1", "omp2"):
         add(HOME / ".local/bin" / name, (BASE / "omp-profile").read_bytes(), 0o700)
     completion = native(["completions", "zsh"])
