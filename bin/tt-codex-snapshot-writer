@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import re
+import runpy
 import secrets
 import shlex
 import signal
@@ -19,6 +20,8 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
+from types import SimpleNamespace
 from shutil import copyfileobj
 
 try:
@@ -325,7 +328,7 @@ class Process:
     @property
     def kind(self):
         name = pathlib.PurePath(self.executable).name
-        return name if name in ("codex", "claude") else ""
+        return name if name in ("codex", "claude", "omp") else ""
 
 
 def collect_processes():
@@ -1019,12 +1022,34 @@ def previous_exit_rows(identity):
     return retained
 
 
+@lru_cache(maxsize=1)
+def omp_api():
+    # Keep legacy installations independent of OMP unless an OMP owner is seen.
+    return SimpleNamespace(**runpy.run_path(str(pathlib.Path(__file__).resolve().with_name("tt-omp-session"))))
+
+
+def omp_sample(panes, jobs):
+    selected = {key: job[0] for key, job in jobs.items() if len(job) == 1 and job[0].kind == "omp"}
+    if not selected:
+        return {}
+    server = server_identity()
+    api = omp_api()
+    result = {}
+    for key, process in selected.items():
+        pane = panes[key]
+        record = api.live(process.pid, process.tty, process.group, api.pane_target(pane, server))
+        if record and record["cwd"] == pane[6] and record["owner"]["parent"] == process.parent:
+            result[key] = record
+    return result
+
+
 def build_rows(*, live_only=False, identity=None, launch_references=None, view_sources=None,
-               outside_context=None):
+               outside_context=None, omp_activity=None):
     panes = collect_panes()
     processes = collect_processes()
     jobs = {pane_id: foreground_job(pane, processes) for pane_id, pane in panes.items()}
-    pids = {process.pid for job in jobs.values() for process in job}
+    first_omp = omp_sample(panes, jobs)
+    pids = {process.pid for job in jobs.values() for process in job if process.kind != "omp"}
     codex_pids = {
         process.pid for job in jobs.values() for process in job if process.kind == "codex"
     }
@@ -1040,7 +1065,7 @@ def build_rows(*, live_only=False, identity=None, launch_references=None, view_s
     daemon = verified_daemon(processes, commands, context, daemon) if daemon else None
     if extended:
         views = resolve_goal_views(views, panes, jobs, commands, context)
-    candidates = {parsed[0] for pane_id, pane in panes.items() if len(jobs[pane_id]) == 1
+    candidates = {parsed[0] for pane_id, pane in panes.items() if len(jobs[pane_id]) == 1 and jobs[pane_id][0].kind == "codex"
                   if (parsed := launch_arguments(commands.get(jobs[pane_id][0].pid, ""), pane[6]))}
     candidates.update(view[0] for view in views.values() if view)
     first_opens = {} if outside_context is not None else None
@@ -1058,8 +1083,13 @@ def build_rows(*, live_only=False, identity=None, launch_references=None, view_s
         current_rollouts = launch_rollouts(codex_pids, current_daemon, candidates, second_opens)
         current_metadata = collect_metadata({path for paths in current_rollouts.values() for path in paths})
     current_views = collect_views(physical)
+    current_jobs = {key: foreground_job(pane, current_processes) for key, pane in current_panes.items()}
+    second_omp = omp_sample(current_panes, current_jobs)
+    omp_owners = defaultdict(set)
+    for sample in (first_omp, second_omp):
+        for record in sample.values():
+            omp_owners[record["id"]].add(record["owner"]["pid"])
     if extended:
-        current_jobs = {key: foreground_job(pane, current_processes) for key, pane in current_panes.items()}
         current_views = resolve_goal_views(current_views, current_panes, current_jobs,
                                           current_commands, current_context)
     observed = defaultdict(set)
@@ -1078,7 +1108,7 @@ def build_rows(*, live_only=False, identity=None, launch_references=None, view_s
         if live_only and dead == "1":
             continue
         job = jobs[pane_id]
-        current_job = foreground_job(pane, current_processes)
+        current_job = current_jobs[pane_id]
         stable = job == current_job and all(
             open_rollouts[process.pid] == current_rollouts[process.pid] for process in job
         )
@@ -1092,14 +1122,29 @@ def build_rows(*, live_only=False, identity=None, launch_references=None, view_s
 
         if dead == "1":
             owner_state, exit_status = "exited", dead_status
-            kind = current_command if current_command in ("codex", "claude") else "shell"
+            kind = current_command if current_command in ("codex", "claude", "omp") else "shell"
             status = "unresolved"
             restore = ""
             old = previous.get(target)
             if old is not None:
                 kind, session_id, status = old[1], old[5], "exact"
                 cwd = old[2]
-                restore = f"cd {shlex.quote(cwd)} && {resume_command(kind, session_id, status)}"
+                if kind == "omp":
+                    try:
+                        restore = f"cd {shlex.quote(cwd)} && {omp_resume(old[7], cwd, session_id)[0]}"
+                    except SnapshotError:
+                        session_id, status, restore = "", "unresolved", ""
+                else:
+                    restore = f"cd {shlex.quote(cwd)} && {resume_command(kind, session_id, status)}"
+        elif "omp" in kinds or current_command == "omp":
+            kind, owner_state, status, restore = "omp", "running", "unresolved", ""
+            record = first_omp.get(target)
+            if (stable and record and record == second_omp.get(target)
+                    and len(omp_owners[record["id"]]) == 1):
+                session_id, status = record["id"], "exact"
+                restore = f"cd {shlex.quote(cwd)} && {omp_api().command(record)}"
+                if omp_activity is not None:
+                    omp_activity[target] = record["activity"]
         elif "codex" in kinds or current_command == "codex":
             kind = "codex"
             owner_state = "running"
@@ -1215,6 +1260,14 @@ def terminal_arguments(kind, command):
     except ValueError:
         return ""
     if not args or pathlib.PurePath(args[0]).name != kind:
+        return ""
+    if kind == "omp":
+        # Arguments can name a previous session after a switch. An exact
+        # identity comes only from the foreground association, even outside.
+        if (set(args[1:]) & {"-p", "--print", "--mode", "--no-session", "--help", "--version",
+                            "--subagent", "--agent-id"} or args[1:2] in (
+                ["daemon"], ["serve"], ["acp"], ["mcp"], ["rpc"], ["config"], ["plugin"], ["update"])):
+            return None
         return ""
     values = {"-m", "--model", "-c", "--config", "-C", "--cd", "-p", "--profile",
               "-s", "--sandbox", "-a", "--ask-for-approval", "--enable", "--disable",
@@ -1378,6 +1431,10 @@ def outside_terminal_sample(candidates, facts):
             continue
         sid = terminal_arguments(process.kind, commands.get(pid, ""))
         if pid in eligible and sid is not None:
+            if process.kind == "omp":
+                record = omp_api().live(pid, process.tty, process.group, None)
+                if record and record["owner"]["start"] == eligible[pid][pid]["start"]:
+                    sid = record["id"]
             result[pid] = (process, eligible[pid], sid)
     opens = collect_open_rollouts({pid for pid, item in result.items() if item[0].kind == "codex"})
     return result, opens, partial
@@ -1446,7 +1503,7 @@ def collect_outside_inventory(context):
             if (any(type(value) is not int for value in (pid, parent, group, foreground))
                     or pid <= 1 or parent < 0 or group <= 0
                     or not isinstance(tty, str) or not isinstance(state, str)
-                    or role not in ("codex", "claude", "tmux", "other") or pid in facts):
+                    or role not in ("codex", "claude", "omp", "tmux", "other") or pid in facts):
                 raise ValueError("invalid terminal candidate")
             facts[pid] = Process(pid, parent, group, foreground, state, tty, role)
         possible = outside_terminals(facts, [])
@@ -1552,7 +1609,7 @@ def valid_outside(value):
                 return False
             if group == "terminal":
                 terminals = entry["terminals"]
-                if (entry["kind"] not in ("codex", "claude") or type(entry["in_cockpit"]) is not bool
+                if (entry["kind"] not in ("codex", "claude", "omp") or type(entry["in_cockpit"]) is not bool
                         or not isinstance(terminals, list) or not 1 <= len(terminals) <= OUTSIDE_LIMIT):
                     return False
                 for terminal in terminals:
@@ -1741,10 +1798,14 @@ def publish_agent_snapshot(output):
         current = live.get(target)
         if current is None:
             raise SnapshotError("agent pane disappeared during capture")
-        if current[1] in ("codex", "claude") and current[6] != "exact":
+        if current[1] in ("codex", "claude", "omp") and current[6] != "exact":
             raise UnresolvedAgentEvidence("agent manifest has unresolved live session evidence")
-        # The tmux launch string is a wrapper, not recovery evidence. Only the
-        # collector's exact, open session metadata can supply a resume command.
+        # Only validated session metadata can supply a resume command.
+        if current[1] == "omp":
+            if row[2] != current[2]:
+                raise SnapshotError("OMP cwd changed during capture")
+            row[4] = omp_resume(current[7], current[2], current[5])[0]
+            continue
         row[4] = (
             resume_command(current[1], current[5], current[6])
             if current[6] == "exact" else ""
@@ -1785,7 +1846,20 @@ def resume_command(kind, session_id, status):
     raise SnapshotError("unsupported recovery agent")
 
 
-def manifest_resume_command(command):
+def omp_resume(saved, cwd, session_id=None):
+    try:
+        args = shlex.split(saved)
+        if args[:3] == ["cd", cwd, "&&"]:
+            args = args[3:]
+        command, sid = omp_api().parse(args, cwd, session_id)
+        if saved not in (command, f"cd {shlex.quote(cwd)} && {command}"):
+            raise SnapshotError("noncanonical OMP command")
+        return command, sid
+    except (OSError, KeyError, ValueError, TypeError, RecursionError):
+        raise SnapshotError("missing, changed or ambiguous OMP session") from None
+
+
+def manifest_resume_command(command, cwd=None):
     if not command:
         return "", ""
     try:
@@ -1795,6 +1869,8 @@ def manifest_resume_command(command):
     if not args:
         raise SnapshotError("empty agent manifest command")
     kind = args[0]
+    if kind == "tt-omp-session" and cwd:
+        return omp_resume(command, cwd)
     if kind == "codex" and len(args) >= 3 and args[1] == "resume":
         allowed = {"--no-alt-screen", "--dangerously-bypass-approvals-and-sandbox"}
         flags = args[2:-1]
@@ -1812,6 +1888,10 @@ def manifest_resume_command(command):
 
 
 def cold_resume_command(kind, session_id, status, saved, cwd):
+    if kind == "omp":
+        if status != "exact" or not SID_RE.fullmatch(session_id):
+            raise SnapshotError("OMP recovery requires an exact saved UUID")
+        return omp_resume(saved, cwd, session_id)[0]
     command = resume_command(kind, session_id, status)
     # The shell column is untrusted. Recover only allowlisted options from a
     # complete command whose kind, UUID and optional cd match the identity row.
@@ -1854,7 +1934,7 @@ def parse_snapshot_rows(text):
             raise SnapshotError("invalid snapshot target")
         if (
             target in targets
-            or kind not in ("codex", "claude", "shell")
+            or kind not in ("codex", "claude", "omp", "shell")
             or status not in ("exact", "unresolved", "shell", "resume", "picker")
             or (session_id and not SID_RE.fullmatch(session_id))
             or (status == "exact" and (not session_id or kind == "shell"))
@@ -1969,7 +2049,7 @@ def validate_recovery(text, schema, mode="all", selector="", cold=False):
             if not SESSION_RE.fullmatch(session) or not re.fullmatch(r"[1-6]", pane):
                 raise SnapshotError("invalid agent manifest target")
             target = f"{session}:1.{pane}"
-            command, session_id = manifest_resume_command(command)
+            command, session_id = manifest_resume_command(command, cwd)
             row[4] = command
         else:
             target, kind, cwd, title, _, session_id, status, _ = row[:8]
@@ -1991,7 +2071,7 @@ def validate_recovery(text, schema, mode="all", selector="", cold=False):
             elif kind == "shell" and cold and status == "shell" and not session_id:
                 row[7] = ""
             else:
-                row[7] = (cold_resume_command(kind, session_id, status, row[7], cwd) if cold
+                row[7] = (cold_resume_command(kind, session_id, status, row[7], cwd) if cold or kind == "omp"
                           else resume_command(kind, session_id, status))
         pane = physical.get(target)
         if cold and pane and pane in selected_panes:
@@ -2043,6 +2123,34 @@ def recovery_environment():
         "TERMINFO_DIRS": f"{pathlib.Path.home()}/.terminfo:/usr/share/terminfo",
     }
     return [argument for key, value in values.items() for argument in ("-e", f"{key}={value}")]
+
+
+def omp_launch_check(command, cwd):
+    if command.startswith("tt-omp-session "):
+        _, sid = omp_resume(command, cwd)
+        api = omp_api()
+        try:
+            api.no_other_owner(sid)
+        except api.ERRORS:
+            raise SnapshotError("OMP has an unverified or duplicate live owner") from None
+
+
+def verify_omp_launch(command, cwd, pane_id, server):
+    if not command.startswith("tt-omp-session "):
+        return
+    until = min(DEADLINE, time.monotonic() + 12)
+    while time.monotonic() < until:
+        panes = {key: pane for key, pane in collect_panes().items() if pane[1] == pane_id}
+        if not panes or server_identity() != server:
+            raise SnapshotError("OMP launch target changed")
+        processes = collect_processes()
+        sample = omp_sample(panes, {key: foreground_job(pane, processes) for key, pane in panes.items()})
+        if sample:
+            if any(record["cwd"] != cwd or omp_api().command(record) != command for record in sample.values()):
+                raise SnapshotError("OMP resumed a different session")
+            return
+        time.sleep(0.25)
+    raise SnapshotError("OMP launch not verified")
 
 
 def recovery_shell_command(command):
@@ -2243,7 +2351,7 @@ def saved_restore_identity(text):
 
 def live_session_evidence():
     rows = build_rows(live_only=True)
-    if any(row[1] in ("codex", "claude") and row[6] != "exact" for row in rows):
+    if any(row[1] in ("codex", "claude", "omp") and row[6] != "exact" for row in rows):
         raise SnapshotError("live agent identities are unresolved; refusing duplicate recovery")
     return {row[0]: row for row in rows if row[6] == "exact"}
 
@@ -2377,6 +2485,7 @@ def restore_dead(source, mode, selector):
         elif now.get("process") is not None and before.get("process") != now["process"]:
             raise SnapshotError(f"pane process start identity changed: {target}")
         else:
+            omp_launch_check(command, cwd)
             action = "restore"
         if now["pane"] in planned:
             first_row, first_action, contexts = planned[now["pane"]]
@@ -2407,6 +2516,7 @@ def restore_dead(source, mode, selector):
             if not pathlib.Path(cwd).is_dir():
                 raise SnapshotError(f"recovery cwd disappeared: {cwd}")
             pane = current["panes"][target]["pane"]
+            omp_launch_check(command, cwd)
             if colors is not None:
                 marker = run([TMUX, "show-option", "-pt", pane, "-qv", "@tt_marker"]).strip()
                 if not marker and colors[target] != "default":
@@ -2419,6 +2529,7 @@ def restore_dead(source, mode, selector):
             # the last identity check.
             run([TMUX, "respawn-pane", "-t", pane, "-c", cwd.replace("#", "##"), *environment,
                  *recovery_shell_command(command)])
+            verify_omp_launch(command, cwd, pane, check["server"])
             restored += 1
             print(f"{target}\trestored exact session")
     except (SnapshotError, OSError):
@@ -2455,6 +2566,7 @@ def _recover_cold(schema, source, selector, expected_running):
             match = TARGET_RE.fullmatch(row[0])
             session, window, pane = match[1], int(match[2]), int(match[3])
             cwd, title, command = row[2], row[3], row[7]
+        omp_launch_check(command, cwd)
         plans.setdefault(session, {})[window, pane] = (cwd, title, command)
     for entries in plans.values():
         for window in {window for window, _ in entries}:
@@ -2477,13 +2589,13 @@ def _recover_cold(schema, source, selector, expected_running):
         raise SnapshotError("recovery sessions already exist: " + ", ".join(sorted(conflicts)))
     if server is not None:
         wanted_ids = {
-            manifest_resume_command(row[4])[1] if schema == "agents" else row[5]
+            manifest_resume_command(row[4], row[2])[1] if schema == "agents" else row[5]
             for row in rows
         } - {""}
         live = build_rows(live_only=True)
         if any(row[5] in wanted_ids for row in live):
             raise SnapshotError("an exact recovery session is already running on this server")
-        if wanted_ids and any(row[1] in ("codex", "claude") and row[6] != "exact" for row in live):
+        if wanted_ids and any(row[1] in ("codex", "claude", "omp") and row[6] != "exact" for row in live):
             raise SnapshotError("live agent identities are unresolved; refusing duplicate recovery")
     environment = recovery_environment()
     configuration = "/dev/null"
@@ -2503,14 +2615,16 @@ def _recover_cold(schema, source, selector, expected_running):
             raise SnapshotError("server changed during cold recovery")
         return run([TMUX, *args])
 
-    def pane_settings(pane, title, command, gate):
+    def pane_settings(pane, cwd, title, command, gate):
         checked(["set-option", "-pt", pane, "@tt_base_title", title])
         checked(["set-option", "-pt", pane, "@tt_agent_command", command])
         kind = command.split(" ", 1)[0].upper() if command else "SHELL"
+        if kind == "TT-OMP-SESSION":
+            kind = "OMP"
         checked(["set-option", "-pt", pane, "@tt_agent_kind", kind])
         checked(["select-pane", "-t", pane, "-T", title])
         if command:
-            pending.append((pane, gate))
+            pending.append((pane, gate, command, cwd))
 
     def launch_args(item):
         cwd, _, command = item
@@ -2578,7 +2692,7 @@ def _recover_cold(schema, source, selector, expected_running):
                 checked(["set-window-option", "-t", window_id, "pane-base-index", "1"])
                 for style in ("window-style", "window-active-style"):
                     checked(["set-option", "-t", window_id, style, "fg=#c0caf5,bg=#1a1b26"])
-                pane_settings(first, *item(1)[1:], gate)
+                pane_settings(first, *item(1), gate)
                 columns = [first]
                 window_panes = {first}
                 count = sum(saved_window == window_number for saved_window, _ in entries)
@@ -2609,7 +2723,7 @@ def _recover_cold(schema, source, selector, expected_running):
                         columns.append(pane)
                     if direction == "-h" and len(columns) == (3 if count in (3, 5, 6) else 2):
                         checked(["select-layout", "-t", window_id, "even-horizontal"])
-                    pane_settings(pane, *item(logical)[1:], gate)
+                    pane_settings(pane, *item(logical), gate)
         current = restore_identity()
         owned = {target: pane for target, pane in current["panes"].items()
                  if pane["session"] in session_ids}
@@ -2621,13 +2735,15 @@ def _recover_cold(schema, source, selector, expected_running):
             else:
                 run([helper, "marker", "set", pane["pane"], colors[target]])
                 run([helper, "marker", "verify", pane["pane"], colors[target]])
-        for pane, gate in pending:
+        for pane, gate, command, cwd in pending:
             check = restore_identity()
             if check["server"] != server or any(
                 check["panes"].get(target) != identity for target, identity in owned.items()
             ):
                 raise SnapshotError("cold recovery scaffold changed before agent launch")
+            omp_launch_check(command, cwd)
             checked(["wait-for", "-S", gate])
+            verify_omp_launch(command, cwd, pane, server)
         proof = {"server": server, "sessions": session_ids, "identities": owned,
                  "panes": sorted(created), "existing_server": expected_running}
         proof_path = pathlib.Path(source).with_suffix(".completed.json")
@@ -2687,8 +2803,9 @@ def main():
         launch_references = {}
         view_sources = {}
         outside_context = {}
+        omp_activity = {}
         rows = build_rows(identity=identity, launch_references=launch_references,
-                          view_sources=view_sources, outside_context=outside_context)
+                          view_sources=view_sources, outside_context=outside_context, omp_activity=omp_activity)
         colors = collect_markers(rows, identity)
         outside = optional_outside(outside_context, rows, launch_references)
         if identity != restore_identity():
@@ -2698,6 +2815,8 @@ def main():
                   "status\trestore\towner_state\texit_status\n")
         header += "# restore-identity\t" + json.dumps(identity, sort_keys=True) + "\n"
         header += marker_header(rows, colors)
+        for target, activity in sorted(omp_activity.items()):
+            header += f"# omp-activity\t{target}\t{activity}\n"
         if view_sources:
             header += "# codex-view\t" + json.dumps(view_sources, sort_keys=True) + "\n"
         if launch_references:
@@ -2723,7 +2842,7 @@ def main():
 def dispatch():
     global DEADLINE, _outside_worker
     if sys.argv[1:2] in (
-        ["--freeze-recovery"], ["--restore-dead"],
+        ["--freeze-recovery"], ["--restore-dead"], ["--preview-omp"],
         ["--recover-cold"], ["--verify-cold-completion"], ["--restore-markers"], ["--preview-markers"],
     ):
         try:
@@ -2733,6 +2852,10 @@ def dispatch():
                 restore_dead(*sys.argv[2:])
             elif sys.argv[1] == "--restore-markers" and len(sys.argv) == 5:
                 restore_markers(*sys.argv[2:])
+            elif sys.argv[1] == "--preview-omp" and len(sys.argv) == 5:
+                for row in parse_snapshot_rows(read_document(sys.argv[2])):
+                    if row[1] == "omp" and row[6] == "exact" and selected_target(row[0], *sys.argv[3:]):
+                        omp_resume(row[7], row[2], row[5])
             elif sys.argv[1] == "--preview-markers" and len(sys.argv) == 3:
                 preview_markers(*sys.argv[2:])
             elif sys.argv[1] == "--recover-cold" and len(sys.argv) == 6:

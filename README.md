@@ -406,6 +406,23 @@ selection containing multiple contexts of the same physical pane before creating
 anything; rebuilding linked-window topology is not supported. Snapshot columns,
 identity version, content deduplication and history retention are unchanged.
 
+### Oh My Pi sessions
+
+The OMP extension records the interactive parent, its start time, foreground
+terminal and tmux socket/pane. The writer checks two samples and the session
+header before marking a row exact. `OM` identifies the default profile and
+`O2` identifies `ultra2`. Use `tt title` for the task and `tt sync` after a
+worktree change. The activity indicator follows OMP events and respects pane
+markers. External terminals appear in `tt outside` for manual review only.
+
+Run `tt restore-preview <snapshot>` first. The saved command names the native
+file and a guard that checks its UUID, profile, working directory, inode and
+header. Recovery refuses continuations, a missing or replaced file, and
+ambiguous owners. Verify active sessions before a recovery. A copied file on
+a different disk needs a fresh identity check and manual selection.
+Never resume by most recent directory. A snapshot alone cannot replace the
+transcript, its artifacts or authentication.
+
 ## Credits
 
 - tmux: [gpakosz/.tmux](https://github.com/gpakosz/.tmux)

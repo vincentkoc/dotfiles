@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Bind one interactive OMP parent to a terminal and validate exact resumptions."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "tt/omp"
+ROOTS = {"default": HOME / ".omp/agent/sessions",
+         "ultra2": HOME / ".omp/profiles/ultra2/agent/sessions"}
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+ACTIVITY = {"running", "waiting", "permission", "idle"}
+MAX_HEADER = 65536
+MAX_FILES = 4096
+TMUX = "tmux"
+HELPER = Path(__file__).resolve()
+ERRORS = (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError, RecursionError)
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid or stale OMP session identity")
+
+
+def clean(value):
+    return isinstance(value, str) and 0 < len(value) <= 8192 and value.isprintable()
+
+
+def directory(path, create=False):
+    require(path.is_absolute() and ".." not in path.parts)
+    if create:
+        if not path.parent.exists():
+            directory(path.parent, True)
+        require(path.parent.resolve(strict=True) == path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    require(path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid() and not info.st_mode & 0o022)
+
+
+def read_file(path, private=False):
+    # Open nonblocking and refuse links, including hard links out of a session tree.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
+                and not st.st_mode & (0o077 if private else 0o022))
+        raw = handle.readline(MAX_HEADER)
+        require(raw.endswith(b"\n"))
+        value = json.loads(raw)
+        if not private and isinstance(value, dict) and value.get("type") == "title":
+            require(value.get("v") == 1)
+            raw = handle.readline(MAX_HEADER)
+            require(raw.endswith(b"\n"))
+            value = json.loads(raw)
+        require(isinstance(value, dict))
+        if private:
+            require(not handle.read(1))
+            return value
+        require(value.get("type") == "session" and value.get("version") == 3
+                and UUID.fullmatch(value.get("id", "")) and clean(value.get("timestamp"))
+                and clean(value.get("cwd")))
+        return value, f"{st.st_dev}:{st.st_ino}:{hashlib.sha256(raw).hexdigest()}"
+
+
+def check_session(profile, path, sid, cwd, resume=False):
+    require(profile in ROOTS and clean(path) and clean(cwd) and UUID.fullmatch(sid))
+    file = Path(path)
+    root = ROOTS[profile]
+    require(file.parent.parent == root and str(file) == path
+            and re.fullmatch(r"[0-9TZ.-]+_" + sid + r"\.jsonl", file.name)
+            and str(Path(cwd).resolve(strict=True)) == cwd and Path(cwd).is_dir())
+    directory(root)
+    directory(file.parent)
+    header, anchor = read_file(file)
+    require(header["id"] == sid and header["cwd"] == cwd)
+    if resume:
+        # Even --resume /path follows a sibling continuation. Never silently
+        # switch to that conversation, or guess around an unreadable sibling.
+        deadline = time.monotonic() + 2
+        for count, sibling in enumerate(file.parent.iterdir(), 1):
+            require(count <= MAX_FILES and time.monotonic() < deadline)
+            if sibling != file and sibling.suffix == ".jsonl":
+                other, _ = read_file(sibling)
+                require(other["id"] != sid and other.get("continuationOf") != sid)
+        require(read_file(file)[1] == anchor)
+    return anchor
+
+
+def command(record):
+    args = ["tt-omp-session", "resume", record["id"], record["anchor"], "omp"]
+    if record["profile"] != "default":
+        args += ["--profile", record["profile"]]
+    return shlex.join([*args, "--resume", record["path"]])
+
+
+def parse(args, cwd, sid=None):
+    require(len(args) in (7, 9) and args[:2] == ["tt-omp-session", "resume"]
+            and args[4] == "omp" and args[-2] == "--resume" and (sid is None or sid == args[2]))
+    profile = "default"
+    if len(args) == 9:
+        require(args[5:7] == ["--profile", "ultra2"])
+        profile = args[6]
+    anchor = check_session(profile, args[-1], args[2], cwd, resume=True)
+    require(anchor == args[3])
+    return shlex.join(args), args[2]
+
+
+def capture(argv):
+    return subprocess.check_output(argv, timeout=2, stderr=subprocess.DEVNULL, text=True).strip()
+
+
+def process(pid):
+    fields = capture(["ps", "-ww", "-p", str(pid), "-o",
+                      "uid=,ppid=,pgid=,tpgid=,state=,tty=,lstart=,comm="]).split(None, 11)
+    require(len(fields) == 12 and int(fields[0]) == os.getuid())
+    return {"pid": pid, "parent": int(fields[1]), "group": int(fields[2]), "fg": int(fields[3]),
+            "tty": fields[5], "start": " ".join(fields[6:11]), "name": Path(fields[11]).name,
+            "running": not set("TtZ").intersection(fields[4])}
+
+
+def foreground(owner):
+    return (owner["name"] == "omp" and owner["running"] and owner["group"] == owner["fg"]
+            and re.fullmatch(r"pts/[0-9]+|tty[A-Za-z0-9]+", owner["tty"]))
+
+
+def socket_key(host, socket, device, inode, pid, start):
+    return [host, socket, device, inode, pid, " ".join(start.split())]
+
+
+def terminal(owner):
+    value, pane = os.environ.get("TMUX", ""), os.environ.get("TMUX_PANE", "")
+    if not value and not pane:
+        return None
+    socket, pid, _ = value.rsplit(",", 2)
+    require(socket.startswith("/") and pid.isdigit() and re.fullmatch(r"%[0-9]+", pane))
+    st = Path(socket).lstat()
+    require(st.st_uid == os.getuid() and stat.S_ISSOCK(st.st_mode))
+    fields = capture([TMUX, "-N", "-S", socket, "display-message", "-p", "-t", pane,
+                      "#{pid}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_dead}"]).split("\t")
+    require(len(fields) == 5 and fields[:2] == [pid, pane] and fields[4] == "0"
+            and fields[3] == "/dev/" + owner["tty"])
+    ancestor = owner
+    for _ in range(64):
+        if ancestor["pid"] == int(fields[2]):
+            break
+        require(ancestor["parent"] > 1)
+        ancestor = process(ancestor["parent"])
+    else:
+        raise ValueError("OMP pane ancestry unavailable")
+    start = process(int(pid))["start"]
+    if sys.platform.startswith("linux"):
+        start = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+    return {"pane": pane, "root": fields[2],
+            "server": socket_key(os.uname().nodename, socket, st.st_dev, st.st_ino,
+                                 int(pid), start)}
+
+
+def live(pid, tty, group, target):
+    """No sidecar is authoritative without a matching fresh process and header."""
+    try:
+        directory(STATE)
+        require(not STATE.stat().st_mode & 0o077)
+        record = read_file(STATE / f"{pid}.json", private=True)
+        owner = process(pid)
+        require(record["owner"] == owner and foreground(owner)
+                and owner["tty"] == tty and owner["group"] == group
+                and record["terminal"] == target and record["activity"] in ACTIVITY)
+        require(record["anchor"] == check_session(record["profile"], record["path"],
+                                                   record["id"], record["cwd"]))
+        return record
+    except ERRORS:
+        return None
+
+
+def pane_target(pane, server):
+    return {"pane": pane[1], "root": pane[2],
+            "server": socket_key(server["host"], server["socket"], server["device"],
+                                 server["inode"], server["process"]["pid"], server["process"]["start"])}
+
+
+def replace(path, value):
+    with tempfile.NamedTemporaryFile(dir=STATE, mode="w", delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            json.dump(value, handle, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def attention(target, activity, profile, pid):
+    if not target:
+        return
+    pane = target["pane"]
+    tmux = [TMUX, "-N", "-S", target["server"][1]]
+    # A stale shutdown may not clear another invocation's indicator.
+    guard = ("#{&&:#{==:#{pane_id}," + pane + "},#{==:#{pane_pid}," + target["root"] + "}}")
+    if activity == "clear":
+        guard = "#{&&:" + guard + ",#{==:#{@tt_omp_pid}," + str(pid) + "}}"
+        actions = [f"set-option -pqu -t {pane} @tt_omp_{key}" for key in ("pid", "profile", "state")]
+    else:
+        actions = [f"set-option -pt {pane} @tt_omp_{key} {value}"
+                   for key, value in (("pid", pid), ("profile", profile), ("state", activity))]
+    capture([*tmux, "if-shell", "-F", "-t", pane, guard, " ; ".join(actions)])
+    helper = HELPER.with_name("agent-attn-set")
+    if helper.is_file():
+        action = activity if activity in ("waiting", "permission") else "reset"
+        capture([str(helper), action, "omp"])
+
+
+def bind(event):
+    owner = process(os.getppid())
+    require(foreground(owner))
+    directory(STATE, True)
+    require(not STATE.stat().st_mode & 0o077)
+    path = STATE / f"{owner['pid']}.json"
+    # Invalidate the previous identity even on a nonpersistent or lazy switch.
+    if path.is_symlink():
+        raise ValueError("unsafe OMP association")
+    if path.exists():
+        previous = read_file(path, private=True)
+        if (event["activity"] == "clear" or previous.get("owner") != owner
+                or any(previous.get(key) != event.get(key) for key in ("id", "path", "cwd", "profile"))):
+            # A crash during a switch must leave no authority for the previous session.
+            path.unlink()
+    target = terminal(owner)
+    activity = event["activity"]
+    if activity == "clear":
+        attention(target, activity, "", owner["pid"])
+        return
+    require(activity in ACTIVITY and event["profile"] in ROOTS)
+    record = {key: event[key] for key in ("id", "path", "cwd", "profile", "activity")}
+    record.update(owner=owner, terminal=target, anchor=None)
+    try:
+        record["anchor"] = check_session(record["profile"], record["path"],
+                                         record["id"], record["cwd"])
+    except ERRORS:
+        # Keep the activity indicator but make the session non-resumable.
+        record.update(id="", path="", cwd="")
+    replace(path, record)
+    attention(target, activity, record["profile"], owner["pid"])
+
+
+def no_other_owner(sid):
+    # Include other tmux servers and external terminals. An unidentified OMP
+    # with a terminal could own this UUID. Nonterminal daemons are irrelevant.
+    rows = capture(["ps", "-U", str(os.getuid()), "-ww", "-o", "pid=,tty=,comm="])
+    for line in rows.splitlines():
+        fields = line.split(None, 2)
+        require(len(fields) == 3)
+        if Path(fields[2]).name != "omp" or fields[1] in ("?", "??", "-"):
+            continue
+        pid = int(fields[0])
+        directory(STATE)
+        record = read_file(STATE / f"{pid}.json", private=True)
+        require(record["owner"] == process(pid) and record["owner"]["tty"] == fields[1]
+                and record["id"] != sid and record["anchor"] == check_session(
+                    record["profile"], record["path"], record["id"], record["cwd"]))
+
+
+def resume(args):
+    _, sid = parse(["tt-omp-session", *args], os.getcwd())
+    no_other_owner(sid)
+    for key in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR",
+                "PI_CODING_AGENT_SESSION_DIR", "PI_SESSION_ID", "PI_SESSION_FILE"):
+        os.environ.pop(key, None)
+    # All flags came through the strict parser above. Never evaluate shell text.
+    os.execvp("omp", args[3:])
+
+
+def main():
+    try:
+        if sys.argv[1:] == ["bind"]:
+            bind(json.loads(sys.stdin.buffer.read(MAX_HEADER)))
+        elif sys.argv[1:2] == ["resume"]:
+            resume(sys.argv[1:])
+        else:
+            raise ValueError("invalid mode")
+        return 0
+    except ERRORS:
+        print("tt: OMP identity unavailable, unsafe or already in use", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
