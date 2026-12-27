@@ -101,6 +101,9 @@ Library/Application Support/Dash/library.dash
 .ssh/config.d/
 *ca-bundle
 .codex/auth.json
+/.omp/
+/.pi/
+/.local/state/tt/omp/
 Library/Preferences/.GlobalPreferences.plist
 Library/Preferences/com.adobe.Photoshop.plist
 Library/Preferences/com.apple.symbolichotkeys.plist
