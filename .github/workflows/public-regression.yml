@@ -19,6 +19,10 @@ on:
       - "profiles/macos/**"
       - "tests/mac-preferences-test.py"
       - "tests/mac-laptop-power-test.py"
+      - "bin/omp-setup"
+      - "bin/dotfiles-audit"
+      - "omp/**"
+      - "tests/omp-setup-test.py"
       - "tests/optional-shell-hooks-test.py"
       - "bin/linux-server-bootstrap"
       - "profiles/linux-server/**"
@@ -64,7 +68,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends openssh-server tmux zsh
+          sudo apt-get install --yes --no-install-recommends openssh-server ruby tmux zsh
       - name: Run focused regressions
         shell: bash
         env:
@@ -73,6 +77,7 @@ jobs:
           GIT_TERMINAL_PROMPT: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          python3 tests/omp-setup-test.py
           python3 tests/optional-shell-hooks-test.py
           python3 tests/crabbox-boat-test.py
           python3 tests/mac-preferences-test.py

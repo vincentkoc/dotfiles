@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+case "${0##*/}" in
+    omp1) profile=default ;;
+    omp2) profile=ultra2 ;;
+    *) exit 2 ;;
+esac
+for arg do
+    case "$arg" in
+        --profile|--profile=*|--alias|--alias=*|--session-dir|--session-dir=*)
+            echo 'Use omp directly for a custom profile or session directory.' >&2
+            exit 2 ;;
+    esac
+done
+unset PI_PROFILE PI_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
+export OMP_PROFILE="$profile"
+exec omp "$@"

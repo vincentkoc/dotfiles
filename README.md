@@ -86,6 +86,27 @@ they must not change Time Machine policy or trigger storage cleanup. Keep
 credentials, archive migration, Git owner selection, scheduled maintenance and
 pnpm dependency qualification in the private Mac bootstrap workflow.
 
+## Oh My Pi
+
+Use `./install.sh --omp plan`, review the paths and run
+`./install.sh --omp apply --expect <plan-hash>`. This entry point needs
+Python 3.9+, Ruby with Psych and OMP 19. It leaves the rest of the installer
+alone. For a new host, download the matching stand-alone binary from
+[OMP 19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14)
+and use `./install.sh --omp binary --file <download>`. This verifies the
+platform digest and refuses to replace an existing executable. Use the
+native `omp update` for later upgrades and rerun the plan for completions.
+
+`omp1` selects the default profile and `omp2` selects `ultra2`. Use
+`/login` inside each profile and check `/usage` before working. No login,
+auth database, history or API key is copied. F6 picks a temporary model,
+F7 toggles plan mode and session deletion has no default shortcut.
+The status line identifies the profile, provider, repo, usage and context.
+Operational skills are manual. MCP discovery stays restricted. Use
+`bin/dotfiles-audit --agent omp` for a redacted readiness report.
+An installed database does not prove a working login. See
+[OMP recovery](#oh-my-pi-sessions) before relying on a saved pane.
+
 ## One shared local AI model
 
 After installing Ollama, LM Studio and Llama, use the pinned small-model helper:

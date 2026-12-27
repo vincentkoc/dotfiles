@@ -1,0 +1,3 @@
+app.model.selectTemporary: [Alt+P, F6]
+app.plan.toggle: [Alt+Shift+P, F7]
+app.session.delete: []
