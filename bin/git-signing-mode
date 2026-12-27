@@ -122,7 +122,8 @@ set_ssh_mode() {
       awk '{print $2}' || true
   )"
   derived_public_key="$(
-    ssh-keygen -y -f "$ssh_key" </dev/null 2>/dev/null |
+    env -u DISPLAY -u SSH_ASKPASS SSH_ASKPASS_REQUIRE=never \
+      ssh-keygen -y -f "$ssh_key" </dev/null 2>/dev/null |
       awk 'NF >= 2 { print $1 " " $2; exit }' || true
   )"
   if [[ "$observed_public_key" != "$ssh_signing_public_key" ||
@@ -159,6 +160,8 @@ set_gpg_mode() {
     exit 1
   fi
 
+  git config --global --unset-all gpg.ssh.program >/dev/null 2>&1 || true
+  git config --global --unset-all gpg.ssh.allowedSignersFile >/dev/null 2>&1 || true
   git config --global gpg.format openpgp
   git config --global gpg.program "${gpg_program}"
   git config --global user.signingkey "${gpg_key_id}"
