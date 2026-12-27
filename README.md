@@ -14,18 +14,18 @@ It prefers the canonical checkout, then an existing `~/.dotfiles`, before the
 platform default. A Git-based fzf install downloads and verifies the executable;
 shared shell exports add its binary directory without replacing fzf shell files.
 
-Codex and Claude Code share the instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
-Claude setup links that owner to the native
-[`~/.claude/CLAUDE.md` user file](https://code.claude.com/docs/en/memory#choose-where-to-put-claudemd-files)
-only when no file or symlink exists. Existing files and links, including dangling
-links, remain user overrides and are reported without replacement.
+Codex and Claude Code share the global instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
+Model and persona overlays live in [`.codex/overlays/`](.codex/overlays/README.md)
+(linked to `$CODEX_HOME/overlays`):
+- `claude.md` is linked to `~/.claude/rules/claude-overlay.md` (auto-loaded by Claude Code).
+- `gpt-6.x.md` is composed into `~/.codex/AGENTS.override.md` by `fleet-credentials refresh`.
+- `kitsune.md` is the canonical persona source for OpenClaw `SOUL.md` (kept out of coding workers).
 
-Codex reads a nonempty `AGENTS.override.md` in its home before `AGENTS.md`.
-The installer warns when the override starts with different instructions and
-leaves it intact. Use the tool that owns the override to refresh the intended
-rules. For a scoped update, verify just those sections and preserve other
-preferences. Intentional differences can still trigger the warning. Check
-Claude's link separately and start a fresh session to use the updated rules.
+Claude setup links `.codex/AGENTS.md` to
+[`~/.claude/CLAUDE.md`](https://code.claude.com/docs/en/memory#choose-where-to-put-claudemd-files)
+only when no file or symlink exists; existing user overrides are preserved.
+Codex reads a nonempty `AGENTS.override.md` before `AGENTS.md`, and the
+installer warns if an override diverges from the linked base without clobbering it.
 
 Git uses the dedicated SSH signing-only key at
 `~/.ssh/git_signing_vincentkoc_ieee`. Keep a local `.ssh/allowed_signers` file
@@ -378,6 +378,7 @@ on an existing server; it does not reload configuration or change CX SAVE bindin
 ## Structure
 
 ```
+.codex/AGENTS.md & .codex/overlays/         # Global agent rules & harness/model overlays
 .zshrc / .exports / .aliases / .functions   # Shell entrypoints
 functions/                                  # Modular sourced shell features
 bin/agent-worktree-ops/                     # Worktree cleanup and legacy scheduler retirement

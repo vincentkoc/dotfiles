@@ -49,6 +49,7 @@
 ## Git and GitHub
 - Use `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` (Git 2.45+) for ad-hoc `show`/`log`/`cat-file`/ancestry checks; acquire needed commits through the owner's bounded ref fetch rather than `--refetch` or automatic unshallow.
 - Read `CONTRIBUTING.md` and issue/PR templates before contributing. Use semantic commit/PR titles (`fix(ci):`) with zero AI-tooling branding (`[codex]`, etc.), full GitHub links, closing refs (`Fixes #123`), and same-commit changelog entries when user-visible.
+- Keep PR descriptions small and minimal: short why, concrete changes, before/after when valid, and exact verification. Avoid opening GitHub issues unless strictly necessary.
 - Use `ghx` for GitHub work. Open full ready-for-review PRs unless a draft is requested. Never pipe payloads through `ghx` stdin (`--body-file -`, `-F -`, `--input -`); write a temp file and verify the live body back with `ghx --no-cache`. Scrub personal paths, home usernames, private IPs, hostnames, phone numbers, and non-public emails before publishing.
 - Squash PRs by default; never use GitHub rebase merge (it strips commit signatures). Land viable contributor PRs directly rather than re-committing; if cherry-picking is unavoidable, preserve author/co-author credit and link the landed commit.
 
