@@ -740,6 +740,11 @@ setup_claude_dotfiles() {
         info "Preserving existing Claude Code instructions: $claude_dir/CLAUDE.md"
     fi
 
+    if [[ -f "$df_dir/.codex/overlays/claude.md" ]]; then
+        mkdir -p "$claude_dir/rules"
+        link_dotfile "$df_dir/.codex/overlays/claude.md" "$claude_dir/rules/claude-overlay.md"
+    fi
+
     if [[ "$(uname)" == "Darwin" ]] && command -v jq >/dev/null 2>&1; then
         mkdir -p "$(dirname "$claude_desktop_dest")"
         if [[ ! -s "$claude_desktop_dest" ]]; then
