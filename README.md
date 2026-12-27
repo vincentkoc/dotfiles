@@ -97,15 +97,20 @@ and use `./install.sh --omp binary --file <download>`. This verifies the
 platform digest and refuses to replace an existing executable. Use the
 native `omp update` for later upgrades and rerun the plan for completions.
 
-`omp1` selects the default profile and `omp2` selects `ultra2`. Use
-`/login` inside each profile and check `/usage` before working. No login,
-auth database, history or API key is copied. F6 picks a temporary model,
-F7 toggles plan mode and session deletion has no default shortcut.
-The status line identifies the profile, provider, repo, usage and context.
-The shortcuts apply the managed policy over project settings and reject
-conflicting launch flags and merged project auto-approval rules at startup.
-Use them in trusted repositories. A live settings edit still needs review.
-Plain `omp` keeps its native precedence.
+Start `omp` in a trusted project. To add a Google AI Ultra account, run
+`/login google-ai-ultra` inside OMP and choose that account in the browser.
+With an Ultra model selected, use [`/session pin`](https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/slash-commands/builtin-session.ts#L544-L550)
+to choose a stored account for this session. Check `/usage`. Use
+`/session unpin` to let OMP choose again. Both logins can share one profile.
+The installer leaves authentication, keys and history in place.
+
+F6 picks a temporary model, F7 toggles plan mode and session deletion has
+no default shortcut. The status line shows the profile, provider, repo,
+usage and context. Plain `omp` keeps native project precedence. The optional
+managed launchers `omp1` (default) and `omp2` (`ultra2`) apply policy over
+project settings at startup and reject conflicting flags and merged
+auto-approval rules. Use a second profile only for separate settings,
+logins and journals. Review interactive settings edits as well.
 Operational skills are manual. MCP discovery stays restricted. Run
 `omp-audit` or `bin/dotfiles-audit --agent omp` for a redacted readiness report.
 An installed database does not prove a working login. See
@@ -433,38 +438,36 @@ identity version, content deduplication and history retention are unchanged.
 
 ### Oh My Pi sessions
 
-The OMP extension records the interactive parent, its start time, foreground
-terminal and tmux socket/pane. The writer checks two samples and the session
-header before marking a row exact. `OM` identifies the default profile and
-`O2` identifies `ultra2`. Use `tt title` for the task and `tt sync` after a
-worktree change. The activity indicator follows OMP events and respects pane
-markers. External terminals appear in `tt outside` for manual review only.
+Start `omp` in tmux and use `tt` as usual. The hook at
+`~/.omp/agent/extensions/tt.ts` records the interactive parent, start time,
+foreground terminal and tmux socket/pane. Use `tt title` for the task and
+`tt sync` after changing worktrees. The activity indicator respects pane
+markers. `OM` and `O2` identify profiles, so either account can show `OM`.
 
-If the active `tt` is older or locally modified, the OMP installer also
-provides a manual command with its own `omp-cockpit.tsv` and history.
-It uses the same writer lock. The existing autosave job keeps its original
-version and paths. The manual map covers the whole server.
+The normal autosave and `tt codex-snapshot` include OMP when the integrated
+`tt`, `tt-codex-snapshot-writer` and `tt-omp-session` are installed together.
+Sessions started before the hook loaded can remain unresolved. The writer
+checks two samples and the journal header before marking a row exact.
 
 ```sh
-tt-omp save
-tt-omp history
-tt-omp preview <saved-map>
-tt-omp outside <saved-map>
-tt-omp restore <session:window.pane> <saved-map>
+tt snapshot-history codex-cockpit
+tt restore-preview <snapshot>
+tt codex-restore pane <session:window.pane> <snapshot>
 ```
 
-The last command prints a dry run and a digest. Check the entire map, current
-server, selected conversation and other owners before adding
-`--execute <reviewed-sha256>`. This command accepts only one exact OMP
-row in an existing dead pane. It cannot rebuild a server.
+The last command is a dry run. Review the full map, exact journal, live
+owners and selected pane before authorizing recovery. The saved guard
+checks UUID, profile, working directory, inode and header. It refuses
+continuations, missing or replaced files and ambiguous owners. Confirm
+the provider account in OMP after recovery. External terminals appear in
+`tt outside` for manual review only. Never resume by most recent directory.
+Keep journals, artifacts and authentication available separately.
 
-For the integrated writer, run `tt restore-preview <snapshot>` first. The saved command names the native
-file and a guard that checks its UUID, profile, working directory, inode and
-header. Recovery refuses continuations, a missing or replaced file, and
-ambiguous owners. Verify active sessions before a recovery. A copied file on
-a different disk needs a fresh identity check and manual selection.
-Never resume by most recent directory. A snapshot alone cannot replace the
-transcript, its artifacts or authentication.
+On an older host, `tt-omp` is an optional manual helper with a separate
+`omp-cockpit.tsv` and history. It shares the writer lock. Its `save`,
+`history`, `preview` and `outside` commands use that separate map. Its
+`restore <session:window.pane> <saved-map>` dry run covers one exact OMP
+row in an existing dead pane. It cannot rebuild a server.
 
 ## Credits
 

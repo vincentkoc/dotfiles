@@ -67,6 +67,9 @@ esac
         for agent in (self.own, self.other):
             self.assertFalse((agent / "agent.db").exists())
             self.assertTrue((agent / "extensions/tt.ts").is_file())
+            guidance = (agent / "AGENTS.md").read_text()
+            self.assertIn("`/session pin`", guidance)
+            self.assertNotIn("requires a deliberate profile switch", guidance)
             self.assertEqual((agent / "config.yml").stat().st_mode & 0o777, 0o600)
         self.assertTrue((self.home / ".local/share/omp-dotfiles/skills" / source.name).samefile(source))
         self.assertFalse((self.home / ".tmux.conf").exists())
