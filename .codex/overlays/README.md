@@ -1,10 +1,11 @@
 # Agent & Model Overlays
 
-Keep `.codex/AGENTS.md` lean, tool-agnostic, and focused on engineering + loop integrity.
-Put persona, harness-specific, and model-specific guidance in focused overlays here so headless coding workers never pay token overhead for unrelated instructions.
+`.codex/AGENTS.md` is auto-loaded by Codex (and Claude Code via `~/.claude/CLAUDE.md`). Keep all universal engineering rules and project overrides (`openclaw/*`, `morluto/rea`) there.
 
-| Overlay | Loaded by | Purpose |
+Files in this folder are **not** auto-loaded by Codex; they are loaded explicitly by a harness, skill, or `vstack` mode/worker wrapper so headless coding workers never pay token overhead for unrelated persona or other-model guidance.
+
+| Overlay | Intended loader | Purpose |
 |---|---|---|
-| `kitsune-openclaw.md` | OpenClaw / Kitsune assistant workspaces | Kitsune persona/voice + OpenClaw & `morluto/rea` repo overrides |
-| `gpt-6.x.md` | GPT-6.x coding workers & `/goal` loops | Guardrails against checkbox theatre, metric laundering, and local-patch drift |
-| `claude.md` | Claude Code / Opus / Sonnet sessions | Action bias, literal-scope reminders, and concise evidence grounding |
+| `kitsune.md` | OpenClaw workspace `SOUL.md` / assistant config | Kitsune persona & voice (kept out of coding workers) |
+| `gpt-6.x.md` | `vstack` / Codex worker kickoffs | Guardrails against checkbox theatre, metric laundering, and local-patch drift |
+| `claude.md` | `vstack` / Claude Code sessions | Action bias, literal-scope reminders, and concise evidence grounding |

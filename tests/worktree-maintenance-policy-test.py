@@ -20,22 +20,27 @@ for obsolete in (
         raise SystemExit(f"obsolete task policy remains: {obsolete}")
 
 for required in (
-    "Explicit state machines over implicit boolean soup",
-    "Property-based & differential testing",
-    "Never delete or soften a spec",
-    "No metric laundering",
-    "Pivot on plateau",
-    "Keep unattended runs moving",
+    "telegraph style",
+    "explicit typed state machines",
+    "property-based tests",
+    "never delete or soften a spec",
+    "never launder metrics",
+    "a plateau is not a stop",
+    "keep unattended runs moving",
+    "codex, claude, pi, openclaw",
+    "codex-daybreak",
     "task-runtime admit",
-    "Retain all agent session history",
-    "Never run `agent-worktree-maintain` automatically",
-    "GIT_NO_LAZY_FETCH=1",
-    "use GitHub rebase merge",
+    "retain all agent session history",
+    "never run `agent-worktree-maintain` automatically",
+    "git_no_lazy_fetch=1",
+    "never use github rebase merge",
+    "### openclaw",
+    "### rea",
 ):
-    if required.lower() not in policy.lower():
+    if required not in policy.lower():
         raise SystemExit(f"missing core policy: {required}")
 
-for overlay in ("kitsune-openclaw.md", "gpt-6.x.md", "claude.md"):
+for overlay in ("kitsune.md", "gpt-6.x.md", "claude.md"):
     path = OVERLAYS / overlay
     if not path.is_file() or not path.read_text(encoding="utf-8").strip():
         raise SystemExit(f"missing or empty overlay: {path}")
