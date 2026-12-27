@@ -1074,6 +1074,11 @@ setup_mac_laptop_power() {
 }
 
 main() {
+    if [[ "${1:-}" == "--omp" ]]; then
+        shift
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/bin/omp-setup" "$@"
+        return
+    fi
     echo ""
     info "Platform: $(platform_name)"
     if [[ "$(platform_name)" == wsl ]]; then

@@ -7165,6 +7165,23 @@ class SubmodulePlanTests(unittest.TestCase):
             self.plan()
         self.assert_intact()
 
+    def test_omp_and_pi_history_block_disposal(self):
+        for name in (".omp/profiles/ultra2/agent/sessions", ".pi/agent/sessions"):
+            with self.subTest(name=name):
+                history = self.wt / self.names[0] / name
+                history.mkdir(parents=True)
+                entry = history / "session.jsonl"
+                entry.write_text("synthetic history\n")
+                with self.assertRaisesRegex(FINISH.Retain, "disposal-protected-history"):
+                    self.plan()
+                self.assertTrue(entry.is_file())
+                self.assert_intact()
+                # Only the test's synthetic file and its otherwise empty parents.
+                entry.unlink()
+                while history != self.wt / self.names[0]:
+                    history.rmdir()
+                    history = history.parent
+
     def test_hardlinked_source_is_not_private(self):
         os.link(self.residue, self.base / "shared-residue")
         with self.assertRaisesRegex(FINISH.Retain, "disposal-shared-file"):

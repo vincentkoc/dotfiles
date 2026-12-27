@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${1:-}" == --agent ]]; then
+  [[ "$#" == 2 && "${2:-}" == omp ]] || { echo 'usage: dotfiles-audit [--agent omp]' >&2; exit 2; }
+  exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/omp-setup" audit
+fi
+
 platform="$(dotfiles-platform)"
 failures=0
 status() {
@@ -17,6 +22,6 @@ for command in zsh git curl tmux rg fzf; do
 done
 if [[ "$platform" == wsl ]]; then
   if mountpoint -q /mnt/c 2>/dev/null; then status windows_drive drift; else status windows_drive ready; fi
-  [[ "$SHELL" == */zsh ]] && status default_shell ready || status default_shell drift
+  if [[ "$SHELL" == */zsh ]]; then status default_shell ready; else status default_shell drift; fi
 fi
 exit "$failures"
