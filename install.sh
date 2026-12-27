@@ -1071,6 +1071,21 @@ setup_openclaw_symlinks() {
     fi
 }
 
+setup_vstack_delegation() {
+    local candidate sync_bin
+    for candidate in "${VSTACK_DIR:-}" "$HOME/GIT/_Perso/vstack" "$HOME/GIT/_Perso/dotskills"; do
+        [[ -n "$candidate" ]] || continue
+        sync_bin="$candidate/bin/vstack-sync"
+        if [[ -f "$sync_bin" && -x "$sync_bin" ]]; then
+            info "Running vstack AI harness sync from $candidate"
+            "$sync_bin" || return $?
+            success "vstack AI harness sync complete"
+            return 0
+        fi
+    done
+    info "vstack/dotskills not found; skipping AI harness sync (set VSTACK_DIR or clone to ~/GIT/_Perso/vstack)"
+}
+
 setup_mac_laptop_power() {
     if [[ "$(uname)" != "Darwin" ]]; then
         return
@@ -1127,6 +1142,7 @@ main() {
     ensure_ssh_signing_trust_file
     setup_codex_dotfiles
     setup_claude_dotfiles
+    setup_vstack_delegation
     setup_terminal_glyph_font
     setup_ghostty_config
     setup_iterm_preferences

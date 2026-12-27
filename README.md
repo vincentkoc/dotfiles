@@ -14,12 +14,17 @@ It prefers the canonical checkout, then an existing `~/.dotfiles`, before the
 platform default. A Git-based fzf install downloads and verifies the executable;
 shared shell exports add its binary directory without replacing fzf shell files.
 
+Portable AI harness configs now live in `dotskills`/`vstack`, while this
+repository focuses on OS, shell, tmux, Git, Mackup, and Natilius setup. When
+`bin/vstack-sync` is executable under `$VSTACK_DIR`, `~/GIT/_Perso/vstack`,
+or `~/GIT/_Perso/dotskills`, `install.sh` delegates to it via
+`setup_vstack_delegation`.
+
 Codex and Claude Code share the global instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
-Model and persona overlays live in [`.codex/overlays/`](.codex/overlays/README.md)
+Model overlays live in [`.codex/overlays/`](.codex/overlays/README.md)
 (linked to `$CODEX_HOME/overlays`):
 - `claude.md` is linked to `~/.claude/rules/claude-overlay.md` (auto-loaded by Claude Code).
 - `gpt-6.x.md` is composed into `~/.codex/AGENTS.override.md` by `fleet-credentials refresh`.
-- `kitsune.md` is the canonical persona source for OpenClaw `SOUL.md` (kept out of coding workers).
 
 Claude setup links `.codex/AGENTS.md` to
 [`~/.claude/CLAUDE.md`](https://code.claude.com/docs/en/memory#choose-where-to-put-claudemd-files)

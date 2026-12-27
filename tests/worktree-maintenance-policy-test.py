@@ -49,7 +49,7 @@ for required in (
     if required not in policy.lower():
         raise SystemExit(f"missing core policy: {required}")
 
-for overlay in ("kitsune.md", "gpt-6.x.md", "claude.md"):
+for overlay in ("gpt-6.x.md", "claude.md"):
     path = OVERLAYS / overlay
     if not path.is_file() or not path.read_text(encoding="utf-8").strip():
         raise SystemExit(f"missing or empty overlay: {path}")
