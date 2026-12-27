@@ -82,6 +82,11 @@ esac
         self.assertIn("omp.ultra2.approval=ready", report)
         self.assertIn("omp.tokscale.filter=disabled", report)
         self.assertIn("omp.ultra2.login=missing", report)
+        self.assertEqual(report, self.cli(self.exes / "omp-audit"))
+        self.cli(self.exes / "omp-audit", "apply", good=False)
+        (self.other / "AGENTS.md").write_text("unexpected")
+        changed = self.cli(self.exes / "omp-audit", good=False)
+        self.assertIn("omp.ultra2.AGENTS.md=drift", changed)
 
     def test_merged_project_grants_are_checked(self):
         self.setup("apply")

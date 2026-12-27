@@ -106,8 +106,8 @@ The shortcuts apply the managed policy over project settings and reject
 conflicting launch flags and merged project auto-approval rules at startup.
 Use them in trusted repositories. A live settings edit still needs review.
 Plain `omp` keeps its native precedence.
-Operational skills are manual. MCP discovery stays restricted. Use
-`bin/dotfiles-audit --agent omp` for a redacted readiness report.
+Operational skills are manual. MCP discovery stays restricted. Run
+`omp-audit` or `bin/dotfiles-audit --agent omp` for a redacted readiness report.
 An installed database does not prove a working login. See
 [OMP recovery](#oh-my-pi-sessions) before relying on a saved pane.
 

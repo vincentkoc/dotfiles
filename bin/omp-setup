@@ -256,6 +256,7 @@ def plan(overlay=None, extra_files=None):
         if overlay.is_symlink() or not overlay.is_file():
             raise Refuse("expected a reviewed instruction file")
         instructions += b"\n" + overlay.read_bytes()
+    add(HOME / ".local/bin/omp-audit", Path(__file__).read_bytes(), 0o700)
     add(HOME / ".local/bin/tt-omp", (ROOT / "bin/tt-omp").read_bytes(), 0o700)
     for key in ("tt-omp-session", "agent-attn-set", "tt", "tt-codex-snapshot-writer"):
         add(LIB / key, (ROOT / "bin" / key).read_bytes(), 0o700)
@@ -344,26 +345,55 @@ def audit():
         status("omp.binary", "ready" if installed.startswith("19.") else "unverified")
     except (Refuse, OSError, subprocess.SubprocessError):
         status("omp.binary", "missing")
+    receipt = current(RECEIPT)
+    registered = json.loads(receipt[0]).get("files", {}) if receipt else {}
+
+    def managed(path, mode=0o700):
+        found = current(path)
+        if not found:
+            return "missing"
+        return "ready" if found[1] == mode and registered.get(label(path)) == digest(found[0]) else "drift"
+
+    for name in ("omp1", "omp2", "omp-audit"):
+        status("omp.launcher." + name, managed(HOME / ".local/bin" / name))
+    status("omp.policy", managed(LIB / "policy.yml", 0o600))
+    for name in ("omp-api", "omp-usage", "omp-backup"):
+        key = "omp." + name[4:] + ".helper"
+        status(key, managed(HOME / ".local/bin" / name), "~/.local/bin/" + name in registered)
+    binding = current(PROFILES["default"] / "keybindings.yml")
+    keys = mapping(binding[0]) if binding else {}
+    status("omp.keybindings", "ready" if keys.get("app.session.delete") == [] and
+           "F6" in keys.get("app.model.selectTemporary", []) and "F7" in keys.get("app.plan.toggle", [])
+           else "custom" if binding else "missing", False)
     for profile, agent in PROFILES.items():
         prefix = "omp." + profile + "."
         saved = current(agent / "config.yml")
         status(prefix + "settings", "ready" if saved and saved[1] == 0o600 else "missing" if not saved else "drift")
         conf = mapping(saved[0]) if saved else {}
         status(prefix + "approval", "ready" if conf.get("tools", {}).get("approvalMode") == "always-ask-cached" else "drift")
+        retention = ("archive", "blobs", "stale", "compress", "strip", "autoCompress")
+        status(prefix + "history", "ready" if all(conf.get("gc", {}).get(k) is False for k in retention) else "drift")
+        fallback = ("modelFallback", "rateLimitWalksChain", "usageAwareFallback")
+        status(prefix + "fallback", "ready" if all(conf.get("retry", {}).get(k) is False for k in fallback) else "drift")
         status(prefix + "provider", "ready" if conf.get("modelRoles", {}).get("default", "").startswith("google-ai-ultra/") else "unverified", False)
         status(prefix + "login", "unverified" if (agent / "agent.db").is_file() else "missing", False)
         for name in ("AGENTS.md", "extensions/tt.ts"):
-            status(prefix + name, "ready" if current(agent / name) else "missing")
+            status(prefix + name, managed(agent / name, 0o600))
         for name in EXTRA_SKILLS:
             present = (HOME / ".agents/skills" / name / "SKILL.md").is_file() or any(
                 Path(p) == SKILLS and (SKILLS / name / "SKILL.md").is_file()
                 for p in conf.get("skills", {}).get("customDirectories", []))
             status(prefix + "skill." + name, "ready" if present else "missing", False)
-        status(prefix + "mcp", "disabled" if conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"] else "unverified", False)
+        locked = (conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"]
+                  and conf.get("mcp", {}).get("enableProjectConfig") is False)
+        status(prefix + "mcp", "disabled" if locked else "unverified", False)
+        if not locked:
+            failures.append(prefix + "mcp")
         for name in ("tokenjuice", "@plannotator/pi-extension", "@mcuste/pi-diagram"):
             status(prefix + name, "present" if (agent.parent / "plugins/node_modules" / name / "package.json").is_file() else "missing", False)
     manual = [HOME / ".local/bin/tt-omp", LIB / "tt", LIB / "tt-omp-session", LIB / "tt-codex-snapshot-writer"]
-    status("omp.tt.manual", "ready" if all(current(p) and os.access(p, os.X_OK) for p in manual) else "missing", False)
+    manual_checks = [managed(path) for path in manual]
+    status("omp.tt.manual", next((s for s in manual_checks if s != "ready"), "ready"))
     tt = shutil.which("tt")
     writer = Path(tt).resolve().with_name("tt-codex-snapshot-writer") if tt else None
     status("omp.tt", "ready" if writer and writer.is_file() and b"def omp_sample(" in writer.read_bytes()
@@ -383,6 +413,10 @@ def audit():
 
 
 def main():
+    if Path(__file__).name == "omp-audit":
+        if len(sys.argv) != 1:
+            raise Refuse("usage: omp-audit")
+        return audit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "apply", "audit", "binary"), nargs="?", default="plan")
     parser.add_argument("--overlay", type=Path)
