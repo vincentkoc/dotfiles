@@ -33,6 +33,8 @@ on:
       - "bin/gwt-storage"
       - "bin/tt"
       - "bin/tt-codex-snapshot-writer"
+      - "bin/tt-omp*"
+      - "tests/tt-omp-test.py"
       - "functions/system/deepclean.zsh"
       - "functions/gwt/**"
       - "git-sparse/**"
@@ -97,4 +99,5 @@ jobs:
           python3 tests/quickssh-test.py
           bash tests/openclaw-state-backup-test.sh
           python3 tests/tt-safety-test.py
+          python3 tests/tt-omp-test.py
           bash tests/tt-codex-snapshot-live-test.sh

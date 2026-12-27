@@ -161,7 +161,9 @@ STATE_HOME = pathlib.Path(
     os.environ.get("XDG_STATE_HOME", str(pathlib.Path.home() / ".local" / "state"))
 )
 LOCK_PATH = STATE_HOME / "tt" / "codex-cockpit.lock"
-HISTORY_DIR = STATE_HOME / "tt" / "history" / "codex-cockpit"
+HISTORY_DIR = STATE_HOME / "tt" / "history" / (
+    "omp-cockpit" if OUTPUT == STATE_HOME / "tt" / "omp-cockpit.tsv" else "codex-cockpit"
+)
 SID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
@@ -2156,6 +2158,11 @@ def verify_omp_launch(command, cwd, pane_id, server):
 def recovery_shell_command(command):
     # Existing servers keep their environment. Scrub only the restored process
     # and its fallback shell; tmux -e cannot remove inherited variables.
+    if command.startswith("tt-omp-session "):
+        # Saved commands are relocatable. Execution uses the verified sibling
+        # even when the server has a stale PATH or a different tt installation.
+        helper = pathlib.Path(__file__).resolve().with_name("tt-omp-session")
+        command = shlex.quote(str(helper)) + command[len("tt-omp-session"):]
     program = f"exec {shlex.quote(LOGIN_SHELL)} -il"
     if command:
         program = f"{command}; {program}"
@@ -2454,9 +2461,20 @@ def restore_markers(source, session, mode):
             raise SnapshotError("pane identity changed during marker repair; stopped")
 
 
-def restore_dead(source, mode, selector):
+def restore_dead(source, mode, selector, omp_review=None):
     text = read_document(source)
     rows = validate_recovery(text, "codex", mode, selector)
+    if omp_review is not None:
+        if mode != "pane" or len(rows) != 1 or rows[0][1] != "omp" or rows[0][6] != "exact":
+            raise SnapshotError("expected one exact OMP pane")
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if omp_review == "preview":
+            row = rows[0]
+            print(f"dry run\t{row[0]}\t{row[2]}\t{row[7]}")
+            print(f"reviewed-sha256={digest}")
+            return
+        if omp_review != digest:
+            raise SnapshotError("review the current OMP snapshot before launch")
     colors = saved_markers(text)
     saved = saved_restore_identity(text)
     current = restore_identity()
@@ -2842,7 +2860,7 @@ def main():
 def dispatch():
     global DEADLINE, _outside_worker
     if sys.argv[1:2] in (
-        ["--freeze-recovery"], ["--restore-dead"], ["--preview-omp"],
+        ["--freeze-recovery"], ["--restore-dead"], ["--preview-omp"], ["--omp-pane"],
         ["--recover-cold"], ["--verify-cold-completion"], ["--restore-markers"], ["--preview-markers"],
     ):
         try:
@@ -2850,6 +2868,8 @@ def dispatch():
                 print(freeze_recovery(*sys.argv[2:]))
             elif sys.argv[1] == "--restore-dead" and len(sys.argv) == 5:
                 restore_dead(*sys.argv[2:])
+            elif sys.argv[1] == "--omp-pane" and len(sys.argv) == 5:
+                restore_dead(sys.argv[2], "pane", sys.argv[3], sys.argv[4])
             elif sys.argv[1] == "--restore-markers" and len(sys.argv) == 5:
                 restore_markers(*sys.argv[2:])
             elif sys.argv[1] == "--preview-omp" and len(sys.argv) == 5:

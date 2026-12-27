@@ -5,6 +5,7 @@ from collections import defaultdict
 import importlib.machinery
 import importlib.util
 import json
+import shutil
 import os
 from pathlib import Path
 import shlex
@@ -231,6 +232,42 @@ class SessionTests(unittest.TestCase):
         self.bind(1, self.session(OTHER), OTHER)
         with self.assertRaises(writer.SnapshotError):
             writer.verify_omp_launch(command, self.cwd, "%1", SERVER)
+
+    def test_manual_sidecar_does_not_need_live_tt_or_old_path(self):
+        row, = self.capture()
+        command = writer.omp_resume(row[7], self.cwd, SID)[0]
+        shell = writer.recovery_shell_command(command)[-1]
+        self.assertEqual(shlex.split(shell)[0], str(BIN / "tt-omp-session"))
+        home = self.home
+        lib = home / ".local/lib/omp-dotfiles"
+        lib.mkdir(parents=True)
+        for name in ("tt", "tt-codex-snapshot-writer", "tt-omp-session"):
+            shutil.copy2(BIN / name, lib / name)
+        shared = self.state.parent / "codex-cockpit.tsv"
+        shared.write_text("keep shared state")
+        source = self.state.parent / "history/omp-cockpit/test.tsv"
+        source.parent.mkdir(parents=True)
+        source.write_text(self.document(row))
+        def run(*args, ok=True):
+            result = subprocess.run([BIN / "tt-omp", *args], env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return result.stdout
+        self.assertEqual(run("history").strip(), str(source))
+        self.assertIn("omp --resume", run("preview", source))
+        preview = run("restore", row[0], source)
+        self.assertIn(SID, preview)
+        self.assertIn("reviewed-sha256=", preview)
+        run("restore", "fixture:1.2", source, ok=False)
+        run("restore", row[0], shared, ok=False)
+        run("restore", row[0], source, "--execute", "stale", ok=False)
+        self.assertEqual(source.read_text(), self.document(row))
+        self.assertEqual(shared.read_text(), "keep shared state")
+        fake = lib / "tt-codex-snapshot-writer"
+        fake.write_text('#!/bin/sh\n[ "$TT_SNAPSHOT_HISTORY_MAX" = "-1" ] && echo "captured" > "$1"\n')
+        self.assertEqual(run("save").strip(), str(self.state.parent / "omp-cockpit.tsv"))
+        self.assertEqual((self.state.parent / "omp-cockpit.tsv").read_text(), "captured\n")
+        self.assertEqual(shared.read_text(), "keep shared state")
 
     def test_preview_dry_run_and_omp_topology_gate(self):
         row, = self.capture()

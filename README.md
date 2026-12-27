@@ -440,7 +440,25 @@ header before marking a row exact. `OM` identifies the default profile and
 worktree change. The activity indicator follows OMP events and respects pane
 markers. External terminals appear in `tt outside` for manual review only.
 
-Run `tt restore-preview <snapshot>` first. The saved command names the native
+If the active `tt` is older or locally modified, the OMP installer also
+provides a manual command with its own `omp-cockpit.tsv` and history.
+It uses the same writer lock. The existing autosave job keeps its original
+version and paths. The manual map covers the whole server.
+
+```sh
+tt-omp save
+tt-omp history
+tt-omp preview <saved-map>
+tt-omp outside <saved-map>
+tt-omp restore <session:window.pane> <saved-map>
+```
+
+The last command prints a dry run and a digest. Check the entire map, current
+server, selected conversation and other owners before adding
+`--execute <reviewed-sha256>`. This command accepts only one exact OMP
+row in an existing dead pane. It cannot rebuild a server.
+
+For the integrated writer, run `tt restore-preview <snapshot>` first. The saved command names the native
 file and a guard that checks its UUID, profile, working directory, inode and
 header. Recovery refuses continuations, a missing or replaced file, and
 ambiguous owners. Verify active sessions before a recovery. A copied file on

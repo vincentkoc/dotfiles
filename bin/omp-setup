@@ -256,7 +256,8 @@ def plan(overlay=None, extra_files=None):
         if overlay.is_symlink() or not overlay.is_file():
             raise Refuse("expected a reviewed instruction file")
         instructions += b"\n" + overlay.read_bytes()
-    for key in ("tt-omp-session", "agent-attn-set"):
+    add(HOME / ".local/bin/tt-omp", (ROOT / "bin/tt-omp").read_bytes(), 0o700)
+    for key in ("tt-omp-session", "agent-attn-set", "tt", "tt-codex-snapshot-writer"):
         add(LIB / key, (ROOT / "bin" / key).read_bytes(), 0o700)
     policy = json.loads((BASE / "defaults.json").read_bytes())
     policy = {key: policy[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
@@ -361,6 +362,8 @@ def audit():
         status(prefix + "mcp", "disabled" if conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"] else "unverified", False)
         for name in ("tokenjuice", "@plannotator/pi-extension", "@mcuste/pi-diagram"):
             status(prefix + name, "present" if (agent.parent / "plugins/node_modules" / name / "package.json").is_file() else "missing", False)
+    manual = [HOME / ".local/bin/tt-omp", LIB / "tt", LIB / "tt-omp-session", LIB / "tt-codex-snapshot-writer"]
+    status("omp.tt.manual", "ready" if all(current(p) and os.access(p, os.X_OK) for p in manual) else "missing", False)
     tt = shutil.which("tt")
     writer = Path(tt).resolve().with_name("tt-codex-snapshot-writer") if tt else None
     status("omp.tt", "ready" if writer and writer.is_file() and b"def omp_sample(" in writer.read_bytes()
