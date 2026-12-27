@@ -628,6 +628,10 @@ setup_codex_dotfiles() {
 
     mkdir -p "$codex_home"
 
+    if [[ -d "$df_dir/.codex/overlays" ]]; then
+        link_dotfile "$df_dir/.codex/overlays" "$codex_home/overlays"
+    fi
+
     if [[ -f "$codex_agents_src" ]]; then
         link_dotfile "$codex_agents_src" "$codex_home/AGENTS.md"
         # Codex selects the override first. Managed copies append private rules
@@ -734,6 +738,11 @@ setup_claude_dotfiles() {
         link_dotfile "$df_dir/.codex/AGENTS.md" "$claude_dir/CLAUDE.md"
     else
         info "Preserving existing Claude Code instructions: $claude_dir/CLAUDE.md"
+    fi
+
+    if [[ -f "$df_dir/.codex/overlays/claude.md" ]]; then
+        mkdir -p "$claude_dir/rules"
+        link_dotfile "$df_dir/.codex/overlays/claude.md" "$claude_dir/rules/claude-overlay.md"
     fi
 
     if [[ "$(uname)" == "Darwin" ]] && command -v jq >/dev/null 2>&1; then

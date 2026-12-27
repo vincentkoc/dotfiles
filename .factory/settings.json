@@ -1,8 +1,8 @@
 // Factory CLI Settings
 // This file contains your Factory CLI configuration.
 {
-  "model": "gpt-5-codex",
-  "reasoningEffort": "none",
+  "model": "gpt-6.3-astra",
+  "reasoningEffort": "high",
   "cloudSessionSync": true,
   "diffMode": "github",
   "ideExtensionPromptedAt": {
