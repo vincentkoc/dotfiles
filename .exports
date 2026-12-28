@@ -394,6 +394,15 @@ path_prepend "$HOME/.local/bin"
 path_remove "$DOTFILES_BIN_ROOT"
 path_prepend "$DOTFILES_BIN_ROOT"
 
+# Wrap only the registered macOS ClawSweeper install. Other installations
+# keep their normal PATH lookup.
+if [[ "$IS_MACOS" == true ]]; then
+    path_remove "$DOTFILES_BIN_ROOT/clawsweeper-macos"
+    if [[ -x "$HOME/.local/bin/clawsweeper" && -x "$DOTFILES_BIN_ROOT/clawsweeper-macos/clawsweeper" ]]; then
+        path_prepend "$DOTFILES_BIN_ROOT/clawsweeper-macos"
+    fi
+fi
+
 # AWS
 export AWS_SDK_LOAD_CONFIG=1
 

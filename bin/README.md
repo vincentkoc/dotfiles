@@ -8,6 +8,7 @@ Top-level wrappers:
 - `agent-worktree-maintain`
 - `agent-worktree-purge`
 - `claude-managed-settings` - keep local Claude settings and safely apply the statistics-off policy
+- `clawsweeper-macos/clawsweeper` - keep the selected dotfiles Codex wrapper on one official macOS release during a local review
 - `codex` - launch the installed CLI, preserving inherited GitHub credentials and filling missing token variables from native `gh` when available; supports opt-in constrained-network and heavy-work admission controls
 - `codex-github-mcp` - start GitHub MCP over stdio with inherited credentials or native `gh` authentication; forwards extra server arguments
 - `codex-hooks` - render the effective hooks file from stable integration fragments while preserving unknown user hooks and concurrent-edit safety
@@ -252,6 +253,16 @@ The general `codex` launcher only forwards inherited tokens and never retrieves
 credentials, including for ordinary interactive, exec, and resume launches.
 HTTP GitHub MCP configurations must receive their bearer token explicitly from
 the launching environment; use the stdio launcher above for native CLI lookup.
+
+On macOS, the shell registers a `clawsweeper` command when the package CLI
+exists at `~/.local/bin/clawsweeper`. When a review selects the dotfiles
+`codex` wrapper, for example with `CODEX_BIN="$HOME/bin/codex" clawsweeper review`,
+the command resolves the official standalone release before ClawSweeper creates
+its private profile. Each new review picks up the current release. Profile
+settings, including an opted-in model catalog, follow ClawSweeper's normal
+projection. An explicit native `CODEX_BIN` keeps its existing behavior.
+Invoking the package by absolute path or from its source checkout bypasses
+this shell registration.
 
 `codex --constrained-network` forwards the natively supported
 `--disable unbounded_connection_retries` flag. It is opt-in and does not promise
