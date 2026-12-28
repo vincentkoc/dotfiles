@@ -5484,18 +5484,48 @@ class FinalizedRemovalTests(unittest.TestCase):
         self.assertNotEqual(intent["sibling_identities"][str(self.legacy)]["path_id"],
                             result["sibling_identities_after"][str(self.legacy)]["path_id"])
 
-    def test_failed_sibling_readback_keeps_successful_child_and_target_absence_facts(self):
-        capture = FINISH.sibling_identities
-        calls = []
+    def failed_sibling_readback(self, error, *, expired=False, secondary=None):
+        capture, supervise = FINISH.sibling_identities, FINISH.safety().supervise
+        calls, children = [], []
+        branch, _, tip = self.other_recovery_branch()
+        artifacts = self.artifacts()
+        donor = self.base / "dependency-donor"
+        donor.mkdir()
+        (donor / "keep").write_text("shared dependency\n")
+        (self.wt / "node_modules").symlink_to(donor, target_is_directory=True)
+        (artifacts / "external").symlink_to(donor, target_is_directory=True)
+
+        def remove_and_lose_pointer(command, **kwargs):
+            result = supervise(command, **kwargs)
+            if "worktree" in command and "remove" in command:
+                children.append(result)
+                (self.legacy / ".git").unlink()
+            return result
 
         def unavailable_after(*args):
             calls.append(args)
             if len(calls) == 2:
-                raise FINISH.Retain("sibling-readback-unavailable")
+                if expired:
+                    FINISH.safety().DEADLINE = time.monotonic() - 1
+                raise error
             return capture(*args)
 
-        with mock.patch.object(FINISH, "sibling_identities", side_effect=unavailable_after):
-            code, rows = self.remove()
+        validate = FINISH.QualificationFetchLease.validate
+        sweeps = []
+
+        def final_lease(lease):
+            if len(calls) == 2:
+                sweeps.append(None)
+                if secondary is not None:
+                    secondary(branch)
+            return validate(lease)
+
+        with mock.patch.object(FINISH, "sibling_identities", side_effect=unavailable_after), \
+                mock.patch.object(FINISH.safety(), "supervise", side_effect=remove_and_lose_pointer), \
+                mock.patch.object(FINISH.QualificationFetchLease, "validate", final_lease), \
+                mock.patch.object(FINISH, "manual_holders"):
+            code, rows = self.call("remove", "--finalized", "--discard-ignored", ".crabbox",
+                                   "--discard-ignored", "node_modules", "--preserve-ref", branch)
         self.assertEqual(code, 1)
         self.assertEqual(rows[0]["checkout"], "unknown")
         status = self.call("status")[1][0]
@@ -5503,12 +5533,289 @@ class FinalizedRemovalTests(unittest.TestCase):
         self.assertEqual(status["retirement_state"], "incomplete")
         self.assertNotEqual(status["reason"], "finalized-task-worktree-removed")
         with FINISH.ledger(self.state) as db:
-            result = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
-        self.assertEqual(result["reason"], "sibling-readback-unavailable")
+            original = dict(FINISH.retirement(db, FINISH.get_row(db, self.wt)))
+        result = json.loads(original["result"])
+        self.assertEqual(result["reason"], str(error) if isinstance(error, FINISH.Retain)
+                         else "removal-readback-unknown")
+        self.assertEqual(len(children), 1)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(result["child"]["returncode"], 0)
+        self.assertIs(result["child"]["reaped"], True)
+        self.assertIs(result["child"]["group_absent"], True)
         self.assertTrue(all(result[key] for key in ("path_absent", "admin_absent", "registration_absent")))
         self.assertTrue(result["siblings_after"])
+        self.assertIs(result["sibling_comparison"]["preserved"], False)
+        delta, = result["sibling_comparison"]["changes"]
+        self.assertEqual((delta["path"], delta["kind"]), (str(self.legacy), "registration"))
+        self.assertIn("prunable", delta["fields"])
         self.assertNotIn("sibling_identities_after", result)
+        self.assertNotIn("siblings_preserved", result)
+        self.assertEqual(len(sweeps), 0 if expired else 1)
+        for key in ("branch_preserved", "branch_reflog_preserved", "dependency_preserved",
+                    "discarded_link_targets_preserved", "preserved_refs_after"):
+            if expired or secondary is not None:
+                self.assertNotIn(key, result)
+            else:
+                self.assertTrue(result[key])
+        if not expired and secondary is None:
+            self.assertEqual(result["preserved_refs_after"][branch]["head"], tip)
+        self.assertEqual((donor / "keep").read_text(), "shared dependency\n")
+        intent = json.loads(original["intent"])
+        with self.assertRaisesRegex(FINISH.Retain, "original-removal-not-qualified"):
+            self.call("reconcile", "--intent-id", intent["id"], "--generation", str(original["generation"]),
+                      "--intent-sha256", hashlib.sha256(original["intent"].encode()).hexdigest(),
+                      "--result-sha256", hashlib.sha256(original["result"].encode()).hexdigest())
+        with FINISH.ledger(self.state) as db:
+            self.assertEqual(dict(FINISH.retirement(db, FINISH.get_row(db, self.wt))), original)
+
+    def test_failed_sibling_readback_keeps_successful_child_and_target_absence_facts(self):
+        self.failed_sibling_readback(FINISH.Retain("sibling-readback-unavailable"))
+
+    def test_missing_sibling_readback_keeps_independent_target_proof(self):
+        self.failed_sibling_readback(FileNotFoundError(errno.ENOENT, "fixture sibling missing"))
+
+    def test_denied_sibling_readback_keeps_independent_target_proof(self):
+        self.failed_sibling_readback(PermissionError(errno.EACCES, "fixture sibling denied"))
+
+    def test_invalid_sibling_readback_keeps_independent_target_proof(self):
+        self.failed_sibling_readback(ValueError("fixture sibling invalid"))
+
+    def test_expired_sibling_readback_does_not_start_target_sweep(self):
+        self.failed_sibling_readback(FINISH.Retain("sibling-readback-unavailable"), expired=True)
+
+    def test_secondary_readback_error_keeps_original_reason_without_partial_proof(self):
+        def fail(_branch):
+            raise OSError(errno.EIO, "fixture final lease unavailable")
+        self.failed_sibling_readback(FINISH.Retain("sibling-readback-unavailable"), secondary=fail)
+
+    def test_unexpected_secondary_error_cannot_mask_original_sibling_error(self):
+        def fail(_branch):
+            raise RuntimeError("fixture final lease failure")
+        self.failed_sibling_readback(FINISH.Retain("sibling-readback-unavailable"), secondary=fail)
+
+    def sibling_sweep_ref_drift(self, fail):
+        branch, _, tip = self.other_recovery_branch()
+        capture, calls = FINISH.sibling_identities, []
+
+        def drift_during_sweep(*args):
+            calls.append(args)
+            identities = capture(*args)
+            if len(calls) == 2:
+                git(self.repo, "update-ref", branch, self.head)
+                if fail:
+                    raise FINISH.Retain("sibling-readback-unavailable")
+            return identities
+
+        with mock.patch.object(FINISH, "sibling_identities", side_effect=drift_during_sweep), \
+                mock.patch.object(FINISH, "manual_holders"):
+            code, rows = self.call("remove", "--finalized", "--preserve-ref", branch)
+        self.assertEqual((code, rows[0]["checkout"], rows[0]["retirement_state"]), (1, "unknown", "incomplete"))
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(tip, self.head)
+        with FINISH.ledger(self.state) as db:
+            result = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
+        self.assertIs(result["branch_preserved"], False)
+        self.assertIs(result["branch_reflog_preserved"], False)
+        self.assertEqual(result["preserved_refs_after"][branch]["head"], self.head)
+        if fail:
+            self.assertEqual(result["reason"], "sibling-readback-unavailable")
+            self.assertNotIn("sibling_identities_after", result)
+            self.assertNotIn("siblings_preserved", result)
+        else:
+            self.assertEqual(result["reason"], "removal-incomplete")
+            self.assertTrue(result["sibling_identities_after"])
+            self.assertIs(result["siblings_preserved"], True)
+
+    def test_ref_drift_during_successful_sibling_sweep_is_observed_afterward(self):
+        self.sibling_sweep_ref_drift(False)
+
+    def test_ref_drift_during_failed_sibling_sweep_is_observed_afterward(self):
+        self.sibling_sweep_ref_drift(True)
+
+    def test_failed_sibling_readback_preserves_shared_dependency(self):
+        (self.repo / ".git/info/exclude").write_text("node_modules\n")
+        donor = self.base / "dependency-donor"
+        donor.mkdir()
+        (donor / "keep").write_text("shared dependency\n")
+        (self.wt / "node_modules").symlink_to(donor, target_is_directory=True)
+        capture = FINISH.sibling_identities
+
+        def unavailable_after(*args):
+            if not self.wt.exists():
+                raise FINISH.Retain("sibling-readback-unavailable")
+            return capture(*args)
+
+        with mock.patch.object(FINISH, "sibling_identities", side_effect=unavailable_after):
+            result = self.finish("--release")[1][0]
+        self.assertEqual((result["checkout"], result["retirement_state"]), ("unknown", "incomplete"))
+        with FINISH.ledger(self.state) as db:
+            item = FINISH.retirement(db, FINISH.get_row(db, self.wt))
+            before = json.loads(item["intent"])["before"]
+            outcome = json.loads(item["result"])
+        self.assertEqual(before["contents"]["dependency"]["destination"], str(donor))
+        self.assertIs(outcome["dependency_preserved"], True)
+        self.assertEqual(FINISH.identity(donor), before["contents"]["dependency"]["identity"])
+        self.assertEqual((donor / "keep").read_text(), "shared dependency\n")
+
+    def target_absence_readback(self, key, error=None):
+        supervise, lstat = FINISH.safety().supervise, os.lstat
+        target = self.wt if key == "path_absent" else self.admin
+        children = []
+
+        def removed(command, **kwargs):
+            result = supervise(command, **kwargs)
+            if "worktree" in command and "remove" in command:
+                children.append(result)
+                if error is None:
+                    target.symlink_to(self.base / "missing-target", target_is_directory=True)
+            return result
+
+        def observe(path, *args, **kwargs):
+            if children and Path(path) == target and error is not None:
+                raise error
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(FINISH.safety(), "supervise", side_effect=removed), \
+                mock.patch.object(FINISH.os, "lstat", side_effect=observe):
+            code, rows = self.remove()
+        self.assertEqual((code, rows[0]["checkout"], rows[0]["retirement_state"]), (1, "unknown", "incomplete"))
+        self.assertEqual(len(children), 1)
+        with FINISH.ledger(self.state) as db:
+            result = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
+        if error is None:
+            self.assertIs(result[key], False)
+            self.assertTrue(target.is_symlink())
+        else:
+            self.assertNotIn(key, result)
+            self.assertEqual(result["reason"], "removal-readback-unknown")
+
+    def test_target_path_permission_error_is_not_absence(self):
+        self.target_absence_readback("path_absent", PermissionError(errno.EACCES, "fixture denied"))
+
+    def test_target_admin_permission_error_is_not_absence(self):
+        self.target_absence_readback("admin_absent", PermissionError(errno.EACCES, "fixture denied"))
+
+    def test_target_path_io_error_is_not_absence(self):
+        self.target_absence_readback("path_absent", OSError(errno.EIO, "fixture I/O"))
+
+    def test_target_admin_io_error_is_not_absence(self):
+        self.target_absence_readback("admin_absent", OSError(errno.EIO, "fixture I/O"))
+
+    def test_target_path_enotdir_is_not_absence(self):
+        self.target_absence_readback("path_absent", NotADirectoryError(errno.ENOTDIR, "fixture parent"))
+
+    def test_target_admin_enotdir_is_not_absence(self):
+        self.target_absence_readback("admin_absent", NotADirectoryError(errno.ENOTDIR, "fixture parent"))
+
+    def test_dangling_target_path_is_present(self):
+        self.target_absence_readback("path_absent")
+
+    def test_dangling_target_admin_is_present(self):
+        self.target_absence_readback("admin_absent")
+
+    def test_sibling_identity_admission_error_never_dispatches_native_removal(self):
+        with mock.patch.object(FINISH, "sibling_identities", side_effect=PermissionError(errno.EACCES, "fixture")), \
+                mock.patch.object(FINISH.safety(), "supervise", wraps=FINISH.safety().supervise) as children:
+            with self.assertRaises(PermissionError):
+                self.remove()
+        self.assertFalse(any("worktree" in call.args[0] and "remove" in call.args[0]
+                             for call in children.call_args_list))
+        self.assert_enrolled_locked()
+
+    def discarded_target_readback(self, *, supplemental=False, error=None, appeared=False, expired=False):
+        target = self.base / "missing-input"
+        (self.artifacts() / "external").symlink_to(target)
+        supervise, capture = FINISH.safety().supervise, FINISH.sibling_identities
+        admission, native_stat = FINISH.finalized_admission, os.stat
+        admissions, children, sweeps, observations = [], [], [], []
+
+        def admitted(*args, **kwargs):
+            result = admission(*args, **kwargs)
+            admissions.append(result)
+            return result
+
+        def removed(command, **kwargs):
+            result = supervise(command, **kwargs)
+            if "worktree" in command and "remove" in command:
+                children.append(result)
+                if appeared:
+                    target.write_text("new external target\n")
+            return result
+
+        def siblings(*args):
+            sweeps.append(args)
+            if supplemental and len(sweeps) == 2:
+                raise FINISH.Retain("sibling-readback-unavailable")
+            return capture(*args)
+
+        def observed(path, *args, **kwargs):
+            if children and Path(path) == target:
+                observations.append(None)
+                if expired:
+                    FINISH.safety().DEADLINE = time.monotonic() - 1
+                if error is not None:
+                    raise error
+            return native_stat(path, *args, **kwargs)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=admitted), \
+                mock.patch.object(FINISH.safety(), "supervise", side_effect=removed), \
+                mock.patch.object(FINISH, "sibling_identities", side_effect=siblings), \
+                mock.patch.object(FINISH.os, "stat", side_effect=observed):
+            code, rows = self.remove(".crabbox")
+        self.assertIs(admissions[0]["contents"]["discarded_links"][str(target)], None)
+        self.assertEqual(len(children), 1)
+        self.assertEqual(len(observations), 1)
+        unknown = supplemental or error is not None or appeared or expired
+        self.assertEqual((code, rows[0]["checkout"]), (1, "unknown") if unknown else (0, "removed"))
+        with FINISH.ledger(self.state) as db:
+            result = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
+        for key in ("branch_preserved", "branch_reflog_preserved", "preserved_refs_after",
+                    "dependency_preserved", "discarded_link_targets_preserved"):
+            if error is not None or expired:
+                self.assertNotIn(key, result)
+            else:
+                self.assertIn(key, result)
+        if error is None and not expired:
+            self.assertIs(result["discarded_link_targets_preserved"], not appeared)
+        if supplemental:
+            self.assertEqual(result["reason"], "sibling-readback-unavailable")
+            self.assertNotIn("sibling_identities_after", result)
+            self.assertNotIn("siblings_preserved", result)
+        elif error is not None or expired:
+            self.assertEqual(result["reason"], "admission-deadline" if expired else "removal-readback-unknown")
+        if appeared:
+            self.assertEqual(target.read_text(), "new external target\n")
+
+    def test_discarded_target_true_absence_preserves_normal_proof(self):
+        self.discarded_target_readback()
+
+    def test_discarded_target_true_absence_preserves_supplemental_proof(self):
+        self.discarded_target_readback(supplemental=True)
+
+    def test_discarded_target_appearance_is_negative_normal_proof(self):
+        self.discarded_target_readback(appeared=True)
+
+    def test_discarded_target_appearance_is_negative_supplemental_proof(self):
+        self.discarded_target_readback(supplemental=True, appeared=True)
+
+    def test_discarded_target_denied_read_publishes_no_normal_proof(self):
+        self.discarded_target_readback(error=PermissionError(errno.EACCES, "fixture target denied"))
+
+    def test_discarded_target_denied_read_publishes_no_supplemental_proof(self):
+        self.discarded_target_readback(supplemental=True,
+                                       error=PermissionError(errno.EACCES, "fixture target denied"))
+
+    def test_discarded_target_io_error_publishes_no_normal_proof(self):
+        self.discarded_target_readback(error=OSError(errno.EIO, "fixture target I/O"))
+
+    def test_discarded_target_io_error_publishes_no_supplemental_proof(self):
+        self.discarded_target_readback(supplemental=True, error=OSError(errno.EIO, "fixture target I/O"))
+
+    def test_discarded_target_expired_read_publishes_no_normal_proof(self):
+        self.discarded_target_readback(expired=True)
+
+    def test_discarded_target_expired_read_publishes_no_supplemental_proof(self):
+        self.discarded_target_readback(supplemental=True, expired=True)
 
     def test_finalized_evidence_disposal_preserves_branch_and_skips_automatic_policy(self):
         git(self.repo, "config", "extensions.worktreeConfig", "true")
