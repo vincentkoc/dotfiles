@@ -21,7 +21,8 @@ loader.exec_module(privacy)
 
 
 class FakeRunner:
-    def __init__(self, counts=None, restart_code=0, on_restart=None):
+    def __init__(self, counts=None, restart_code=0, on_restart=None, never_respawn=False):
+        self.never_respawn = never_respawn
         self.counts = counts or {}
         self.restart_code = restart_code
         self.on_restart = on_restart
@@ -31,12 +32,14 @@ class FakeRunner:
         self.calls.append(argv)
         if argv[0] == "/usr/bin/mdfind":
             return subprocess.CompletedProcess(argv, 0, str(self.counts.get(argv[2], 0)) + "\n", "")
+        if argv[0] == "/usr/bin/pgrep":
+            return subprocess.CompletedProcess(argv, 1 if self.never_respawn else 0, "", "")
         if self.on_restart:
             self.on_restart()
         return subprocess.CompletedProcess(argv, self.restart_code, "", "boom" if self.restart_code else "")
 
     def restarts(self):
-        return [call for call in self.calls if call[0] == "/bin/launchctl"]
+        return [call for call in self.calls if call[0] == "/usr/bin/pkill"]
 
 
 def no_sleep(_):
@@ -167,7 +170,21 @@ class SpotlightPrivacyTest(unittest.TestCase):
     def test_restart_failure_is_reported(self):
         self.write_plist({"Exclusions": []})
         with self.assertRaises(privacy.PrivacyError):
-            self.apply(FakeRunner(restart_code=1))
+            self.apply(FakeRunner(restart_code=2))
+
+    def test_restart_uses_sigkill_not_launchctl(self):
+        self.write_plist({"Exclusions": []})
+        runner = FakeRunner()
+        self.apply(runner)
+        self.assertEqual(runner.restarts(), [["/usr/bin/pkill", "-KILL", "-x", "mds"]])
+        self.assertFalse(any(call[0] == "/bin/launchctl" for call in runner.calls))
+
+    def test_no_running_mds_is_fine_but_no_respawn_fails(self):
+        self.write_plist({"Exclusions": []})
+        self.assertTrue(self.apply(FakeRunner(restart_code=1))["match"])
+        self.write_plist({"Exclusions": []})
+        with self.assertRaises(privacy.PrivacyError):
+            self.apply(FakeRunner(never_respawn=True))
 
     def test_concurrent_change_aborts_before_replace(self):
         self.write_plist({"Exclusions": [], "Stores": {}})

@@ -17,6 +17,7 @@ DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / "profiles/macos/spotligh
 MDS_SERVICE = "system/com.apple.metadata.mds"
 DEFAULT_VOLUME = Path("/System/Volumes/Data")
 SETTLE_SECONDS = 5
+RESPAWN_POLLS = 30
 FULL_DISK_ACCESS = ("grant Full Disk Access to the terminal app running sudo "
                     "(or, over SSH, enable Remote Login's full disk access for remote users)")
 
@@ -129,12 +130,21 @@ def indexed_items(path, runner=subprocess.run):
     return int(lines[-1]) if lines and lines[-1].strip().isdigit() else None
 
 
-def restart_indexer(runner=subprocess.run):
-    completed = runner(["/bin/launchctl", "kickstart", "-k", MDS_SERVICE],
-                       capture_output=True, text=True, timeout=60)
-    if completed.returncode != 0:
-        raise PrivacyError("exclusions written but Spotlight restart failed: "
-                           + (completed.stderr.strip() or "launchctl exit " + str(completed.returncode)))
+def mds_running(runner=subprocess.run):
+    completed = runner(["/usr/bin/pgrep", "-x", "mds"], capture_output=True, text=True, timeout=10)
+    return completed.returncode == 0
+
+
+def restart_indexer(runner=subprocess.run, sleep=time.sleep):
+    completed = runner(["/usr/bin/pkill", "-KILL", "-x", "mds"], capture_output=True, text=True, timeout=30)
+    if completed.returncode not in (0, 1):
+        raise PrivacyError("exclusions written but stopping Spotlight failed: "
+                           + (completed.stderr.strip() or "pkill exit " + str(completed.returncode)))
+    for _ in range(RESPAWN_POLLS):
+        sleep(1)
+        if mds_running(runner):
+            return
+    raise PrivacyError("exclusions written but Spotlight did not restart; check launchctl print " + MDS_SERVICE)
 
 
 def reconcile(targets, plist_path, apply=False, runner=subprocess.run, is_root=None, sleep=time.sleep):
@@ -151,7 +161,7 @@ def reconcile(targets, plist_path, apply=False, runner=subprocess.run, is_root=N
         updated = dict(config)
         updated["Exclusions"] = list(config.get("Exclusions", [])) + missing
         write_config(plist_path, updated, fmt, signature)
-        restart_indexer(runner)
+        restart_indexer(runner, sleep)
         restarted = True
         sleep(SETTLE_SECONDS)
         reread, _, _ = read_config(plist_path)
