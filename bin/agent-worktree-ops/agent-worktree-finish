@@ -2996,6 +2996,34 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
         if fetch_lease is not None:
             fetch_lease.validate()
 
+    def target_preservation():
+        proof = {"branch_preserved": git(snap["owner"], "rev-parse", snap["branch"]) == snap["head"],
+                 "branch_reflog_preserved": preserved_branch_reflog(snap, module.DEADLINE) == before["branch_reflog"]}
+        if "preserved_refs" in before:
+            manual_preserved_branches(snap, qualification.get("preserve_ref", ()), module.DEADLINE)
+            refs = preserved_refs(snap, before["preserved_refs"], module.DEADLINE)
+            proof["preserved_refs_after"] = refs
+            proof["branch_preserved"] &= all(
+                refs[branch]["head"] == previous["head"] for branch, previous in before["preserved_refs"].items())
+            proof["branch_reflog_preserved"] &= all(
+                refs[branch]["reflog"] == previous["reflog"] for branch, previous in before["preserved_refs"].items())
+        dependency = before["contents"]["dependency"]
+        proof["dependency_preserved"] = dependency is None or identity(
+            dependency["destination"]) == dependency["identity"]
+        proof["discarded_link_targets_preserved"] = True
+        for path, expected in before["contents"].get("discarded_links", {}).items():
+            module.tick(module.DEADLINE)
+            try:
+                observed = list(module.file_identity(os.stat(path))[:2])
+            except FileNotFoundError:
+                observed = None
+            proof["discarded_link_targets_preserved"] &= observed == expected
+            module.tick(module.DEADLINE)
+        if fetch_lease is not None:
+            fetch_lease.validate()
+        module.tick(module.DEADLINE)
+        return proof
+
     with admission_deadline_phase("admission", before_intent="recheck"):
         check_admission()
     # Keep ownership durable before unlocking. A partial native result must
@@ -3045,35 +3073,35 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
                                   pass_fds=pass_fds)
         outcome["child"] = result.proof
         after = records(snap["owner"])
-        outcome.update(path_absent=not os.path.lexists(snap["path"]),
-                       admin_absent=not os.path.lexists(snap["gitdir"]),
-                       registration_absent=not any(r.get("worktree") == snap["path"] for r in after))
+        absent = {}
+        # Only ENOENT proves absence; denied reads and dangling links do not.
+        for key, path in (("path_absent", snap["path"]), ("admin_absent", snap["gitdir"])):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                absent[key] = True
+            else:
+                absent[key] = False
+        outcome.update(absent, registration_absent=not any(r.get("worktree") == snap["path"] for r in after))
         # Persist the actual after rows even if physical readback then fails.
         outcome["siblings_after"] = after
         outcome["sibling_comparison"] = sibling_comparison(siblings, after)
-        after_ids = sibling_identities(snap, [r for r in after if r.get("worktree") in sibling_ids],
-                                       module.DEADLINE)
+        try:
+            after_ids = sibling_identities(snap, [r for r in after if r.get("worktree") in sibling_ids],
+                                           module.DEADLINE)
+        except (Retain, OSError, ValueError):
+            # Keep independently completed target facts, never a partial sweep.
+            # The original sibling failure still owns the unknown disposition.
+            if time.monotonic() < module.DEADLINE:
+                try:
+                    outcome.update(target_preservation())
+                except Exception:
+                    pass
+            raise
         outcome["sibling_identities_after"] = after_ids
         outcome["sibling_comparison"] = sibling_comparison(siblings, after, sibling_ids, after_ids)
         outcome.update(siblings_preserved=outcome["sibling_comparison"]["preserved"],
-                       branch_preserved=git(snap["owner"], "rev-parse", snap["branch"]) == snap["head"],
-                       branch_reflog_preserved=preserved_branch_reflog(snap, module.DEADLINE) == before["branch_reflog"])
-        if "preserved_refs" in before:
-            manual_preserved_branches(snap, qualification.get("preserve_ref", ()), module.DEADLINE)
-            refs = preserved_refs(snap, before["preserved_refs"], module.DEADLINE)
-            outcome["preserved_refs_after"] = refs
-            outcome["branch_preserved"] &= all(
-                refs[branch]["head"] == proof["head"] for branch, proof in before["preserved_refs"].items())
-            outcome["branch_reflog_preserved"] &= all(
-                refs[branch]["reflog"] == proof["reflog"] for branch, proof in before["preserved_refs"].items())
-        dependency = before["contents"]["dependency"]
-        outcome["dependency_preserved"] = dependency is None or identity(
-            dependency["destination"]) == dependency["identity"]
-        outcome["discarded_link_targets_preserved"] = all(
-            (list(module.file_identity(os.stat(path))[:2]) if os.path.exists(path) else None) == expected
-            for path, expected in before["contents"].get("discarded_links", {}).items())
-        if fetch_lease is not None:
-            fetch_lease.validate()
+                       **target_preservation())
         if not result.failure and result.returncode == 0 and all(
                 outcome[key] for key in ("path_absent", "admin_absent", "registration_absent",
                 "siblings_preserved", "branch_preserved", "branch_reflog_preserved",

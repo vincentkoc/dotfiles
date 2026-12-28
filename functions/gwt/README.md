@@ -1545,6 +1545,13 @@ operational change, recorded separately; it does not invalidate preservation.
 Additional registrations and listing order are also independent. The intent
 stores initial sibling identities; the result retains actual after rows,
 identities and classified deltas, including failed readbacks.
+If post-removal sibling identity readback fails, GWT uses only the remaining
+owner budget to try the independent checks for target preservation once. It
+records those facts only when the complete check set finishes. The original
+sibling failure and any preliminary registration delta remain intact. The
+checkout stays `unknown`/`incomplete` and does not qualify for reconciliation.
+Target and admin absence require `ENOENT`. Access errors and dangling links do
+not qualify. External targets also require `ENOENT` to prove absence.
 An already absent sibling root or `.git` pointer is captured as an explicit
 ENOENT state, bound to its canonical existing parent and unique native admin
 backlink. The admin/common identities and lock still have to survive. This
