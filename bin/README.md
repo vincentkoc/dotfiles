@@ -258,7 +258,8 @@ On macOS, the shell registers a `clawsweeper` command when the package CLI
 exists at `~/.local/bin/clawsweeper`. When a review selects the dotfiles
 `codex` wrapper, for example with `CODEX_BIN="$HOME/bin/codex" clawsweeper review`,
 the command resolves the official standalone release before ClawSweeper creates
-its private profile. Each new review picks up the current release. Profile
+its private profile. Use an absolute path when setting a custom `CODEX_HOME`.
+Each new review picks up the current release. Profile
 settings, including an opted-in model catalog, follow ClawSweeper's normal
 projection. An explicit native `CODEX_BIN` keeps its existing behavior.
 Invoking the package by absolute path or from its source checkout bypasses

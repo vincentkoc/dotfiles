@@ -42,6 +42,7 @@ case "$1" in
   *)
     [[ "$CODEX_BIN_ARGS" == '["--constrained-network"]' ]]
     launcher="${CODEX_BIN:-codex}"
+    if [[ -n "${TARGET_DIR:-}" ]]; then cd "$TARGET_DIR"; fi
     "$launcher" --version
     if [[ "${ROTATE:-}" == yes ]]; then
       rm "$CODEX_HOME/packages/standalone/current"
@@ -55,10 +56,10 @@ chmod +x "$registered"
 cp "$standalone/releases/B/bin/codex" "$home/raw"
 
 run() {
-  env -i HOME="$home" CODEX_HOME="$profile" CODEX_BIN="${CHOICE-$bin/codex}" \
+  env -i HOME="$home" CODEX_HOME="${PROFILE_HOME:-$profile}" CODEX_BIN="${CHOICE-$bin/codex}" \
     CODEX_BIN_ARGS='["--constrained-network"]' PROJECTED="$fixture/projected" \
     DOTFILES_CODEX_REVIEW_BINARY="$fixture/checkout/bin/codex" \
-    PATH_ONLY="${PATH_ONLY:-}" ROTATE="${ROTATE:-}" PATH=/usr/bin:/bin /bin/bash -c '
+    TARGET_DIR="${TARGET_DIR:-}" PATH_ONLY="${PATH_ONLY:-}" ROTATE="${ROTATE:-}" PATH=/usr/bin:/bin /bin/bash -c '
       OSTYPE=darwin
       source "$1/.exports"
       source "$1/.exports"
@@ -79,8 +80,13 @@ expected() {
 }
 [[ "$(ROTATE=yes run review '' 'two words')" == "$(expected "$release_a" review)" ]]
 [[ "$(PATH_ONLY=yes run --base '' 'two words')" == "$(expected "$release_b" --base)" ]]
+mkdir -p "$fixture/target"
+[[ "$(TARGET_DIR="$fixture/target" CHOICE='../operator home/bin/codex' run review '' 'two words')" == "$(expected "$release_b" review)" ]]
 [[ "$(CHOICE="$home/raw" run raw 'two words')" == "$home/raw[raw][two words]" ]]
+# With an empty preference .exports selects the native CLI before dispatch.
 [[ "$(CHOICE='' run raw)" == "$standalone/current[raw]" ]]
+PROFILE_HOME="$fixture/missing" run --help >"$fixture/out" 2>"$fixture/err"
+[[ ! -s "$fixture/err" && "$(cat "$fixture/out")" == 'metadata --help' ]]
 
 # A reviewed executable cannot supply the release, directly or via a symlink.
 mkdir -p "$fixture/checkout/bin"
@@ -118,3 +124,12 @@ env -i HOME="$home" PATH=/usr/bin:/bin /bin/bash -c '
   source "$1/.exports"
   [[ "$(command -v clawsweeper)" == "$HOME/.local/bin/clawsweeper" ]]
 ' fixture "$repo"
+
+rm "$registered"
+mkdir "$registered" "$fixture/alternate"
+cp "$home/raw" "$fixture/alternate/clawsweeper"
+env -i HOME="$home" PATH="$fixture/alternate:/usr/bin:/bin" /bin/bash -c '
+  OSTYPE=darwin
+  source "$1/.exports"
+  [[ "$(command -v clawsweeper)" == "$2/clawsweeper" ]]
+' fixture "$repo" "$fixture/alternate"

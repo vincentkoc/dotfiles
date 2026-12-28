@@ -398,7 +398,8 @@ path_prepend "$DOTFILES_BIN_ROOT"
 # keep their normal PATH lookup.
 if [[ "$IS_MACOS" == true ]]; then
     path_remove "$DOTFILES_BIN_ROOT/clawsweeper-macos"
-    if [[ -x "$HOME/.local/bin/clawsweeper" && -x "$DOTFILES_BIN_ROOT/clawsweeper-macos/clawsweeper" ]]; then
+    if [[ -f "$HOME/.local/bin/clawsweeper" && -x "$HOME/.local/bin/clawsweeper" &&
+          -x "$DOTFILES_BIN_ROOT/clawsweeper-macos/clawsweeper" ]]; then
         path_prepend "$DOTFILES_BIN_ROOT/clawsweeper-macos"
     fi
 fi
