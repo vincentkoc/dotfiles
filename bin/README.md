@@ -17,6 +17,7 @@ Top-level wrappers:
 - `retire-agent-worktree-scheduler`
 - `local-ai-setup` - share one pinned Ollama GGUF with LM Studio and Llama; defaults to a file-only check
 - `mac-preferences` - check or apply the small typed macOS preferences profile without restarting apps
+- `spotlight-privacy` - check or apply Spotlight Privacy exclusions for high-churn developer paths
 - `mac-laptop-power` - keep macOS laptops awake on AC without changing display or battery sleep
 - `mtt` - local mobile tmux helper that opens the pane picker on this machine; `mtt restore` unzooms/retiles if layout gets weird
 - `mttc` - connect over `mosh`, then jump into remote `mtt` or `tt`
@@ -127,6 +128,40 @@ Run the focused, fake-storage tests with:
 
 ```sh
 python3 -B tests/mac-preferences-test.py
+```
+
+## Spotlight exclusions
+
+`spotlight-privacy` defaults to a read-only check. It needs macOS and Python 3.9+.
+
+```sh
+spotlight-privacy --check --json
+sudo spotlight-privacy --apply
+```
+
+The profile is `profiles/macos/spotlight-exclusions.json`: home-relative paths such
+as `GIT`, `.codex`, `go`, `.elan`, `Library/Caches` and the OrbStack data
+container. Paths that do not exist are skipped. Under `sudo`, paths resolve against
+the invoking user's home; `--home <dir>` overrides that.
+
+Without root, the check reports the indexed item count per path and marks the
+configured state `unknown`. With root it also reads the Spotlight Privacy list in
+`/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist`.
+
+`--apply` appends only missing paths to that list's `Exclusions`, keeps the other
+keys and the file format, reads the file back, then restarts `mds` with
+`launchctl kickstart -k system/com.apple.metadata.mds`. Reading the file needs Full
+Disk Access for the terminal that runs `sudo`. Over SSH, Remote Login must allow
+full disk access for remote users. Otherwise the command exits 2 without writing.
+
+A `.metadata_never_index` file inside a folder does not stop indexing on current
+macOS. Only the Privacy list or a `.noindex` folder name suffix does.
+
+Exit codes: 0 when every target is configured, 1 when targets are missing or the
+configured state is unknown, 2 on error.
+
+```sh
+python3 -B tests/spotlight-privacy-test.py
 ```
 
 ## Laptop power

@@ -156,6 +156,17 @@ accounts, credentials, privacy permissions, network or hardware identity setting
 Verification covers stored values; the current UI may need a later login to
 adopt them. See [the command's scope and exit codes](bin/README.md#portable-macos-preferences).
 
+## Spotlight exclusions
+
+Keep Spotlight off high-churn developer paths (`~/GIT`, toolchains, caches):
+
+```sh
+~/.dotfiles/bin/spotlight-privacy --check
+sudo ~/.dotfiles/bin/spotlight-privacy --apply
+```
+
+Apply needs root and Full Disk Access. See [scope and limits](bin/README.md#spotlight-exclusions).
+
 ## Laptop power
 
 The installer keeps macOS laptops awake on AC power so SSH and background work
