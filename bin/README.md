@@ -526,6 +526,29 @@ scalars, arrays, and unfiltered responses retain native output. No external
 `jq` is required. The deployed low-data guard belongs at each entrypoint, once,
 before this helper; the helper never calls one entrypoint from the other.
 
+### Wait for pull request updates
+
+On GitHub.com, use GitHub CLI 2.105.0 or newer and an account with Event Streams
+preview access. Version 2.108.0 adds ordinary PR comment events. On Homebrew,
+`brew upgrade gh` updates the native binary used by both wrappers.
+
+```sh
+ghx --no-cache event listen \
+  --resource https://github.com/OWNER/REPO/pull/123 \
+  --event com.github.pull_request.review.submitted.v1,com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.state.changed.v1 \
+  --timeout 30m
+```
+
+The listener uses the caller's GitHub identity and writes one JSON event by
+default. Once stderr says `Listening for events.`, read the PR state to catch
+changes that preceded the connection. Re-read the head and the required checks
+with `ghx --no-cache` after a relevant event, reconnect, or timeout. GitHub sends
+one event per check suite and has no replay on reconnect. Use bounded polling
+for identities without preview access. For queue position and merge-group CI,
+query the merge queue and its workflow runs directly.
+
+[GitHub Event Streams documentation](https://docs.github.com/en/integrations/how-tos/using-github-event-streams)
+
 ### Legacy Inner-Shim Auth Repair
 
 `ghx-auth-repair` is an explicit Python 3.9+ migration for one legacy 349-byte
