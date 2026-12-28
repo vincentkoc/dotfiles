@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "home_relative_paths": [
+    "GIT",
+    ".codex",
+    ".claude/projects",
+    ".cache",
+    ".local/share",
+    ".local/state",
+    ".npm",
+    ".pnpm-store",
+    "Library/pnpm",
+    ".bun",
+    ".cargo",
+    ".rustup",
+    "go",
+    ".elan",
+    ".gradle",
+    ".m2",
+    ".docker",
+    ".orbstack",
+    "Library/Caches",
+    "Library/Developer/Xcode/DerivedData",
+    "Library/Developer/CoreSimulator",
+    "Library/Developer/XCTestDevices",
+    "Library/Developer/DVTDownloads",
+    "Library/Group Containers/HUAQ24HBR6.dev.orbstack"
+  ]
+}
