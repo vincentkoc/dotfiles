@@ -9,6 +9,9 @@ on:
       - "install.sh"
       - ".local/state/tt/AGENTS.md"
       - ".exports"
+      - "bin/clawsweeper-macos/clawsweeper"
+      - "bin/codex"
+      - "tests/clawsweeper-wrapper-test.sh"
       - ".profile"
       - ".zshenv"
       - ".mackup.cfg"
@@ -86,6 +89,7 @@ jobs:
           GIT_TERMINAL_PROMPT: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          /bin/bash tests/clawsweeper-wrapper-test.sh
           python3 tests/omp-setup-test.py
           python3 tests/optional-shell-hooks-test.py
           python3 tests/crabbox-boat-test.py

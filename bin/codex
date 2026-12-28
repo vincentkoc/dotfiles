@@ -13,15 +13,22 @@ case "$platform" in
   Darwin)
     # The official installer owns macOS. Never fall through to Homebrew or npm:
     # their binaries can block in dyld before Codex can report why.
-    for candidate in \
-      "$codex_home/packages/standalone/current/bin/codex" \
-      "$codex_home/packages/standalone/current/codex"; do
-      if [[ -x "$candidate" ]]; then
-        real_codex="$candidate"
-        break
+    if [[ ${DOTFILES_CODEX_REVIEW_BINARY+x} ]]; then
+      # An isolated review carries its original release across profile changes.
+      if [[ "$DOTFILES_CODEX_REVIEW_BINARY" == /* ]]; then
+        real_codex="$DOTFILES_CODEX_REVIEW_BINARY"
       fi
-    done
-    if [[ -z "$real_codex" ]]; then
+    else
+      for candidate in \
+        "$codex_home/packages/standalone/current/bin/codex" \
+        "$codex_home/packages/standalone/current/codex"; do
+        if [[ -x "$candidate" ]]; then
+          real_codex="$candidate"
+          break
+        fi
+      done
+    fi
+    if [[ ! -f "$real_codex" || ! -x "$real_codex" ]]; then
       printf 'codex: official standalone CLI is missing; run codex-standalone-install\n' >&2
       exit 127
     fi

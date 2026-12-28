@@ -1,0 +1,37 @@
+#!/bin/bash
+set -eu
+
+backend="$HOME/.local/bin/clawsweeper"
+if [[ ! -f "$backend" || ! -x "$backend" || "$backend" -ef "${BASH_SOURCE[0]}" ]]; then
+  printf 'clawsweeper: expected the registered CLI at %s\n' "$backend" >&2
+  exit 127
+fi
+
+# The local CLI accepts both "review --base ..." and "--base ...". Leave
+# subcommand, metadata and configured launcher arguments to their owners.
+unset DOTFILES_CODEX_REVIEW_BINARY
+launcher="${CODEX_BIN:-}"
+launcher="${launcher#"${launcher%%[![:space:]]*}"}"
+launcher="${launcher%"${launcher##*[![:space:]]}"}"
+# ClawSweeper resolves relative settings and PATH from its target checkout.
+# Only an explicit absolute launcher can be ruled out here. Our Codex wrapper
+# alone consumes the binding after ClawSweeper makes that selection.
+if [[ "$launcher" != /* || "$launcher" -ef "${BASH_SOURCE[0]%/*}/../codex" ]]; then
+  # A missing or escaped release leaves an empty binding. The CLI can still
+  # handle metadata and argument errors before it needs to start Codex.
+  export DOTFILES_CODEX_REVIEW_BINARY=''
+  profile="${CODEX_HOME:-$HOME/.codex}"
+  if [[ "$profile" == /* ]] && profile="$(cd -P -- "$profile" 2>/dev/null && pwd -P)" &&
+     release="$(/bin/realpath "$profile/packages/standalone/current" 2>/dev/null)" &&
+     [[ "${release%/*}" == "$profile/packages/standalone/releases" ]]; then
+    for path in "$release/bin/codex" "$release/codex"; do
+      if [[ -f "$path" && -x "$path" ]] && binary="$(/bin/realpath "$path" 2>/dev/null)" &&
+         [[ "$binary" == "$release/"* ]]; then
+        DOTFILES_CODEX_REVIEW_BINARY="$binary"
+        break
+      fi
+    done
+  fi
+fi
+
+exec "$backend" "$@"
