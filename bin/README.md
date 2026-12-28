@@ -140,25 +140,29 @@ sudo spotlight-privacy --apply
 ```
 
 The profile is `profiles/macos/spotlight-exclusions.json`: home-relative paths such
-as `GIT`, `.codex`, `go`, `.elan`, `Library/Caches` and the OrbStack data
-container. Paths that do not exist are skipped. Under `sudo`, paths resolve against
-the invoking user's home; `--home <dir>` overrides that.
+as `GIT`, `.codex`, `go`, `.elan`, `Library/Caches`, Xcode DerivedData and simulators,
+and the OrbStack data container. Xcode Archives stay indexed so dSYM lookup keeps
+working. Paths that do not exist are skipped, as are paths that resolve outside the
+home or onto another volume. Under `sudo`, paths resolve against the invoking user's
+home; as plain root, pass `--home <dir>`.
 
 Without root, the check reports the indexed item count per path and marks the
 configured state `unknown`. With root it also reads the Spotlight Privacy list in
 `/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist`.
 
 `--apply` appends only missing paths to that list's `Exclusions`, keeps the other
-keys and the file format, reads the file back, then restarts `mds` with
-`launchctl kickstart -k system/com.apple.metadata.mds`. Reading the file needs Full
+keys and the file format, and writes atomically with fsync. It refuses when the
+file is missing or changed since it was read. It restarts `mds` with
+`launchctl kickstart -k system/com.apple.metadata.mds`, then reads the file back and
+fails if Spotlight dropped the exclusions or any key. Reading the file needs Full
 Disk Access for the terminal that runs `sudo`. Over SSH, Remote Login must allow
 full disk access for remote users. Otherwise the command exits 2 without writing.
 
 A `.metadata_never_index` file inside a folder does not stop indexing on current
 macOS. Only the Privacy list or a `.noindex` folder name suffix does.
 
-Exit codes: 0 when every target is configured, 1 when targets are missing or the
-configured state is unknown, 2 on error.
+Exit codes: 0 when every target is configured, 1 when targets are missing, none
+resolve, or the configured state is unknown, 2 on error.
 
 ```sh
 python3 -B tests/spotlight-privacy-test.py

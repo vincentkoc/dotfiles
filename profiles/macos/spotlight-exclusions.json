@@ -20,7 +20,10 @@
     ".docker",
     ".orbstack",
     "Library/Caches",
-    "Library/Developer",
+    "Library/Developer/Xcode/DerivedData",
+    "Library/Developer/CoreSimulator",
+    "Library/Developer/XCTestDevices",
+    "Library/Developer/DVTDownloads",
     "Library/Group Containers/HUAQ24HBR6.dev.orbstack"
   ]
 }
