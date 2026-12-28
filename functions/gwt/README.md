@@ -967,20 +967,33 @@ installs and tool scratch on internal storage. Check those locations separately.
 Use the producer's own inventory and keep shared bytes out of reclaim estimates.
 
 For a 48-hour review, compare the selected root with Git registrations and
-the read-only GWT ledger. With AgentRinse available, run this in Bash or Zsh.
-The empty-path check protects callers using older GWT versions.
+the read-only GWT ledger. Run this in Bash or Zsh with AgentRinse and jq.
+The empty-path check protects callers using older GWT versions. Check the
+ledger before passing it on. AgentRinse 1.6.0 can report zero paths for
+both a missing ledger and an empty one.
 
 ```sh
 (
   set -o pipefail || exit 1
   worktree_root=$(gwt root) && [ -n "$worktree_root" ] || exit 1
   gwt finish-status --all --read-only --inventory-json |
-    agentrinse worktrees --root "$worktree_root" --gwt-status-stdin --json --redact
+    jq -ce 'if .ledger == "present" then . else error("GWT ledger unavailable") end' |
+    agentrinse worktrees --root "$worktree_root" --gwt-status-stdin --json --redact |
+    jq -e '
+      .data.summary as $s | $s.gwtPathCoverage as $c |
+      if .status == "ok" and $s.gwtEvidence == "inventory-v1" and
+         ($c.suppliedPaths | type) == "number" and $c.suppliedPaths == $c.representedPaths and
+         $c.unrepresentedSelectedPaths == 0 and $c.outsideSelectedPaths == 0 and
+         $s.unreportedGwtLocks == 0
+      then .
+      else error("Review inventory \(.status), coverage \($c), unmatched locks \($s.unreportedGwtLocks)")
+      end'
 )
 ```
 
-An explicit root replaces AgentRinse's default selection. Include other reviewed
-roots explicitly. Check `data.summary.gwtPathCoverage` when available.
+This checks all supplied paths. An explicit root replaces AgentRinse's default
+selection. Include other reviewed roots explicitly. A successful scan of one
+root can still omit paths. Check `data.summary.gwtPathCoverage` in the report.
 `outsideSelectedPaths` counts supplied paths outside the requested roots.
 `unrepresentedSelectedPaths` counts paths inside them with no inventory entry.
 Resolve both with their owners. Missing coverage data leaves the comparison
