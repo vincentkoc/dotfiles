@@ -90,6 +90,7 @@ cases=(
   'help-long|help --help'
   'help-help|help help'
   'root|root --help'
+  'root-explain|root --explain --help'
   'clone|clone https://example.invalid/repo.git clone-dest --help'
   'ls|ls --help'
   'list-alias|list -h'
@@ -144,6 +145,7 @@ for test_case in "${cases[@]}"; do
   ' zsh "$gwt_source" "$repo" "$invocation" >"$output"
 
   grep -Fq 'Usage: gwt <command> [args]' "$output"
+  grep -Fq 'gwt root [--explain]' "$output"
   grep -Fq -- '--dependency-source <absolute-install-root>' "$output"
   grep -Fq 'gwt pack-audit [--pack <name>] [--json]' "$output"
   grep -Fq -- 'gwt prune --orphan-locks [--apply]' "$output"

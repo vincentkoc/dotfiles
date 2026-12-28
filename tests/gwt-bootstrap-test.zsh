@@ -154,6 +154,40 @@ git worktree list --porcelain >"$fixture/registrations.out"
 check 'failed bootstrap preserves registration' grep -Fxq "worktree $failed" "$fixture/registrations.out"
 check 'failed bootstrap reports preserved path' grep -Fq \
   "preserved worktree and registration at $failed" "$fixture/rejected.out"
+if grep -Fq 'finish-abandon-creation' "$fixture/rejected.out"; then
+  print -u2 'ordinary bootstrap failure suggested releasing a creation lock'
+  exit 1
+fi
+
+# A failed managed setup needs a usable handoff even before enrollment runs.
+(
+  export DOTFILES_WORKTREES_ROOT="$fixture/operator's worktrees"
+  token=12345678-1234-4234-9234-123456789abc
+  _gwt_finish_tool() {
+    print -r -- "$1" >>"$fixture/lifecycle"
+    case "$1" in
+      creation-check) return 0 ;;
+      creation-token) print -r -- "$token" ;;
+      *) return 1 ;;
+    esac
+  }
+  _gwt_bootstrap_worktree() { [[ "$phase" != bootstrap ]]; }
+  for phase in bootstrap enrollment; do
+    : >"$fixture/lifecycle"
+    wt="$DOTFILES_WORKTREES_ROOT/$slug/$phase"
+    reject gwt new "$phase" main --full --finish-managed
+    git worktree list --porcelain >"$fixture/managed-registry"
+    grep -Fxq "worktree $wt" "$fixture/managed-registry"
+    [[ "$(cat "$(git -C "$wt" rev-parse --git-dir)/locked")" == "gwt-finish.v2:$token" ]]
+    expected=$'creation-check\ncreation-token'
+    [[ "$phase" != enrollment ]] || expected+=$'\nenroll\nabandon-creation'
+    [[ "$(cat "$fixture/lifecycle")" == "$expected" ]]
+    quoted=$(printf '%q' "$wt")
+    grep -Fq "gwt finish-status --worktree $quoted --read-only" "$fixture/rejected.out"
+    grep -Fq "gwt finish-abandon-creation --worktree $quoted --creation-token $token" "$fixture/rejected.out"
+    [[ "$PWD" == "$repo" ]]
+  done
+)
 
 (
   _gwt_shared_install_source() { return 1; }

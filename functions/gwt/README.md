@@ -96,8 +96,11 @@ selection against the same sample afterwards.
 
 ## Account-specific worktree roots
 
-`DOTFILES_WORKTREES_ROOT` selects the parent for new shell-GWT worktrees;
-`gwt root` reports its effective value. The default remains `~/.codex/worktrees`.
+`gwt root` prints the parent for new shell-GWT worktrees. Use
+`gwt root --explain` to see why GWT chose that path and whether an explicit
+`DOTFILES_WORKTREES_ROOT` overrides a guarded storage root. The built-in
+default is `~/.codex/worktrees`. Both forms return the storage guard's
+failure status without printing a path when required storage is unavailable.
 Keep server-specific paths in the host's private configuration and set the
 variable in the invoking account's environment, not in shared workstation defaults.
 
@@ -126,7 +129,7 @@ A shared parent directory does not give different allocators the same lifecycle.
 
 | Producer | Placement and retention owner |
 | --- | --- |
-| Shell GWT | `DOTFILES_WORKTREES_ROOT` controls new GWT paths. Use GWT's task closeout and recorded ownership. |
+| Shell GWT | `gwt root` resolves new paths. Use GWT's task closeout and recorded ownership. |
 | Codex CLI | In [0.166.0](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/worktree/src/settings.rs), `--worktree` shares the desktop root setting or defaults to `$CODEX_HOME/worktrees`, but CLI automatic cleanup is disabled. CLI exit does not imply removal. |
 | Codex desktop app | [Codex-managed chats](https://learn.chatgpt.com/docs/environments/git-worktrees#worktree-cleanup) have app-owned cleanup. The default keeps the latest 15 trees; pinned and active chats are protected. Archiving a chat can trigger cleanup. |
 | Claude Code | Native `--worktree` uses `<project>/.claude/worktrees/`. [Interactive exit](https://code.claude.com/docs/en/worktrees#clean-up-worktrees) removes a clean unnamed tree; named or work-bearing trees prompt. Noninteractive `-p` runs leave the tree and creation lock for later owner closeout. |
@@ -267,10 +270,20 @@ That check now also needs an owner (`CODEX_THREAD_ID`, `GWT_OWNER_ID` or
 `--owner`), so the common `set-GWT_OWNER_ID-or-pass-owner` refusal no longer
 leaves a locked checkout behind.
 
-If enrollment still refuses after creation, `gwt new` releases exactly its own
-`gwt-finish.v2:<token>` lock and retains the checkout as an ordinary
-unenrolled worktree. Ordinary non-force `gwt rm` then applies. When the release
-itself cannot run (for example `lifecycle-busy`), `gwt new` prints the retry:
+If enrollment refuses after creation, `gwt new` asks the lifecycle helper to
+release its own `gwt-finish.v2:<token>` lock. When that succeeds, the checkout
+remains an ordinary unenrolled worktree. Ordinary non-force `gwt rm` then applies.
+
+A failing post-checkout hook can leave a directory and registration even when Git
+returns an error. A later setup failure can also leave a creation lock before
+enrollment starts. In either case, or when lock release cannot run,
+`gwt new` prints the status and recovery commands for the original creator.
+
+Check the literal path, branch, HEAD and lock in `git worktree list --porcelain`.
+Run `gwt finish-status --worktree /absolute/task/path --read-only`.
+A busy ledger means the outcome is unknown. Wait for the current operation
+to finish and recheck. Run the following command only after confirming
+`not-enrolled` and the exact creation token for your own failed attempt.
 
 ```sh
 gwt finish-abandon-creation --worktree /absolute/task/path --creation-token <uuid>
@@ -796,10 +809,17 @@ Key responsibilities:
 - shared `node_modules` bootstrap for pnpm repos
 - pretty/default worktree listing with `--raw`, `--plain`, `--color`, and `--no-color`
 - metadata-immutable `-h`/`--help` handling before repository probes or command dispatch
-- unified worktree discovery across:
-  - the current repository's registered Git worktrees
+- discovery of registered linked worktrees with directories present on disk
 - agent worktree cleanup front doors
-- fail-closed external worktree storage validation for mutating and audit commands
+- external storage validation for placement, listing, audit and cleanup
+
+`gwt ls` and `gwt list` report existing linked directories in this repository.
+Registrations for missing directories and tasks in other repositories can
+still exist when the list is empty. Compare it with
+`git worktree list --porcelain` and the lifecycle inventory below.
+If required storage is unavailable or Git fails while
+reading registrations, listing and the human audit stop without displaying
+partial rows. Interactive `gwt cd` stops before opening the picker.
 
 Sparse profile authority and explicit application behavior are documented in
 [`git-sparse/README.md`](../../git-sparse/README.md). Profiles default to the
@@ -848,6 +868,9 @@ Only the managed folder and its children require private ownership and mode
 Missing disks, symlinks, nested mounts and invalid policies refuse allocation;
 there is no internal fallback. Simultaneous user and legacy system policies
 are an error. The root-owned v2 direct-mount contract remains supported.
+An empty `WORKTREE_STORAGE_CONFIG` has the same effect as leaving it unset.
+The guard still checks both policy locations. An explicit empty `--config`
+argument fails. Nonempty overrides remain restricted to guard tests.
 
 GWT resolves this guarded root before making directories. A custom
 `DOTFILES_WORKTREES_ROOT` still takes precedence. Its literal
@@ -935,7 +958,57 @@ Dependency compatibility:
   platform changes and uncertain state require a separate qualified install.
   Do not run an install through a shared symlink.
 
-Cleanup behavior:
+### Investigate recurring disk growth
+
+Measure free space on the volume that grew. Compare the writer and destination
+with `gwt root --explain`. A managed folder on an external volume can coexist
+with Git pack files in the owner, repository-local `.worktrees`, PR dependency
+installs and tool scratch on internal storage. Check those locations separately.
+Use the producer's own inventory and keep shared bytes out of reclaim estimates.
+
+For a 48-hour review, compare the selected root with Git registrations and
+the read-only GWT ledger. Run this in Bash or Zsh with AgentRinse and jq.
+The empty-path check protects callers using older GWT versions. Check the
+ledger before passing it on. AgentRinse 1.6.0 can report zero paths for
+both a missing ledger and an empty one.
+
+```sh
+(
+  set -o pipefail || exit 1
+  worktree_root=$(gwt root) && [ -n "$worktree_root" ] || exit 1
+  gwt finish-status --all --read-only --inventory-json |
+    jq -ce 'if .ledger == "present" then . else error("GWT ledger unavailable") end' |
+    agentrinse worktrees --root "$worktree_root" --gwt-status-stdin --json --redact |
+    jq -e '
+      .data.summary as $s | $s.gwtPathCoverage as $c |
+      if .status == "ok" and $s.gwtEvidence == "inventory-v1" and
+         ($c.suppliedPaths | type) == "number" and $c.suppliedPaths == $c.representedPaths and
+         $c.unrepresentedSelectedPaths == 0 and $c.outsideSelectedPaths == 0 and
+         $s.unreportedGwtLocks == 0
+      then .
+      else error("Review inventory \(.status), coverage \($c), unmatched locks \($s.unreportedGwtLocks)")
+      end'
+)
+```
+
+This checks all supplied paths. An explicit root replaces AgentRinse's default
+selection. Include other reviewed roots explicitly. A successful scan of one
+root can still omit paths. Check `data.summary.gwtPathCoverage` in the report.
+`outsideSelectedPaths` counts supplied paths outside the requested roots.
+`unrepresentedSelectedPaths` counts paths inside them with no inventory entry.
+Resolve both with their owners. Missing coverage data leaves the comparison
+unverified. A represented path may itself be missing, historical or unresolved.
+Check `data.summary.unreportedGwtLocks` for observed linked checkouts with
+a GWT lock but no matching path in the supplied inventory. A new checkout
+can be between creation and enrollment. Keep the lock and check with the
+creator. Age and directory counts alone cannot establish eligibility.
+
+Verify the host's actual job registration, enabled state, report or apply mode
+and last result independently. An installed helper, a policy file or a past
+inventory cannot establish that a consumer is running. A missing or disabled
+consumer provides no scheduled retry. Keep unknown coverage explicit.
+
+### Cleanup behavior
 
 - `gwt audit` is metadata-immutable, rejects `--apply`, and reports foreign or stale paths.
 - `gwt audit --machine` suppresses the wrapper preamble and emits the cleaner's

@@ -59,6 +59,172 @@ class FolderStorageTests(unittest.TestCase):
         self.observed_file.write_text(json.dumps(self.observation))
         return subprocess.run([str(GUARD), *args], env=self.environment, capture_output=True, text=True)
 
+    def query_root(self, *args):
+        env = dict(self.environment)
+        env.pop("DOTFILES_GWT_LOADED", None)
+        shell = '''source "$1"; shift
+        _gwt_finish_tool() { echo "unexpected lifecycle call" >&2; return 97; }
+        _gwt_git_probe() { echo "unexpected Git probe" >&2; return 97; }
+        gwt root "$@"'''
+        return subprocess.run(["zsh", "-f", "-c", shell, "fixture",
+                               str(ROOT / "functions/gwt/gwt.zsh"), *args],
+                              cwd=self.home, env=env, capture_output=True, text=True)
+
+    def test_root_explains_placement_without_allocating_or_claiming_cleanup(self):
+        legacy = self.home / ".codex/worktrees"
+        override = self.home / "custom folder"
+        self.observed_file.write_text(json.dumps({"mounted": False}))
+        self.assertEqual(self.query_root().stdout, f"{legacy}\n")
+        self.assertIn("built-in default", self.query_root("--explain").stdout)
+
+        self.assertEqual(self.guard().returncode, 0)
+        for value, selected, source in (
+            ("", self.root, "storage guard"),
+            (str(legacy), self.root, "storage guard"),
+            (str(override), override, "DOTFILES_WORKTREES_ROOT"),
+        ):
+            with self.subTest(value=value):
+                self.environment["DOTFILES_WORKTREES_ROOT"] = value
+                self.assertEqual(self.query_root().stdout, f"{selected}\n")
+                report = self.query_root("--explain")
+                self.assertEqual((report.returncode, report.stderr), (0, ""))
+                self.assertIn(f"New shell GWT worktrees  {selected}\n", report.stdout)
+                self.assertIn(f"Selected by  {source}\n", report.stdout)
+                self.assertIn("native PR worktrees", report.stdout)
+                self.assertIn("dependency caches", report.stdout)
+                self.assertIn("cleanup consumer not checked", report.stdout)
+                self.assertIn("agentrinse worktrees --root", report.stdout)
+                self.assertNotIn(self.uuid, report.stdout)
+                if selected == override:
+                    self.assertIn(f"Overridden storage root  {self.root}\n", report.stdout)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_root_refuses_invalid_arguments_and_unavailable_storage(self):
+        for args in (("--apply",), ("--explain", "--explain"), ("--explain", "extra"), ("",)):
+            report = self.query_root(*args)
+            self.assertNotEqual(report.returncode, 0)
+            self.assertEqual(report.stdout, "")
+            self.assertIn("Usage: gwt root [--explain]", report.stderr)
+        self.assertEqual(self.guard().returncode, 0)
+        self.environment["DOTFILES_WORKTREES_ROOT"] = str(self.home / "custom")
+        for change in ({"mounted": False}, {"volume_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}):
+            self.observed_file.write_text(json.dumps({**self.observation, **change}))
+            for args in ((), ("--explain",)):
+                report = self.query_root(*args)
+                self.assertEqual((report.returncode, report.stdout), (78, ""))
+                self.assertIn("worktree-storage-guard:", report.stderr)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_root_inventory_propagates_storage_and_registration_failures(self):
+        self.assertEqual(self.guard().returncode, 0)
+        owner = self.base / "owner"
+        owner.mkdir()
+        env = dict(self.environment, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+        env.pop("DOTFILES_GWT_LOADED", None)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(owner), *args], env=env, check=True,
+                                  capture_output=True, text=True).stdout
+
+        git("init", "-q", "-b", "main")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture", "--allow-empty")
+        shell = '''source "$1"; shift
+        fzf() { echo "unexpected picker" >&2; return 93; }
+        _gwt_finish_tool() { echo "unexpected lifecycle call" >&2; return 97; }
+        _gwt_tool_path() {
+            if [[ "$1" == agent-worktree-clean ]]; then echo /bin/false
+            else echo "$DOTFILES_GWT_CHECKOUT_ROOT/bin/agent-worktree-ops/$1"; fi
+        }
+        # Simulate a volume disappearing after the audit's first storage check.
+        _gwt_require_worktree_storage() {
+            [[ $# -eq 0 ]] || "$(_gwt_tool_path worktree-storage-guard)" "$@"
+        }
+        if [[ "$1" == failed-list ]]; then
+            _gwt_git_probe() {
+                command git "$@" || return
+                if [[ "$*" == *"worktree list --porcelain"* ]]; then
+                    echo "incomplete registry" >&2
+                    return 71
+                fi
+            }
+        fi
+        shift
+        gwt "$@"'''
+
+        def query(*args, probe="normal"):
+            return subprocess.run(["zsh", "-f", "-c", shell, "fixture",
+                                   str(ROOT / "functions/gwt/gwt.zsh"), probe, *args],
+                                  cwd=owner, env=env, capture_output=True, text=True)
+
+        empty = query("ls", "--raw")
+        self.assertEqual((empty.returncode, empty.stdout.strip()), (0, ""), empty.stderr)
+        checkout = self.root / "owner" / "topic"
+        git("worktree", "add", "-qb", "topic", str(checkout))
+        before = git("worktree", "list", "--porcelain")
+        healthy = query("ls", "--raw")
+        self.assertEqual(healthy.returncode, 0, healthy.stderr)
+        self.assertIn(f"\t{checkout}\t", healthy.stdout)
+        self.assertTrue(healthy.stdout.rstrip().endswith("\tcodex"))
+        for probe, code, reason in (("failed-list", 71, "incomplete registry"),
+                                    ("normal", 78, "worktree-storage-guard:")):
+            if probe == "normal":
+                self.observed_file.write_text(json.dumps({**self.observation, "mounted": False}))
+            for args in (("ls", "--raw"), ("ls", "--plain"), ("list",), ("audit",), ("cd",)):
+                with self.subTest(probe=probe, args=args):
+                    result = query(*args, probe=probe)
+                    self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertNotIn("unexpected", result.stderr)
+        self.assertEqual(before, git("worktree", "list", "--porcelain"))
+
+    def test_root_empty_environment_keeps_user_policy_and_storage_refusals(self):
+        user = self.home / module.USER_CONFIG_RELATIVE
+        user.parent.mkdir(parents=True, mode=0o700)
+        user.write_text(json.dumps(self.config))
+        user.chmod(0o600)
+        system = self.base / "system-policy"
+
+        def resolve(env, observation):
+            output = io.StringIO()
+            with (mock.patch.dict(os.environ, {"HOME": str(self.home), **env}, clear=True),
+                  mock.patch.object(module, "DEFAULT_CONFIG", system),
+                  mock.patch.object(module, "live_observation", return_value=observation),
+                  mock.patch("sys.argv", [str(GUARD), "--print-worktree-root"]),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO())):
+                return module.main(), output.getvalue()
+
+        for env in ({}, {"WORKTREE_STORAGE_CONFIG": ""}):
+            with self.subTest(env=env):
+                self.assertEqual(resolve(env, self.observation), (0, f"{self.root}\n"))
+                for change in ({"mounted": False}, {"volume_uuid": "wrong"}):
+                    self.assertEqual(resolve(env, {**self.observation, **change}), (78, ""))
+        empty = {"WORKTREE_STORAGE_CONFIG": ""}
+        system.write_text("{}")
+        self.assertEqual(resolve(empty, self.observation), (78, ""))
+        system.unlink()
+        user.write_text("{")
+        self.assertEqual(resolve(empty, self.observation), (78, ""))
+        user.unlink()
+        with mock.patch.object(module, "load_config", wraps=module.load_config) as load:
+            self.assertEqual(resolve(empty, {"mounted": False}), (0, ""))
+            load.assert_called_once_with(system, production_default=True)
+
+    def test_root_rejects_empty_config_argument_without_probing_storage(self):
+        with (mock.patch.dict(os.environ, {"WORKTREE_STORAGE_CONFIG": ""}, clear=True),
+              mock.patch.object(module, "policy_present", side_effect=AssertionError("unexpected probe")),
+              mock.patch.object(module, "load_config", side_effect=AssertionError("unexpected config read")),
+              contextlib.redirect_stderr(io.StringIO())):
+            for args in (["--config", ""], ["--capabilities", "--json", "--config="]):
+                with mock.patch("sys.argv", [str(GUARD), *args]):
+                    self.assertEqual(module.main(), 78)
+            output = io.StringIO()
+            with (mock.patch("sys.argv", [str(GUARD), "--capabilities", "--json"]),
+                  contextlib.redirect_stdout(output)):
+                self.assertEqual(module.main(), 0)
+                self.assertEqual(json.loads(output.getvalue())["storage_schema"], module.SCHEMA)
+
     def test_child_attestation_preserves_shared_volume(self):
         sibling = self.volume / "existing.txt"
         sibling.write_bytes(b"keep")

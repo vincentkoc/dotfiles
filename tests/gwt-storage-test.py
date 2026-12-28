@@ -543,6 +543,25 @@ class StorageTest(unittest.TestCase):
         self.assertEqual((target / "hook-args").read_text().splitlines(),
                          ["0" * 40, self.git(target, "rev-parse", "HEAD"), "1"])
 
+    def test_failed_post_checkout_hook_reports_registered_creation_lock(self):
+        hook = self.repo / ".git/hooks/post-checkout"
+        hook.write_text('#!/bin/sh\nprintf "keep\\n" > hook-output\nexit 23\n')
+        hook.chmod(0o755)
+        self.git(self.repo, "branch", "existing-hook")
+        for branch in ("new-hook", "existing-hook"):
+            with self.subTest(branch=branch):
+                result = self.gwt("new", branch, "HEAD", "--full", "--finish-managed", ok=False)
+                target = self.home / ".codex/worktrees/example-project" / branch
+                self.assertEqual((target / "hook-output").read_text(), "keep\n")
+                admin = Path(self.git(target, "rev-parse", "--git-dir"))
+                lock = (admin / "locked").read_text().strip()
+                self.assertRegex(lock, r"^gwt-finish\.v2:[a-f0-9-]{36}$")
+                self.assertIn(f"gwt finish-status --worktree {target} --read-only", result.stderr)
+                self.assertIn(f"gwt finish-abandon-creation --worktree {target} "
+                              f"--creation-token {lock.split(':')[1]}", result.stderr)
+                status = self.gwt("finish-status", "--worktree", target, "--read-only", ok=False)
+                self.assertIn("not-enrolled", status.stderr)
+
     def test_agent_checkout_large_attribute_batch_and_native_fallback(self):
         agents = self.prepare_agent_files()
         for index in range(400):

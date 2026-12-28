@@ -574,7 +574,10 @@ def main() -> int:
             raise GuardError("--storage-schema requires --capabilities")
         config_override = args.config
         if config_override is None:
-            config_override = os.environ.get("WORKTREE_STORAGE_CONFIG")
+            # An empty export must still discover the user's external folder policy.
+            config_override = os.environ.get("WORKTREE_STORAGE_CONFIG") or None
+        elif not config_override:
+            raise GuardError("--config requires a nonempty path")
         user_config = pathlib.Path.home() / USER_CONFIG_RELATIVE
         user_present = policy_present(user_config) if config_override is None else False
         system_present = policy_present(DEFAULT_CONFIG) if config_override is None else False

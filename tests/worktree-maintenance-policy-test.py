@@ -39,8 +39,22 @@ for required in (
     "codex, claude, pi, openclaw",
     "codex-daybreak",
     "task-runtime admit",
+    "dependency copies",
+    "peak growth per output volume",
+    "owner `.artifacts`",
+    "stop on refusal",
     "retain all agent session history",
     "never run `agent-worktree-maintain` automatically",
+    "gwt root --explain",
+    "stop on a failed or empty root",
+    "gwt finish-status --worktree <path> --read-only",
+    "a busy ledger leaves enrollment unknown",
+    "only the creator may recover a creation lock",
+    "older than 48 hours",
+    "use checkout creation time for the shortlist",
+    "gwt finish-status --all --read-only --inventory-json",
+    "consumer, its mode and last result",
+    "grant no removal authority",
     "git_no_lazy_fetch=1",
     "never use github rebase merge",
     "### openclaw",
@@ -48,6 +62,10 @@ for required in (
 ):
     if required not in policy.lower():
         raise SystemExit(f"missing core policy: {required}")
+
+for field in ("data.summary.gwtPathCoverage", "data.summary.unreportedGwtLocks"):
+    if f"`{field}`" not in policy:
+        raise SystemExit(f"missing AgentRinse field: {field}")
 
 for overlay in ("gpt-6.x.md", "claude.md"):
     path = OVERLAYS / overlay
