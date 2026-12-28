@@ -95,6 +95,7 @@ cases=(
   'ls|ls --help'
   'list-alias|list -h'
   'audit|audit --help'
+  'pack-audit|pack-audit --help'
   'clean|clean -h'
   'new|new help-branch --help'
   'add-alias|add help-branch -h'
@@ -146,6 +147,7 @@ for test_case in "${cases[@]}"; do
   grep -Fq 'Usage: gwt <command> [args]' "$output"
   grep -Fq 'gwt root [--explain]' "$output"
   grep -Fq -- '--dependency-source <absolute-install-root>' "$output"
+  grep -Fq 'gwt pack-audit [--pack <name>] [--json]' "$output"
   grep -Fq -- 'gwt prune --orphan-locks [--apply]' "$output"
   grep -Fq -- '--acknowledge-repository-rename <old>=<new>' "$output"
   grep -Fq -- '--preserve-ref refs/heads/<branch>' "$output"

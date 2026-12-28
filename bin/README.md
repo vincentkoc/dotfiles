@@ -218,6 +218,36 @@ an exact failure timeout. For new work expected to write substantial data, use
 `codex --heavy-work`; tune `CODEX_DISK_RESERVE_GIB`,
 `CODEX_PLANNED_WRITE_BYTES`, or their matching command options.
 
+`--heavy-work` is opt-in and only checks at launch. It uses `CODEX_WORK_PATH`, or
+the launcher's working directory when unset. Follow the project's established
+remote-build routing. For authorized local dependency copies, large builds and
+exports, select storage through existing policy and guards first. Estimate total
+peak additional bytes on each output volume, including owner `.artifacts`
+output. Check each output separately when work spans disks, combining
+simultaneous writes on the same volume.
+
+For an authorized source export, choose a new, task-owned directory beneath an
+already verified parent. Replace this destination and estimate with that path
+and the total peak write budget for its volume.
+
+```sh
+out="/approved/output/new-task-export"
+bytes=$((1024 * 1024 * 1024)) # example peak additional bytes on this volume
+task-runtime admit --path "$out" --planned-bytes "$bytes" &&
+  (
+    umask 077 &&
+      mkdir "$out" &&
+      git archive --format=tar --output="$out/source.tar" HEAD
+  )
+```
+
+Admission checks available space at the path's nearest existing ancestor against
+the reserve plus planned bytes. It neither validates a mount nor authorizes
+storage, reserves capacity or monitors later writes. Recheck when destinations
+or estimates change. A refusal stops the new write without bypass or silent
+fallback. Existing thresholds, native temporary-file exceptions, cleanup and
+protected-state rules still apply. Do not redirect global `TMPDIR`.
+
 The launcher optionally delegates model workflows to the executable
 `${CODEX_HOME:-$HOME/.codex}/model-catalogs/render-cli-catalog`. Installing that
 helper is an explicit opt-in; without it, launch behavior is unchanged. The

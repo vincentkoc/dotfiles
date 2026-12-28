@@ -3212,7 +3212,7 @@ printf '%s\\n' "$calls"
         rows = [f"fixture:1.{i}\tcodex\t/fixture\t{'x' * 100}\tsh\tid\texact\tnever execute"
                 for i in range(1, 41)]
         self.manifest.write_text("\n".join(rows) + "\n")
-        result = self.shell(["tsv_records", "snapshot_records", "codex_restore_matches",
+        result = self.shell(["tsv_records", "snapshot_records", "check_omp_preview", "codex_restore_matches",
                              "show_codex_launch_references", "codex_restore_execute"],
                             'codex_restore_execute all "" "$MANIFEST"\n')
         self.assertEqual(result.returncode, 0, result.stderr)

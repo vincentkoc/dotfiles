@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/public-regression.yml"
       - ".codex/AGENTS.md"
+      - ".codex/overlays/**"
       - "install.sh"
       - ".local/state/tt/AGENTS.md"
       - ".exports"
@@ -20,6 +21,10 @@ on:
       - "profiles/macos/**"
       - "tests/mac-preferences-test.py"
       - "tests/mac-laptop-power-test.py"
+      - "bin/omp-setup"
+      - "bin/dotfiles-audit"
+      - "omp/**"
+      - "tests/omp-setup-test.py"
       - "tests/optional-shell-hooks-test.py"
       - "bin/linux-server-bootstrap"
       - "profiles/linux-server/**"
@@ -30,6 +35,8 @@ on:
       - "bin/gwt-storage"
       - "bin/tt"
       - "bin/tt-codex-snapshot-writer"
+      - "bin/tt-omp-session"
+      - "tests/tt-omp-test.py"
       - "functions/system/deepclean.zsh"
       - "functions/gwt/**"
       - "git-sparse/**"
@@ -68,7 +75,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends openssh-server tmux zsh
+          sudo apt-get install --yes --no-install-recommends openssh-server ruby tmux zsh
       - name: Run focused regressions
         shell: bash
         env:
@@ -77,6 +84,7 @@ jobs:
           GIT_TERMINAL_PROMPT: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          python3 tests/omp-setup-test.py
           python3 tests/optional-shell-hooks-test.py
           python3 tests/crabbox-boat-test.py
           python3 tests/mac-preferences-test.py
@@ -99,4 +107,5 @@ jobs:
           python3 tests/quickssh-test.py
           bash tests/openclaw-state-backup-test.sh
           python3 tests/tt-safety-test.py
+          python3 tests/tt-omp-test.py
           bash tests/tt-codex-snapshot-live-test.sh

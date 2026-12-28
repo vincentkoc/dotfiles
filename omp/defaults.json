@@ -1,0 +1,100 @@
+{
+  "modelRoles": {
+    "default": "google-ai-ultra/gemini-helium"
+  },
+  "theme": {
+    "dark": "titanium"
+  },
+  "symbolPreset": "nerd",
+  "composer": {
+    "shape": "band",
+    "bar": [
+      "mode",
+      "path",
+      "git",
+      "pr",
+      "usage",
+      "token_total",
+      "cache_hit",
+      "cost",
+      "status"
+    ]
+  },
+  "statusLine": {
+    "preset": "custom",
+    "leftSegments": [
+      "pi",
+      "model",
+      "mode",
+      "path",
+      "git",
+      "pr"
+    ],
+    "rightSegments": [
+      "usage",
+      "token_total",
+      "cache_hit",
+      "cost",
+      "context_pct",
+      "status"
+    ],
+    "segmentOptions": {
+      "model": {
+        "showProvider": true
+      }
+    }
+  },
+  "tui": {
+    "titleState": true,
+    "titlePrefix": "OM "
+  },
+  "tools": {
+    "approvalMode": "always-ask-cached",
+    "approval": {
+      "mcp__codebase_memory_mcp_index_repository": "deny"
+    }
+  },
+  "retry": {
+    "modelFallback": false,
+    "rateLimitWalksChain": false,
+    "usageAwareFallback": false
+  },
+  "mcp": {
+    "enableProjectConfig": false,
+    "allowedServers": [
+      "omp-disabled"
+    ]
+  },
+  "skills": {
+    "enablePiUser": true,
+    "enablePiProject": false,
+    "enableAgentsUser": true,
+    "enableAgentsProject": false,
+    "enableClaudeProject": false,
+    "includeSkills": [
+      "autoreview",
+      "code-sloppiness",
+      "dependency-maintenance",
+      "github-airplane-mode",
+      "openclaw-main-qualification",
+      "crabbox",
+      "operations-worktree",
+      "codebase-memory-mcp",
+      "codex-session-recovery",
+      "tmux-agent-lane-orchestrator",
+      "plannotator",
+      "diagram"
+    ],
+    "manualSkills": [
+      "**"
+    ]
+  },
+  "gc": {
+    "archive": false,
+    "blobs": false,
+    "stale": false,
+    "compress": false,
+    "strip": false,
+    "autoCompress": false
+  }
+}

@@ -31,7 +31,7 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting OpenClaw state backup..."
 # Check if local state exists
 if [[ ! -d "$OPENCLAW_LOCAL_STATE" ]]; then
     echo "[WARN] Local state directory not found: $OPENCLAW_LOCAL_STATE"
-    echo "[WARN] Run: ./claw.sh move-state-off-icloud first"
+    echo "[WARN] Ensure $OPENCLAW_LOCAL_STATE exists before running backups"
     exit 0
 fi
 

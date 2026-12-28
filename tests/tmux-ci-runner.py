@@ -25,6 +25,7 @@ TESTS = (
     ("tt-host-label-test.py", 30),
     ("tt-new-window-test.py", 60),
     ("tt-safety-test.py", 60),
+    ("tt-omp-test.py", 30),
     ("tt-topology-gate-test.sh", 60),
     ("tt-codex-snapshot-live-test.sh", 60),
     ("tt-autosave-timer-test.sh", 240),

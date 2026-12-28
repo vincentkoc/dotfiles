@@ -1396,6 +1396,8 @@ Commands:
   gwt sparse full                   Disable sparse checkout for the current worktree
   gwt root [--explain]              Print the selected root or explain its scope
   gwt owner [--repo <path>]          Validate the preferred owner for new work
+  gwt pack-audit [--pack <name>] [--json]
+                                    Inspect the current Git store with AgentRinse (read-only)
   gwt dependencies check --source <install-root> --target <worktree>
   gwt dependencies record --source <install-root> --after-frozen-install
   gwt snapshot --task <id> --purpose <text> [--source <owner>] [--ref <commit>]
@@ -1447,7 +1449,7 @@ gwt() {
     fi
 
     case "$subcommand" in
-        owner|snapshot|dependencies)
+        owner|pack-audit|snapshot|dependencies)
             _gwt_storage "$subcommand" "$@"
             return $?
             ;;

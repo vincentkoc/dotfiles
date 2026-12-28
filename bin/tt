@@ -38,7 +38,8 @@ TT_WSL_BRIDGE_PENDING_EXE=""
 agent_invocation() {
   [[ -n "${CODEX_THREAD_ID:-}" ||
     -n "${CODEX_SESSION_ID:-}" ||
-    -n "${CLAUDE_AGENT_ID:-}" ]]
+    -n "${CLAUDE_AGENT_ID:-}" ||
+    -n "${PI_SESSION_ID:-}" || -n "${PI_TOOL_CALL_ID:-}" ]]
 }
 
 topology_scope_matches() {
@@ -966,6 +967,9 @@ agent_kind_for_command() {
   local command="$1"
 
   case "$command" in
+    omp|omp\ *|*/omp|*/omp\ *|tt-omp-session\ resume\ *)
+      printf 'OMP'
+      ;;
     *claude*)
       printf 'CLAUDE'
       ;;
@@ -979,17 +983,17 @@ agent_kind_for_command() {
 }
 
 agent_effective_kind_format() {
-  printf '%s' '#{?#{!=:#{@tt_agent_kind},},#{@tt_agent_kind},#{?#{==:#{pane_current_command},codex},CODEX,#{?#{==:#{pane_current_command},claude},CLAUDE,SHELL}}}'
+  printf '%s' '#{?#{||:#{==:#{pane_current_command},omp},#{!=:#{@tt_omp_state},}},OMP,#{?#{!=:#{@tt_agent_kind},},#{@tt_agent_kind},#{?#{==:#{pane_current_command},codex},CODEX,#{?#{==:#{pane_current_command},claude},CLAUDE,SHELL}}}}'
 }
 
 agent_label_format() {
   local kind
   kind="$(agent_effective_kind_format)"
-  printf '#{?#{==:%s,CLAUDE},CC,#{?#{==:%s,CODEX},CX,TM}}' "$kind" "$kind"
+  printf '#{?#{==:%s,OMP},OM,#{?#{==:%s,CLAUDE},CC,#{?#{==:%s,CODEX},CX,TM}}}' "$kind" "$kind" "$kind"
 }
 
 agent_ready_format() {
-  printf '#{?#{&&:#{||:#{==:#{@tt_agent_kind},CODEX},#{==:#{@tt_agent_kind},CLAUDE}},#{?#{m/r:^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂],#{pane_title}},0,1}},1,0}'
+  printf '#{?#{!=:#{@tt_omp_state},},#{||:#{==:#{@tt_omp_state},waiting},#{==:#{@tt_omp_state},permission}},#{?#{&&:#{||:#{==:#{@tt_agent_kind},CODEX},#{==:#{@tt_agent_kind},CLAUDE}},#{?#{m/r:^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂],#{pane_title}},0,1}},1,0}}'
 }
 
 set_agent_window_status_formats() {
@@ -1255,7 +1259,7 @@ apply_studio_pane_titles() {
   fi
 
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-status top
-  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#9ece6a}},bold]$agent_label#[default] #{?@tt_base_title,#{@tt_base_title},#{pane_title}} "
+  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#ff9e64,#9ece6a}}},bold]$agent_label#[default] #{?@tt_base_title,#{@tt_base_title},#{pane_title}} "
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-style "fg=#292e42,bg=default"
   "$TMUX_BIN" set-window-option -t "$target" -q pane-active-border-style "fg=#7aa2f7,bg=default"
 }
@@ -2756,6 +2760,12 @@ show_codex_launch_references() {
   fi
 }
 
+check_omp_preview() {
+  if awk -F '\t' '$1 !~ /^#/ && $2 == "omp" { found=1 } END { exit !found }' "$1"; then
+    "$SCRIPT_DIR/tt-codex-snapshot-writer" --preview-omp "$1" "$2" "$3"
+  fi
+}
+
 restore_preview() {
   local snapshot="${1:-}"
   [[ -n "$snapshot" ]] || snapshot="$(codex_cockpit_snapshot_file)"
@@ -2764,6 +2774,7 @@ restore_preview() {
     return 1
   fi
 
+  check_omp_preview "$snapshot" all "" || return
   awk -F '\t' '
     BEGIN {
       printf "%-16s %-7s %-10s %-12s %-28s %-38s %s\n", "target", "kind", "status", "bucket", "title", "cwd", "restore"
@@ -2776,7 +2787,7 @@ restore_preview() {
       }
       next
     }
-    $1 !~ /^#/ && ($2 == "codex" || $2 == "claude") {
+    $1 !~ /^#/ && ($2 == "codex" || $2 == "claude" || $2 == "omp") {
       title = $4
       cwd = $3
       if (length(title) > 27) title = substr(title, 1, 24) "..."
@@ -2806,6 +2817,9 @@ popup_view() {
     preview|restore-preview)
       restore_preview > "$tmp" 2>&1 || status=$?
       ;;
+    outside)
+      show_outside_inventory "" --full > "$tmp" 2>&1 || status=$?
+      ;;
     history|snapshot-history)
       list_snapshot_history > "$tmp" 2>&1 || status=$?
       ;;
@@ -2816,7 +2830,7 @@ popup_view() {
       doctor_tmux --fix > "$tmp" 2>&1 || status=$?
       ;;
     *)
-      printf 'usage: tt popup [snapshot|restore-preview|snapshot-history|status|doctor]\n' > "$tmp"
+      printf 'usage: tt popup [snapshot|restore-preview|snapshot-history|outside|status|doctor]\n' > "$tmp"
       status=2
       ;;
   esac
@@ -2849,7 +2863,7 @@ status_menu_binding_present() {
 status_report() {
   local snapshot agent_snapshot timer="stopped" autosave="off"
   local snapshot_age agent_age history_count history_max success_age="missing" identity
-  local panes codex claude exact unresolved shell waiting spinning exited failed launch_references
+  local panes codex claude omp exact unresolved shell waiting spinning exited failed launch_references
   local menu_left menu_right menu_bindings static_status mouse copy_modes mobile_mode
 
   snapshot="$(codex_cockpit_snapshot_file)"
@@ -2883,16 +2897,17 @@ status_report() {
     panes="$(awk -F '\t' '$1 !~ /^#/ {n++} END {print n+0}' "$snapshot")"
     codex="$(awk -F '\t' '$1 !~ /^#/ && $2 == "codex" {n++} END {print n+0}' "$snapshot")"
     claude="$(awk -F '\t' '$1 !~ /^#/ && $2 == "claude" {n++} END {print n+0}' "$snapshot")"
+    omp="$(awk -F '\t' '$1 !~ /^#/ && $2 == "omp" {n++} END {print n+0}' "$snapshot")"
     shell="$(awk -F '\t' '$1 !~ /^#/ && $2 == "shell" {n++} END {print n+0}' "$snapshot")"
     exact="$(awk -F '\t' '$1 !~ /^#/ && $7 == "exact" {n++} END {print n+0}' "$snapshot")"
     unresolved="$(awk -F '\t' '$1 !~ /^#/ && $7 == "unresolved" {n++} END {print n+0}' "$snapshot")"
-    waiting="$(awk -F '\t' '$1 !~ /^#/ && $9 != "exited" && ($2 == "codex" || $2 == "claude") && $4 !~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/ {n++} END {print n+0}' "$snapshot")"
-    spinning="$(awk -F '\t' '$1 !~ /^#/ && $9 != "exited" && ($2 == "codex" || $2 == "claude") && $4 ~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/ {n++} END {print n+0}' "$snapshot")"
+    waiting="$(awk -F '\t' '$1 == "# omp-activity" && ($3 == "waiting" || $3 == "permission") {n++} $1 !~ /^#/ && $9 != "exited" && ($2 == "codex" || $2 == "claude") && $4 !~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/ {n++} END {print n+0}' "$snapshot")"
+    spinning="$(awk -F '\t' '$1 == "# omp-activity" && $3 == "running" {n++} $1 !~ /^#/ && $9 != "exited" && ($2 == "codex" || $2 == "claude") && $4 ~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/ {n++} END {print n+0}' "$snapshot")"
     exited="$(awk -F '\t' '$1 !~ /^#/ && $9 == "exited" {n++} END {print n+0}' "$snapshot")"
     failed="$(awk -F '\t' '$1 !~ /^#/ && $9 == "exited" && $10 != "" && $10 != "0" {n++} END {print n+0}' "$snapshot")"
   else
     snapshot_age="missing"
-    panes=0 codex=0 claude=0 shell=0 exact=0 unresolved=0 waiting=0 spinning=0 exited=0 failed=0
+    panes=0 codex=0 claude=0 omp=0 shell=0 exact=0 unresolved=0 waiting=0 spinning=0 exited=0 failed=0
   fi
 
   if [[ -f "$agent_snapshot" ]]; then
@@ -2932,7 +2947,7 @@ status_report() {
   printf 'snapshot: %s (%s)\n' "$snapshot" "$snapshot_age"
   printf 'agent snapshot: %s (%s)\n' "$agent_snapshot" "$agent_age"
   printf 'history: %s/%s codex-cockpit files\n' "$history_count" "$history_max"
-  printf 'agents: %s panes, %s codex, %s claude, %s shell\n' "$panes" "$codex" "$claude" "$shell"
+  printf 'agents: %s panes, %s codex, %s claude, %s omp, %s shell\n' "$panes" "$codex" "$claude" "$omp" "$shell"
   printf 'restore: %s exact, %s unresolved\n' "$exact" "$unresolved"
   launch_references="$(show_codex_launch_references "$snapshot" | awk 'END {print NR+0}')" || launch_references="invalid"
   printf 'launch references: %s manual-only, current thread unverified (tt restore-preview)\n' "$launch_references"
@@ -3028,8 +3043,9 @@ codex_restore_matches() {
   [[ -n "$snapshot" ]] || snapshot="$(codex_cockpit_snapshot_file)"
   [[ -f "$snapshot" ]] || { echo "codex snapshot not found: $snapshot" >&2; return 1; }
 
+  check_omp_preview "$snapshot" "$mode" "$selector" || return
   awk -F '\t' -v mode="$mode" -v selector="$selector" -v execute="${4:-}" '
-    $1 ~ /^#/ || !($2 == "codex" || $2 == "claude") { next }
+    $1 ~ /^#/ || !($2 == "codex" || $2 == "claude" || $2 == "omp") { next }
     mode == "all" { print; next }
     mode == "pane" && $1 == selector { print; next }
     mode == "window" && index($1, selector ".") == 1 { print; next }
@@ -3083,7 +3099,7 @@ codex_restore_execute() {
       printf '%s\t%s\t%s\t%s\n' "$target" "$kind" "$status" "$restore"
     done < <(printf '%s\n' "$records")
     if (( matched == 0 )); then
-      echo "no matching Codex/Claude panes" >&2
+      echo "no matching Codex/Claude/OMP panes" >&2
       return 1
     fi
     show_codex_launch_references "$snapshot" "$mode" "$selector" || return
@@ -3104,6 +3120,7 @@ refresh_agent_window_state() {
     "$TMUX_BIN" list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}	#{window_id}' 2>/dev/null |
       awk -F '\t' -v snapshot="$snapshot" '
         FNR == NR {
+          if ($1 == "# omp-activity" && ($3 == "waiting" || $3 == "permission")) ready[$2] = 1
           if ($1 !~ /^#/ && ($2 == "codex" || $2 == "claude") && $4 !~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/) ready[$1] = 1
           next
         }
@@ -3117,14 +3134,15 @@ refresh_agent_window_state() {
           }
         }' "$snapshot" - > "$tmp"
   else
-    "$TMUX_BIN" list-panes -a -F '#{window_id}	#{pane_title}	#{@tt_agent_kind}' 2>/dev/null |
+    "$TMUX_BIN" list-panes -a -F '#{window_id}	#{pane_title}	#{@tt_agent_kind}	#{@tt_omp_state}' 2>/dev/null |
       awk -F '\t' '
       {
         window = $1
         title = $2
         kind = $3
         windows[window] = 1
-        if (kind == "CODEX" || kind == "CLAUDE") {
+        if ($4 == "waiting" || $4 == "permission") state[window] = "attention"
+        else if ($4 == "" && (kind == "CODEX" || kind == "CLAUDE")) {
           if (title !~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/) state[window] = "attention"
         }
       }
@@ -3471,6 +3489,7 @@ install_agent_status_menu() {
     "Show snapshot" v "display-popup -w 95% -h 80% -E '$self popup snapshot'" \
     "Restore preview" p "display-popup -w 95% -h 80% -E '$self popup restore-preview'" \
     "Snapshot history" h "display-popup -w 95% -h 80% -E '$self popup snapshot-history'" \
+    "Outside agents (manual)" a "display-popup -w 95% -h 80% -E '$self popup outside'" \
     "Status" t "display-popup -w 95% -h 80% -E '$self popup status'" \
     "Doctor" d "display-popup -w 95% -h 80% -E '$self popup doctor'" \
     "Mobile pane picker" m "display-popup -w 95% -h 80% -E '$self mobile'" \
@@ -4167,7 +4186,7 @@ refresh_agent_pane_colors() {
     fi
     kind="$(agent_kind_for_command "$command")"
     case "$kind" in
-      CODEX|CLAUDE)
+      CODEX|CLAUDE|OMP)
         ;;
       *)
         continue
@@ -4450,11 +4469,11 @@ run_menu() {
   options+=("reset   [shell]  kill server + fresh shell session")
   options+=("reset   [mobile] kill server + fresh phone session")
   options+=("restore [layout] unzoom windows + retile 6-pane sessions")
-  options+=("restore [preview] Codex/Claude restore map")
+  options+=("restore [preview] Codex/Claude/OMP restore map")
   options+=("recover [cockpit] rebuild CX-saved cockpit")
   options+=("recover [agents] rebuild saved agent cockpit")
   options+=("snapshot [agents] save live agent cockpit")
-  options+=("snapshot [codex]  save Codex/Claude restore map")
+  options+=("snapshot [codex]  save Codex/Claude/OMP restore map")
   options+=("snapshot [history] list capped snapshots")
   options+=("autosave [on]    keep agent snapshot warm")
   options+=("autosave [off]   disable agent snapshot hooks")
@@ -4510,7 +4529,7 @@ run_menu() {
     "restore [layout] unzoom windows + retile 6-pane sessions")
       restore_studio_layout
       ;;
-    "restore [preview] Codex/Claude restore map")
+    "restore [preview] Codex/Claude/OMP restore map")
       restore_preview
       ;;
     "recover [cockpit] rebuild CX-saved cockpit")
@@ -4522,7 +4541,7 @@ run_menu() {
     "snapshot [agents] save live agent cockpit")
       write_agent_cockpit_state
       ;;
-    "snapshot [codex]  save Codex/Claude restore map")
+    "snapshot [codex]  save Codex/Claude/OMP restore map")
       write_codex_cockpit_snapshot
       ;;
     "snapshot [history] list capped snapshots")
@@ -4869,7 +4888,7 @@ case "${1:-}" in
     if "$TMUX_BIN" has-session -t "$1" 2>/dev/null; then
       attach_or_switch "$1"
     else
-      echo "usage: tt [ai [session]|ops [session]|new-window [--before|--after] [--socket path] [--target pane-id|window-id]|shell [session]|mobile [session]|reset [ai|shell|mobile] [session]|window-menu-bind [socket-path]|pane-menu-bind [socket-path]|restore [target]|restore-preview [snapshot]|recover [manifest] [attach-session]|snapshot [file] [--quiet]|codex-snapshot [file] [--quiet]|codex-snapshot-show [snapshot]|snapshot-history [codex-cockpit|agent-cockpit] [limit]|outside [snapshot]|status|doctor [--fix|--check]|popup [snapshot|restore-preview|snapshot-history|status|doctor]|codex-restore [preview|all|pane <target>|window <session:window>] [snapshot] [--execute]|autosave [on|off]|refresh [agents]|sync [target|all]|note [set|clear|show|edit|prompt|sync|list]|marker [set|clear|sync|list]|title [target] <short-title>|colorfix|status-audit|titles [on|off] [target]|wsl-bridge ensure|kill|attach <session>|ls]" >&2
+      echo "usage: tt [ai [session]|ops [session]|new-window [--before|--after] [--socket path] [--target pane-id|window-id]|shell [session]|mobile [session]|reset [ai|shell|mobile] [session]|window-menu-bind [socket-path]|pane-menu-bind [socket-path]|restore [target]|restore-preview [snapshot]|recover [manifest] [attach-session]|snapshot [file] [--quiet]|codex-snapshot [file] [--quiet]|codex-snapshot-show [snapshot]|snapshot-history [codex-cockpit|agent-cockpit] [limit]|outside [snapshot]|status|doctor [--fix|--check]|popup [snapshot|restore-preview|snapshot-history|outside|status|doctor]|codex-restore [preview|all|pane <target>|window <session:window>] [snapshot] [--execute]|autosave [on|off]|refresh [agents]|sync [target|all]|note [set|clear|show|edit|prompt|sync|list]|marker [set|clear|sync|list]|title [target] <short-title>|colorfix|status-audit|titles [on|off] [target]|wsl-bridge ensure|kill|attach <session>|ls]" >&2
       exit 2
     fi
     ;;

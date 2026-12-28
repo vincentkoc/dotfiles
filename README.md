@@ -14,18 +14,23 @@ It prefers the canonical checkout, then an existing `~/.dotfiles`, before the
 platform default. A Git-based fzf install downloads and verifies the executable;
 shared shell exports add its binary directory without replacing fzf shell files.
 
-Codex and Claude Code share the instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
-Claude setup links that owner to the native
-[`~/.claude/CLAUDE.md` user file](https://code.claude.com/docs/en/memory#choose-where-to-put-claudemd-files)
-only when no file or symlink exists. Existing files and links, including dangling
-links, remain user overrides and are reported without replacement.
+Portable AI harness configs now live in `dotskills`/`vstack`, while this
+repository focuses on OS, shell, tmux, Git, Mackup, and Natilius setup. When
+`bin/vstack-sync` is executable under `$VSTACK_DIR`, `~/GIT/_Perso/vstack`,
+or `~/GIT/_Perso/dotskills`, `install.sh` delegates to it via
+`setup_vstack_delegation`.
 
-Codex reads a nonempty `AGENTS.override.md` in its home before `AGENTS.md`.
-The installer warns when the override starts with different instructions and
-leaves it intact. Use the tool that owns the override to refresh the intended
-rules. For a scoped update, verify just those sections and preserve other
-preferences. Intentional differences can still trigger the warning. Check
-Claude's link separately and start a fresh session to use the updated rules.
+Codex and Claude Code share the global instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
+Model overlays live in [`.codex/overlays/`](.codex/overlays/README.md)
+(linked to `$CODEX_HOME/overlays`):
+- `claude.md` is linked to `~/.claude/rules/claude-overlay.md` (auto-loaded by Claude Code).
+- `gpt-6.x.md` is composed into `~/.codex/AGENTS.override.md` by `fleet-credentials refresh`.
+
+Claude setup links `.codex/AGENTS.md` to
+[`~/.claude/CLAUDE.md`](https://code.claude.com/docs/en/memory#choose-where-to-put-claudemd-files)
+only when no file or symlink exists; existing user overrides are preserved.
+Codex reads a nonempty `AGENTS.override.md` before `AGENTS.md`, and the
+installer warns if an override diverges from the linked base without clobbering it.
 
 Git uses the dedicated SSH signing-only key at
 `~/.ssh/git_signing_vincentkoc_ieee`. Keep a local `.ssh/allowed_signers` file
@@ -85,6 +90,38 @@ utilities. Package-only reruns should select Natilius's application modules;
 they must not change Time Machine policy or trigger storage cleanup. Keep
 credentials, archive migration, Git owner selection, scheduled maintenance and
 pnpm dependency qualification in the private Mac bootstrap workflow.
+
+## Oh My Pi
+
+Use `./install.sh --omp plan`, review the paths and run
+`./install.sh --omp apply --expect <plan-hash>`. This entry point needs
+Python 3.9+, Ruby with Psych and OMP 19. It leaves the rest of the installer
+alone. For a new host, download the matching stand-alone binary from
+[OMP 19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14)
+and use `./install.sh --omp binary --file <download>`. This verifies the
+platform digest and refuses to replace an existing executable. Use the
+native `omp update` for later upgrades and rerun the plan for completions.
+
+Start `omp` in a trusted project. To add a Google AI Ultra account, run
+`/login google-ai-ultra` inside OMP and choose that account in the browser.
+With an Ultra model selected, use [`/session pin`](https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/slash-commands/builtin-session.ts#L544-L550)
+to choose a stored account for this session. Check `/usage`. Use
+`/session unpin` to let OMP choose again. Both logins can share one profile.
+The installer leaves authentication, keys and history in place.
+
+F6 picks a temporary model, F7 toggles plan mode and session deletion has
+no default shortcut. The status line shows the profile, provider, repo,
+usage and context. Native `omp` honors project settings, so review them before
+launching. During recovery, `tt` applies the managed policy and checks for
+unexpected tool grants and shell rules before resuming the journal.
+Fresh installs use `always-ask-cached`. The default profile and its `tt` restores
+retain a previously selected approval mode on refresh. Check
+`omp.default.approvalMode` in `omp-audit`. Older named profiles keep cached
+approvals during recovery.
+Operational skills are manual. MCP discovery stays restricted. Run
+`omp-audit` or `bin/dotfiles-audit --agent omp` for a redacted readiness report.
+An installed database does not prove a working login. See
+[OMP recovery](#oh-my-pi-sessions) before relying on a saved pane.
 
 ## One shared local AI model
 
@@ -378,6 +415,7 @@ on an existing server; it does not reload configuration or change CX SAVE bindin
 ## Structure
 
 ```
+.codex/AGENTS.md & .codex/overlays/         # Global agent rules & harness/model overlays
 .zshrc / .exports / .aliases / .functions   # Shell entrypoints
 functions/                                  # Modular sourced shell features
 bin/agent-worktree-ops/                     # Worktree cleanup and legacy scheduler retirement
@@ -405,6 +443,38 @@ Cold recovery can select one session from a cross-session link. It refuses a
 selection containing multiple contexts of the same physical pane before creating
 anything; rebuilding linked-window topology is not supported. Snapshot columns,
 identity version, content deduplication and history retention are unchanged.
+
+### Oh My Pi sessions
+
+Start `omp` in tmux and use `tt` as usual. The hook at
+`~/.omp/agent/extensions/tt.ts` records the interactive parent, start time,
+foreground terminal and tmux socket/pane. Use `tt title` for the task and
+`tt sync` after changing worktrees. The activity indicator respects pane
+markers. `OM` identifies OMP regardless of the selected account.
+
+The normal autosave and `tt codex-snapshot` include OMP when the integrated
+`tt`, `tt-codex-snapshot-writer` and `tt-omp-session` are installed together.
+Sessions started before the hook loaded can remain unresolved. The writer
+checks two samples and the journal header before marking a row exact.
+
+```sh
+tt snapshot-history codex-cockpit
+tt restore-preview <snapshot>
+tt codex-restore pane <session:window.pane> <snapshot>
+```
+
+The last command is a dry run. Review the full map, exact journal, live
+owners and selected pane before authorizing recovery. The saved guard
+checks UUID, profile, working directory, inode and header. It refuses
+continuations, missing or replaced files and ambiguous owners. Confirm
+the provider account in OMP after recovery. External terminals appear in
+`tt outside` for manual review only. Never resume by most recent directory.
+Keep journals, artifacts and authentication available separately.
+
+The extension and writer use the same `~/bin/tt-omp-session` helper.
+Keep the link in `~/.local/lib/omp-dotfiles/` intact while OMP is running.
+Run the OMP setup plan after updating the shared helper. The audit checks
+the link, the executable and the installed helper digest.
 
 ## Credits
 

@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Plan or apply only the OMP files. Never load the native auth database."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+HOME = Path.home()
+ROOT = Path(__file__).resolve().parents[1]
+BASE = ROOT / "omp"
+LIB = HOME / ".local/lib/omp-dotfiles"
+RECEIPT = LIB / "managed.json"
+SKILLS = HOME / ".local/share/omp-dotfiles/skills"
+AGENT = HOME / ".omp/agent"
+BRIDGE = LIB / "tt-omp-session"
+SHARED = HOME / "bin/tt-omp-session"
+EXTRA_SKILLS = ("operations-worktree", "codebase-memory-mcp", "codex-session-recovery",
+                "tmux-agent-lane-orchestrator")
+VERSION = "19.8.14"
+APPROVAL_MODES = ("always-ask-cached", "yolo")
+BINARIES = {
+    ("Darwin", "arm64"): "47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d",
+    ("Darwin", "x86_64"): "0c148e2de214f04cf3396e202ef3ba41c83b348796ce976ac96d07899d71c385",
+    ("Linux", "aarch64"): "443d295404a20375635343310c8d74aa1edb95f807e10b70ff26416da48a2432",
+    ("Linux", "x86_64"): "91383cac9bee60ff5c4c8434a4121766828c4b1e2639c5ef4e0a85637c6a725a",
+}
+
+
+class Refuse(Exception):
+    pass
+
+
+def label(path):
+    return "~/" + str(path.relative_to(HOME))
+
+
+def check_parent(path, create=False):
+    # Do not follow a redirected profile, completion directory or install root.
+    if not path.is_relative_to(HOME) or ".." in path.parts or HOME.resolve() != HOME:
+        raise Refuse("expected an absolute path under the real home directory")
+    root = HOME
+    for name in path.parent.relative_to(HOME).parts:
+        root = root / name
+        if not root.exists() and not root.is_symlink():
+            if not create:
+                return
+            root.mkdir(mode=0o700)
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise Refuse("unsafe directory " + label(root))
+
+
+def current(path):
+    check_parent(path)
+    if not path.exists() and not path.is_symlink():
+        return None
+    info = path.lstat()
+    if path == BRIDGE and stat.S_ISLNK(info.st_mode):
+        if info.st_uid != os.getuid() or info.st_nlink != 1 or os.readlink(path) != str(SHARED):
+            raise Refuse("unmanaged tt helper link")
+        return str(SHARED).encode(), 0
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or info.st_mode & 0o022 or info.st_size > 2 * 1024 * 1024):
+        raise Refuse("unsafe file " + label(path))
+    return path.read_bytes(), stat.S_IMODE(info.st_mode)
+
+
+def put(path, before, after):
+    check_parent(path, True)
+    if path.parent == SKILLS:
+        if after is None:
+            if not path.is_symlink() or os.readlink(path) != before[0].decode():
+                raise Refuse("skill link changed " + label(path))
+            path.unlink()
+        else:
+            path.symlink_to(after[0].decode(), target_is_directory=True)
+        return
+    if current(path) != before:
+        raise Refuse("changed during setup " + label(path))
+    if after is None:
+        path.unlink()
+        return
+    data, mode = after
+    if path == BRIDGE and mode == 0:
+        # Existing interactive extensions must always have a working hook.
+        with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+            link = Path(stage) / path.name
+            link.symlink_to(data.decode())
+            if current(path) != before:
+                raise Refuse("tt helper changed during setup")
+            if before is None:
+                os.link(link, path, follow_symlinks=False)
+            else:
+                os.replace(link, path)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+            if current(path) != before:
+                raise Refuse("changed before publication " + label(path))
+            if before is None:
+                os.link(tmp, path)
+            else:
+                os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def adopt_binary(source):
+    target = HOME / ".local/bin/omp"
+    if target.exists() or target.is_symlink() or shutil.which("omp"):
+        raise Refuse("preserving existing omp, use its native update command")
+    if not source.is_file() or source.is_symlink():
+        raise Refuse("expected a local standalone release file")
+    check_parent(target, True)
+    admission = shutil.which("task-runtime")
+    if admission:
+        subprocess.run([admission, "admit", "--path", str(target.parent),
+                        "--planned-bytes", str(source.stat().st_size)], check=True)
+    expected = BINARIES.get((platform.system(), platform.machine()))
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            sha = hashlib.sha256()
+            with source.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    handle.write(block)
+                    sha.update(block)
+            if sha.hexdigest() != expected:
+                raise Refuse("wrong platform or release digest for OMP " + VERSION)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), 0o755)
+            os.link(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def native(argv):
+    exe = HOME / ".local/bin/omp"
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        raise Refuse("omp missing, install the standalone release first")
+    # CLI startup must not migrate the user's existing config during a preview.
+    with tempfile.TemporaryDirectory(prefix="omp-setup-") as temp:
+        env = {"HOME": temp, "CFFIXED_USER_HOME": temp, "PATH": os.environ["PATH"],
+               "LANG": "en_US.UTF-8", "NO_COLOR": "1", "XDG_CONFIG_HOME": temp + "/.config",
+               "XDG_STATE_HOME": temp + "/.local/state", "XDG_CACHE_HOME": temp + "/.cache",
+               "XDG_DATA_HOME": temp + "/.local/share"}
+        return subprocess.check_output([exe, *argv], cwd=temp, env=env, timeout=20,
+                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def version():
+    match = re.search(rb"\b(\d+\.\d+\.\d+)\b", native(["--version"]))
+    if not match:
+        raise Refuse("unknown OMP version")
+    return match[1].decode()
+
+
+# Psych is available on stock macOS. Reject duplicate keys and aliases before
+# parsing. Only the in-memory mapping goes to the parent, never a terminal.
+YAML = r"""
+require "yaml"
+require "json"
+def verify(node)
+  return unless node.children
+  if node.is_a?(Psych::Nodes::Mapping)
+    keys = node.children.each_slice(2).map { |k,v| k.value }
+    abort unless keys.uniq.length == keys.length
+  end
+  node.children.each { |n| verify(n) }
+end
+text = STDIN.read
+tree = Psych.parse_stream(text)
+abort unless tree.children.size == 1
+verify(tree)
+v = YAML.safe_load(text)
+abort unless v.is_a?(Hash)
+print JSON.generate(v)
+"""
+
+
+def mapping(data):
+    if not data:
+        return {}
+    try:
+        return json.loads(subprocess.check_output(["ruby", "-e", YAML], input=data,
+                          env={"PATH": os.environ["PATH"], "LANG": "en_US.UTF-8"},
+                          timeout=8, stderr=subprocess.DEVNULL))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        raise Refuse("unreadable or ambiguous YAML, requires Ruby with Psych") from None
+
+
+def merge(data, defaults, *, change_approval=False):
+    # Preserve comments, ordering, unknown keys and explicit appearance choices.
+    text = data.decode()
+    expected = mapping(data)
+    for key, value in defaults.items():
+        if key not in expected:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += key + ": " + json.dumps(value, ensure_ascii=False) + "\n"
+            expected[key] = value
+            continue
+        old = expected[key]
+        if not isinstance(value, dict):
+            continue
+        if not isinstance(old, dict):
+            raise Refuse("unexpected section type for " + key)
+        missing = {}
+        for subkey, want in value.items():
+            if subkey not in old:
+                missing[subkey] = want
+            elif change_approval and (key, subkey) == ("tools", "approvalMode") and old[subkey] != want:
+                # Change only this scalar. The final parse verifies the result against the expected mapping.
+                if old[subkey] not in APPROVAL_MODES:
+                    raise Refuse("review existing tools.approvalMode")
+                pattern = (r"""(["']?approvalMode["']?[ \t]*:[ \t]*["']?)"""
+                           + re.escape(old[subkey]) + r"""(?=["',} \t\r\n]|$)""")
+                text, count = re.subn(pattern, lambda m: m[1] + want, text)
+                if count != 1:
+                    raise Refuse("ambiguous tools.approvalMode")
+                old[subkey] = want
+            elif key in ("tools", "mcp", "retry", "gc", "skills") and old[subkey] != want:
+                raise Refuse(f"conflicting policy for {key}.{subkey}")
+        if missing:
+            section = re.search("^" + re.escape(key) + r":[ \t]*(?:#.*)?\n(?=  \S)", text, re.M)
+            if not section:
+                raise Refuse("review the existing YAML block for " + key)
+            extra = "".join(f"  {k}: {json.dumps(v)}\n" for k, v in missing.items())
+            text = text[:section.end()] + extra + text[section.end():]
+            old.update(missing)
+    new = text.encode()
+    if mapping(new) != expected:
+        raise Refuse("YAML additions would change existing settings")
+    return new
+
+
+def plan(overlay=None, extra_files=None, *, approval_mode=None):
+    installed = version()
+    if any(os.environ.get(key) for key in ("PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR")):
+        raise Refuse("custom OMP roots need separate review")
+    for key, default in (("XDG_STATE_HOME", ".local/state"), ("XDG_DATA_HOME", ".local/share"),
+                         ("XDG_CACHE_HOME", ".cache")):
+        if (Path(os.environ.get(key) or HOME / default) / "omp").exists():
+            raise Refuse("OMP uses an existing XDG root, verify profile paths first")
+    if installed.split(".")[0] != "19":
+        raise Refuse("unsupported OMP version " + installed)
+    changes, managed = {}, {}
+    receipt = current(RECEIPT)
+    prior = json.loads(receipt[0]) if receipt else {}
+    if prior.get("private") and overlay is None:
+        raise Refuse("rerun through the private OMP installer to preserve private instructions")
+
+    def add(path, data, mode=0o600, merged=False):
+        before = current(path)
+        if not merged:
+            if before and before[0] != data and prior.get("files", {}).get(label(path)) != digest(before[0]):
+                raise Refuse("unmanaged changes in " + label(path))
+            managed[label(path)] = digest(data)
+        if before != (data, mode):
+            changes[path] = (before, (data, mode))
+
+    shared = (ROOT / ".codex/AGENTS.md").read_bytes().rstrip()
+    instructions = shared + b"\n\n" + (BASE / "instructions.md").read_bytes()
+    if overlay:
+        if overlay.is_symlink() or not overlay.is_file():
+            raise Refuse("expected a reviewed instruction file")
+        instructions += b"\n" + overlay.read_bytes()
+    add(HOME / ".local/bin/omp-audit", Path(__file__).read_bytes(), 0o700)
+    # The native tt writer and every running extension share the same helper.
+    helper = (ROOT / "bin/tt-omp-session").read_bytes()
+    if os.path.lexists(SHARED):
+        target = SHARED.resolve(strict=True)
+        if (SHARED.is_symlink() or not target.is_relative_to(HOME)
+                or not os.access(target, os.X_OK) or current(target)[0] != helper):
+            raise Refuse("install the matching tt helper under ~/bin first")
+        managed[label(SHARED)] = digest(helper)
+        add(BRIDGE, str(SHARED).encode(), 0)
+    else:
+        if BRIDGE.is_symlink():
+            raise Refuse("missing shared tt helper")
+        # An OMP-only install can still identify external terminals.
+        add(BRIDGE, helper, 0o700)
+        add(LIB / "agent-attn-set", (ROOT / "bin/agent-attn-set").read_bytes(), 0o700)
+    settings = json.loads((BASE / "defaults.json").read_bytes())
+    settings["skills"]["customDirectories"] = [str(SKILLS)]
+    default_mode = settings["tools"]["approvalMode"]
+    selected = prior.get("approvalMode", default_mode) if approval_mode is None else approval_mode
+    if selected not in APPROVAL_MODES:
+        raise Refuse("unsupported tools.approvalMode")
+    settings["tools"]["approvalMode"] = selected
+    policy = {key: settings[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
+    add(LIB / "policy.yml", json.dumps(policy, indent=2).encode() + b"\n")
+    completion = native(["completions", "zsh"])
+    if not completion.startswith(b"#compdef omp\n"):
+        raise Refuse("unexpected native completion output")
+    add(HOME / ".oh-my-zsh/custom/completions/_omp", completion)
+    bindings = AGENT / "keybindings.yml"
+    add(bindings, merge((current(bindings) or (b"",))[0], mapping((BASE / "keybindings.yml").read_bytes())),
+        merged=True)
+    # Native discovery expects a directory of skills. Point only to the
+    # reviewed names and keep their relative references within the originals.
+    for name in EXTRA_SKILLS:
+        shared = HOME / ".agents/skills" / name
+        source = HOME / ".codex/skills" / name
+        path = SKILLS / name
+        check_parent(path)
+        if path.is_symlink() or path.exists():
+            if not path.is_symlink() or os.readlink(path) != str(source):
+                raise Refuse("unmanaged skill " + name)
+        if (shared / "SKILL.md").is_file() or not (source / "SKILL.md").is_file():
+            continue
+        resolved = source.resolve()
+        if (not resolved.is_relative_to(HOME) or ".worktrees" in resolved.parts
+                or resolved.is_relative_to(HOME / ".codex/worktrees")
+                or resolved.is_relative_to(HOME / "GIT/_Worktrees")):
+            raise Refuse("nonportable skill " + name)
+        if not path.is_symlink():
+            changes[path] = (None, (str(source).encode(), 0))
+
+    agent = AGENT
+    for conflict in ("config.yaml", "settings.json", "keybindings.yaml", "keybindings.json"):
+        if current(agent / conflict):
+            raise Refuse("resolve competing configuration " + label(agent / conflict))
+    config = agent / "config.yml"
+    data = (current(config) or (b"",))[0]
+    add(config, merge(data, settings, change_approval=approval_mode is not None), merged=True)
+    add(agent / "AGENTS.md", instructions)
+    add(agent / "extensions/tt.ts", (BASE / "tt.ts").read_bytes())
+
+    for path, (data, mode) in (extra_files or {}).items():
+        add(path, data, mode)
+    record = {"files": managed, "private": bool(overlay)}
+    if selected != default_mode:
+        record["approvalMode"] = selected
+    receipt_data = json.dumps(record, sort_keys=True, indent=2).encode() + b"\n"
+    add(RECEIPT, receipt_data, merged=True)
+    return installed, changes
+
+
+def fingerprint(changes):
+    return digest(json.dumps([[label(path), *[(digest(v[0]), v[1]) if v else None for v in pair]]
+                              for path, pair in changes.items()], sort_keys=True).encode())
+
+
+def apply(changes):
+    done = []
+    try:
+        for path, (before, after) in changes.items():
+            put(path, before, after)
+            done.append((path, before, after))
+    except BaseException:
+        for path, before, after in reversed(done):
+            put(path, after, before)
+        raise
+
+
+def audit():
+    failures = []
+    def status(key, value, required=True):
+        print(key + "=" + value)
+        if required and value != "ready":
+            failures.append(key)
+
+    try:
+        installed = version()
+        print("omp.version=" + installed)
+        status("omp.binary", "ready" if installed.startswith("19.") else "unverified")
+    except (Refuse, OSError, subprocess.SubprocessError):
+        status("omp.binary", "missing")
+    receipt = current(RECEIPT)
+    record = json.loads(receipt[0]) if receipt else {}
+    registered = record.get("files", {})
+
+    def managed(path, mode=0o700):
+        found = current(path)
+        if not found:
+            return "missing"
+        return "ready" if found[1] == mode and registered.get(label(path)) == digest(found[0]) else "drift"
+
+    status("omp.launcher.omp-audit", managed(HOME / ".local/bin/omp-audit"))
+    status("omp.policy", managed(LIB / "policy.yml", 0o600))
+    for name in ("omp-api", "omp-usage", "omp-backup"):
+        key = "omp." + name[4:] + ".helper"
+        status(key, managed(HOME / ".local/bin" / name), "~/.local/bin/" + name in registered)
+    binding = current(AGENT / "keybindings.yml")
+    keys = mapping(binding[0]) if binding else {}
+    status("omp.keybindings", "ready" if keys.get("app.session.delete") == [] and
+           "F6" in keys.get("app.model.selectTemporary", []) and "F7" in keys.get("app.plan.toggle", [])
+           else "custom" if binding else "missing", False)
+    agent = AGENT
+    prefix = "omp.default."
+    saved = current(agent / "config.yml")
+    status(prefix + "settings", "ready" if saved and saved[1] == 0o600 else "missing" if not saved else "drift")
+    conf = mapping(saved[0]) if saved else {}
+    mode = record.get("approvalMode", "always-ask-cached")
+    policy = current(LIB / "policy.yml")
+    tools = conf.get("tools", {})
+    expected = json.loads(policy[0]).get("tools", {}) if policy else {}
+    ready = (mode in APPROVAL_MODES and tools.get("approvalMode") == expected.get("approvalMode") == mode
+             and tools.get("approval") == expected.get("approval")
+             and expected.get("approval", {}).get("mcp__codebase_memory_mcp_index_repository") == "deny")
+    status(prefix + "approval", "ready" if ready else "drift")
+    if ready:
+        print(prefix + "approvalMode=" + mode)
+    retention = ("archive", "blobs", "stale", "compress", "strip", "autoCompress")
+    status(prefix + "history", "ready" if all(conf.get("gc", {}).get(k) is False for k in retention) else "drift")
+    fallback = ("modelFallback", "rateLimitWalksChain", "usageAwareFallback")
+    status(prefix + "fallback", "ready" if all(conf.get("retry", {}).get(k) is False for k in fallback) else "drift")
+    status(prefix + "provider", "ready" if conf.get("modelRoles", {}).get("default", "").startswith("google-ai-ultra/") else "unverified", False)
+    status(prefix + "login", "unverified" if (agent / "agent.db").is_file() else "missing", False)
+    for name in ("AGENTS.md", "extensions/tt.ts"):
+        status(prefix + name, managed(agent / name, 0o600))
+    for name in EXTRA_SKILLS:
+        present = (HOME / ".agents/skills" / name / "SKILL.md").is_file() or any(
+            Path(p) == SKILLS and (SKILLS / name / "SKILL.md").is_file()
+            for p in conf.get("skills", {}).get("customDirectories", []))
+        status(prefix + "skill." + name, "ready" if present else "missing", False)
+    locked = (conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"]
+              and conf.get("mcp", {}).get("enableProjectConfig") is False)
+    status(prefix + "mcp", "disabled" if locked else "unverified", False)
+    if not locked:
+        failures.append(prefix + "mcp")
+    for name in ("tokenjuice", "@plannotator/pi-extension", "@mcuste/pi-diagram"):
+        status(prefix + name, "present" if (agent.parent / "plugins/node_modules" / name / "package.json").is_file() else "missing", False)
+    bridge = managed(BRIDGE, 0 if BRIDGE.is_symlink() else 0o700)
+    if bridge == "ready" and not os.access(BRIDGE, os.X_OK):
+        bridge = "missing"
+    if bridge == "ready" and BRIDGE.is_symlink():
+        target = SHARED.resolve(strict=True)
+        if (SHARED.is_symlink() or not target.is_relative_to(HOME)
+                or digest(current(target)[0]) != registered.get(label(SHARED))):
+            bridge = "drift"
+    status("omp.tt.hook", bridge)
+    tt = shutil.which("tt")
+    writer = Path(tt).resolve().with_name("tt-codex-snapshot-writer") if tt else None
+    sibling = writer.with_name("tt-omp-session") if writer else None
+    integrated = (writer and os.access(writer, os.X_OK) and b"def omp_sample(" in writer.read_bytes()
+                  and sibling.is_file() and bridge == "ready" and sibling.samefile(BRIDGE))
+    status("omp.tt", "ready" if integrated else "unverified", False)
+    def config(path):
+        saved = current(HOME / path)
+        return json.loads(saved[0]) if saved else {}
+    tokens = config(".config/tokscale/settings.json")
+    status("omp.tokscale.filter", "ready" if "omp" in tokens.get("autosubmit", {}).get("clients", []) else "disabled", False)
+    bar = config(".codexbar/config.json")
+    status("omp.codexbar.pi", "ready" if any(item.get("id") == "pi" and item.get("enabled") is True
+           for item in bar.get("providers", [])) else "disabled", False)
+    status("omp.backup", "unverified", False)
+    return int(bool(failures))
+
+
+def main():
+    if Path(__file__).name == "omp-audit":
+        if len(sys.argv) != 1:
+            raise Refuse("usage: omp-audit")
+        return audit()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("plan", "apply", "audit", "binary"), nargs="?", default="plan")
+    parser.add_argument("--overlay", type=Path)
+    parser.add_argument("--expect")
+    parser.add_argument("--file", type=Path)
+    args = parser.parse_args()
+    if args.action == "binary":
+        if not args.file:
+            parser.error("binary requires --file")
+        adopt_binary(args.file)
+        return 0
+    if args.action == "audit":
+        return audit()
+    installed, changes = plan(args.overlay)
+    print("omp.version=" + installed)
+    for path, (before, _) in changes.items():
+        print(("update " if before else "create ") + label(path))
+    print("changes=" + str(len(changes)))
+    print("plan=" + fingerprint(changes))
+    if args.action == "apply":
+        if args.expect and args.expect != fingerprint(changes):
+            raise Refuse("plan changed")
+        apply(changes)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refuse as error:
+        sys.exit("omp-setup: " + str(error))
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        sys.exit("omp-setup: invalid configuration or missing prerequisite")

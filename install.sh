@@ -628,8 +628,15 @@ setup_codex_dotfiles() {
 
     mkdir -p "$codex_home"
 
-    if [[ -f "$codex_agents_src" ]]; then
-        link_dotfile "$codex_agents_src" "$codex_home/AGENTS.md"
+    if vstack_sync_bin >/dev/null 2>&1; then
+        info "Deferring Codex AGENTS.md and overlays to vstack-sync"
+    else
+        if [[ -d "$df_dir/.codex/overlays" ]]; then
+            link_dotfile "$df_dir/.codex/overlays" "$codex_home/overlays"
+        fi
+
+        if [[ -f "$codex_agents_src" ]]; then
+            link_dotfile "$codex_agents_src" "$codex_home/AGENTS.md"
         # Codex selects the override first. Managed copies append private rules
         # to the public file, so compare only the baseline and leave edits alone.
         override="$codex_home/AGENTS.override.md"
@@ -639,8 +646,9 @@ setup_codex_dotfiles() {
                 warn "AGENTS.override.md takes precedence and differs from the linked rules. Refresh its managed copy or review your custom instructions."
             fi
         fi
-    else
-        warn "Codex AGENTS file missing in dotfiles: $codex_agents_src"
+        else
+            warn "Codex AGENTS file missing in dotfiles: $codex_agents_src"
+        fi
     fi
 
     if [[ -f "$codex_config_src" ]]; then
@@ -730,10 +738,19 @@ setup_claude_dotfiles() {
     fi
     success "$claude_settings_output"
 
-    if [[ ! -e "$claude_dir/CLAUDE.md" && ! -L "$claude_dir/CLAUDE.md" ]]; then
-        link_dotfile "$df_dir/.codex/AGENTS.md" "$claude_dir/CLAUDE.md"
+    if vstack_sync_bin >/dev/null 2>&1; then
+        info "Deferring Claude CLAUDE.md and overlay rules to vstack-sync"
     else
-        info "Preserving existing Claude Code instructions: $claude_dir/CLAUDE.md"
+        if [[ ! -e "$claude_dir/CLAUDE.md" && ! -L "$claude_dir/CLAUDE.md" ]]; then
+            link_dotfile "$df_dir/.codex/AGENTS.md" "$claude_dir/CLAUDE.md"
+        else
+            info "Preserving existing Claude Code instructions: $claude_dir/CLAUDE.md"
+        fi
+
+        if [[ -f "$df_dir/.codex/overlays/claude.md" ]]; then
+            mkdir -p "$claude_dir/rules"
+            link_dotfile "$df_dir/.codex/overlays/claude.md" "$claude_dir/rules/claude-overlay.md"
+        fi
     fi
 
     if [[ "$(uname)" == "Darwin" ]] && command -v jq >/dev/null 2>&1; then
@@ -1062,6 +1079,35 @@ setup_openclaw_symlinks() {
     fi
 }
 
+vstack_sync_bin() {
+    local candidate sync_bin
+    for candidate in "${VSTACK_DIR:-}" "$HOME/GIT/_Perso/vstack" "$HOME/GIT/_Perso/dotskills"; do
+        [[ -n "$candidate" ]] || continue
+        sync_bin="$candidate/bin/vstack-sync"
+        if [[ -f "$sync_bin" && -x "$sync_bin" ]]; then
+            printf '%s\n' "$sync_bin"
+            return 0
+        fi
+    done
+    return 1
+}
+
+setup_vstack_delegation() {
+    local sync_bin
+    local -a sync_args
+    if ! sync_bin="$(vstack_sync_bin)"; then
+        info "vstack/dotskills not found; skipping AI harness sync (set VSTACK_DIR or clone to ~/GIT/_Perso/vstack)"
+        return 0
+    fi
+    sync_args=()
+    if [[ -n "${VSTACK_OVERLAY_DIR:-}" && -d "$VSTACK_OVERLAY_DIR" ]]; then
+        sync_args+=(--overlay "$VSTACK_OVERLAY_DIR")
+    fi
+    info "Running vstack AI harness sync via $sync_bin"
+    "$sync_bin" "${sync_args[@]}" || return $?
+    success "vstack AI harness sync complete"
+}
+
 setup_mac_laptop_power() {
     if [[ "$(uname)" != "Darwin" ]]; then
         return
@@ -1074,6 +1120,11 @@ setup_mac_laptop_power() {
 }
 
 main() {
+    if [[ "${1:-}" == "--omp" ]]; then
+        shift
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/bin/omp-setup" "$@"
+        return
+    fi
     echo ""
     info "Platform: $(platform_name)"
     if [[ "$(platform_name)" == wsl ]]; then
@@ -1113,6 +1164,7 @@ main() {
     ensure_ssh_signing_trust_file
     setup_codex_dotfiles
     setup_claude_dotfiles
+    setup_vstack_delegation
     setup_terminal_glyph_font
     setup_ghostty_config
     setup_iterm_preferences

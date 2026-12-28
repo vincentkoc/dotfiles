@@ -6,7 +6,7 @@ case "$state" in
   waiting) style='fg=default,bg=#241d12'; active='fg=default,bg=#2f2517' ;;
   permission|approve) state=approve; style='fg=default,bg=#2b1720'; active='fg=default,bg=#361b27' ;;
   reset|active|idle|clear) state=reset; style=; active= ;;
-  *) printf 'usage: agent-attn-set [waiting|permission|reset] [codex|claude]\n' >&2; exit 2 ;;
+  *) printf 'usage: agent-attn-set [waiting|permission|reset] [codex|claude|omp]\n' >&2; exit 2 ;;
 esac
 
 # Hooks without their own pane must not discover or modify a default server.

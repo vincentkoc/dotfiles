@@ -460,6 +460,7 @@ bind -T root MouseDown3StatusRight display-menu -T "CX SAVE" -x M -y W \
     "Show snapshot" v "display-popup -w 95% -h 80% -E '\$HOME/bin/tt popup snapshot'" \
     "Restore preview" p "display-popup -w 95% -h 80% -E '\$HOME/bin/tt popup restore-preview'" \
     "Snapshot history" h "display-popup -w 95% -h 80% -E '\$HOME/bin/tt popup snapshot-history'" \
+    "Outside agents (manual)" a "display-popup -w 95% -h 80% -E '\$HOME/bin/tt popup outside'" \
     "Status" t "display-popup -w 95% -h 80% -E '\$HOME/bin/tt popup status'" \
     "Doctor" d "display-popup -w 95% -h 80% -E '\$HOME/bin/tt popup doctor'" \
     "" "" "" \

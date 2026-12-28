@@ -670,7 +670,7 @@ class SubmoduleInventory:
             if self.count > DISCARDED_ENTRY_LIMIT:
                 raise Retain("disposal-entry-limit")
             parts = Path(rel).parts
-            if any(part in (".codex", ".claude") for part in parts) or (
+            if any(part in (".codex", ".claude", ".omp", ".pi") for part in parts) or (
                     ".git" in parts and rel != relative + "/.git"):
                 raise Retain("disposal-protected-history-or-nested-repository")
             path = base / rel

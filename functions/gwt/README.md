@@ -31,6 +31,69 @@ Refreshes disable automatic maintenance, tags, pruning, and shared `FETCH_HEAD`
 writes. A failed refresh stops creation. Pass a verified local commit explicitly
 when working offline. Cached refs do not prove freshness.
 
+### Inspect local Git evidence
+
+Guard ad-hoc object and revision inspection, including `show`, `log`, `cat-file`
+and ancestry checks, even when low-data is off. Verify Git 2.45+ and guard support
+before inspecting. Stop if the guard is unsupported or evidence is missing.
+Scope the guard to each inspection command.
+
+```sh
+git --no-lazy-fetch --version &&
+  GIT_NO_LAZY_FETCH=1 git show --no-patch HEAD &&
+  git --no-lazy-fetch log -5 --oneline HEAD &&
+  git --no-lazy-fetch cat-file -e 'HEAD^{commit}' &&
+  git --no-lazy-fetch merge-base --is-ancestor HEAD refs/remotes/origin/main
+```
+
+If a needed commit is absent, use only the authorized owner's bounded
+negotiating ref fetch. After checking `low-data status`, replace this example's
+remote and branch with the authorized ref containing that commit. Preserve the
+configured clone filter.
+
+```sh
+git --no-lazy-fetch -c fetch.negotiationAlgorithm=consecutive \
+  -c maintenance.auto=false -c gc.auto=0 \
+  -c fetch.prune=false -c fetch.pruneTags=false \
+  fetch --no-tags --no-prune --no-prune-tags --no-write-fetch-head \
+  --no-auto-maintenance --no-recurse-submodules --refmap= \
+  origin refs/heads/topic:refs/remotes/origin/topic
+```
+
+Recheck under the guard afterwards. Do not retry through an unguarded raw commit
+lookup, use `--refetch` for commits or automatically unshallow. Needed blobs may
+be acquired separately through the owner.
+
+[Git 2.45 introduced the flag](https://github.com/git/git/blob/v2.45.0/Documentation/RelNotes/2.45.0.txt#L109-L111).
+[Upstream tests cover both guards](https://github.com/git/git/blob/v2.45.0/t/t0410-partial-clone.sh#L609-L621).
+The [Git 2.54 lazy-fetch path](https://github.com/git/git/blob/v2.54.0/promisor-remote.c#L30-L45)
+uses no-op negotiation. The MIDX audit covers sampled selection. Zero unmarked
+selections do not rule out another history transfer or duplicate objects.
+
+### Investigate a growing Git store
+
+If repeated fetches fill a disk, run `gwt pack-audit` in the affected checkout
+before fetching again. A linked checkout writes to its owner's shared
+`.git/objects/pack` directory, even if the working files live on another disk.
+The audit follows that directory. `gwt owner` may prefer a different clone for
+new work.
+
+Upgrade AgentRinse first. Check for `--promisor-index` in
+`agentrinse git-inventory --help` before rolling out this command.
+It reports temporary pack counts and compares one marked pack's object index
+with the multi-pack index. `--json` gives structured output. Both forms redact
+paths and identifiers. To compare the same known pack again, pass
+`--pack pack-<hash>.pack` using the original local basename. If needed, get
+that basename privately from `sample.id` in the owner's unredacted
+`agentrinse git-inventory --repo "$PWD" --promisor-index auto --json` result.
+
+If the index selects unmarked copies of objects also in the marked sample,
+investigate fetch-time repacking. A fresh index timestamp or a successful
+index write alone cannot confirm a repair. An unavailable sample leaves the
+question open. The audit does no fetch, repack, repair or deletion. Preserve
+pack files, indexes and sidecars. Review any repair separately and verify
+selection against the same sample afterwards.
+
 ## Account-specific worktree roots
 
 `gwt root` prints the parent for new shell-GWT worktrees. Use
