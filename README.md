@@ -18,7 +18,8 @@ Portable AI harness configs now live in `dotskills`/`vstack`, while this
 repository focuses on OS, shell, tmux, Git, Mackup, and Natilius setup. When
 `bin/vstack-sync` is executable under `$VSTACK_DIR`, `~/GIT/_Perso/vstack`,
 or `~/GIT/_Perso/dotskills`, `install.sh` delegates to it via
-`setup_vstack_delegation`.
+`setup_vstack_delegation`. Scoped credential and ephemeral SSH brokering is
+handled by [`vincentkoc/keymaker`](https://github.com/vincentkoc/keymaker).
 
 Codex and Claude Code share the global instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
 Model overlays live in [`.codex/overlays/`](.codex/overlays/README.md)

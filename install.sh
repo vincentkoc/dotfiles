@@ -1106,6 +1106,9 @@ setup_vstack_delegation() {
     info "Running vstack AI harness sync via $sync_bin"
     "$sync_bin" "${sync_args[@]}" || return $?
     success "vstack AI harness sync complete"
+    if command -v keymaker >/dev/null 2>&1; then
+        info "keymaker available ($(keymaker --version 2>/dev/null || echo installed))"
+    fi
 }
 
 setup_mac_laptop_power() {
