@@ -396,6 +396,44 @@ set -g pane-border-status off
 
 # Cockpit windows use the same grid and titles as their initial windows.
 bind c run-shell -b "TT_OPERATOR_TMUX_SCOPE=new-window:#{q:socket_path}:'#{session_id}':#{window_id} \"\$HOME/bin/tt\" new-window --socket #{q:socket_path} --target #{pane_id}" #!important
+bind -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},window}' {
+    set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
+    switch-client -t =
+    switch-client -T tt-tab-drag
+} { switch-client -t = }
+bind -T root SecondClick1Status if-shell -F '#{==:#{mouse_status_range},window}' {
+    set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
+    switch-client -t =
+    switch-client -T tt-tab-drag
+} { switch-client -t = }
+bind -T root DoubleClick1Status if-shell -F '#{==:#{mouse_status_range},window}' {
+    set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
+    switch-client -t =
+    switch-client -T tt-tab-drag
+} { switch-client -t = }
+bind -T root TripleClick1Status if-shell -F '#{==:#{mouse_status_range},window}' {
+    set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
+    switch-client -t =
+    switch-client -T tt-tab-drag
+} { switch-client -t = }
+bind -T tt-tab-drag MouseDrag1Status switch-client -T tt-tab-drag
+bind -T tt-tab-drag MouseDrag1StatusDefault switch-client -T tt-tab-drag
+bind -T tt-tab-drag MouseDrag1StatusLeft switch-client -T tt-tab-drag
+bind -T tt-tab-drag MouseDrag1StatusRight switch-client -T tt-tab-drag
+bind -T tt-tab-drag MouseDrag1Pane switch-client -T tt-tab-drag
+bind -T tt-tab-drag MouseDrag1Border switch-client -T tt-tab-drag
+bind -T tt-tab-drag MouseDragEnd1Status if-shell -F '#{&&:#{==:#{mouse_status_range},window},#{m/r:^#{client_pid} [0-9]+[.]@[0-9]+$,#{@tt_tab_drag}}}' {
+    if-shell -F '#{!:#{m/r: #{s/^.*[.]//:@tt_tab_drag} .* #{s/^.*[.]//:@tt_tab_drag} | #{window_id} .* #{window_id} ,#{W: #{window_id} }}}' {
+        if-shell -F '#{m:* #{s/^[0-9]+ //:@tt_tab_drag} *,#{W: #{window_index}.#{window_id} }}' {
+            run-shell -C "swap-window -d -s '#{session_id}:#{s/[.].*$//:#{s/^[0-9]+ //:@tt_tab_drag}}' -t '#{session_id}:#{window_index}'; select-window -t '#{session_id}:#{s/^.*[.]//:@tt_tab_drag}'"
+        }
+    }
+    set-option -qu @tt_tab_drag
+}
+bind -T tt-tab-drag MouseUp1Status if-shell -F '#{m/r:^#{client_pid} [0-9]+[.]@[0-9]+$,#{@tt_tab_drag}}' { set-option -qu @tt_tab_drag }
+bind -T root MouseDown1StatusLeft choose-tree -w
+bind -T root SecondClick1StatusLeft choose-tree -w
+bind -T root TripleClick1StatusLeft choose-tree -w
 bind -T root MouseDown3Status display-menu -T "#[align=centre]#{window_index}:#{window_name}" -t = -x W -y W \
     "#{?#{>:#{session_windows},1},,-}Swap Left" l { swap-window -t :-1 } \
     "#{?#{>:#{session_windows},1},,-}Swap Right" r { swap-window -t :+1 } \

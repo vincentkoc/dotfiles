@@ -434,6 +434,11 @@ report the locked values, including `ssh:expose_auth_info=no` and
 
 ## Tmux Menus
 
+Click a window tab to select it or drag it onto another tab to swap their
+positions. Click the session label at the left of the status bar to open the
+window picker. Right-click a tab for rename and window actions. Drag swapping
+skips windows with multiple links in the same session.
+
 Pane and window mouse menus ask for confirmation before kill or respawn.
 Confirmation keeps the original pane/window ID; changing focus cannot redirect
 it, and a removed target is never replaced by the current pane or window.

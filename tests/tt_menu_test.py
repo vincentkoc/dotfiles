@@ -97,6 +97,79 @@ class MenuTests(unittest.TestCase):
     def panes(self):
         return self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").splitlines()
 
+    def test_window_tab_drag_and_picker(self):
+        self.tmux("rename-window", "-t", self.pane, "OPS")
+        self.tmux("rename-window", "-t", self.other, "L01")
+        self.tmux("new-window", "-d", "-t", "fixture:", "-n", "L02", "sleep 120")
+        for option, value in (
+            ("mouse", "on"), ("status-position", "top"), ("status-left", " win "),
+            ("status-right", ""), ("window-status-format", " [#W] "),
+            ("window-status-current-format", " [#W] "), ("window-status-separator", ""),
+        ):
+            self.tmux("set-option", "-g", option, value)
+        subprocess.run(
+            [str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+            env=self.env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        self.tmux("refresh-client", "-t", self.client)
+        self.output("[L02]")
+
+        def mouse(button, x, y=1, release=False):
+            os.write(self.master, f"\x1b[<{button};{x};{y}{'m' if release else 'M'}".encode())
+            time.sleep(0.05)
+
+        def order():
+            return self.tmux("list-windows", "-t", "fixture", "-F", "#{window_name}").splitlines()
+
+        def active_name():
+            return self.tmux("display-message", "-p", "-t", "fixture:", "#{window_name}").strip()
+
+        before = self.panes()
+        mouse(0, 15)
+        mouse(0, 15, release=True)
+        self.wait(lambda: active_name() == "L01")
+        self.assertEqual(order(), ["OPS", "L01", "L02"])
+
+        mouse(0, 8)
+        drag_client = "#{client_key_table}:#{@tt_tab_drag}"
+        source = self.tmux("display-message", "-p", "-t", self.pane, "#{window_id}").strip()
+        self.wait(lambda: self.tmux("display-message", "-p", "-c", self.client, drag_client)
+                  .strip().endswith(f" 0.{source}"))
+        self.tmux("select-window", "-t", self.other)
+        mouse(32, 15)
+        mouse(32, 22)
+        mouse(0, 22, release=True)
+        self.wait(lambda: order() == ["L02", "L01", "OPS"] and active_name() == "OPS")
+        self.assertCountEqual(self.panes(), before)
+
+        time.sleep(0.35)
+        mouse(0, 8)
+        mouse(32, 15)
+        mouse(32, 15, y=4)
+        mouse(0, 15, y=4, release=True)
+        self.wait(lambda: active_name() == "L02")
+        self.assertEqual(order(), ["L02", "L01", "OPS"])
+        self.assertEqual(self.tmux("display-message", "-p", "#{pane_in_mode}").strip(), "0")
+
+        mouse(0, 2)
+        mouse(0, 2, release=True)
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_mode}").strip() == "tree-mode")
+        os.write(self.master, b"q")
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_in_mode}").strip() == "0")
+
+        self.tmux("link-window", "-s", "fixture:2", "-t", "fixture:10")
+        self.tmux("refresh-client", "-t", self.client)
+        self.wait(lambda: order() == ["L02", "L01", "OPS", "OPS"])
+        time.sleep(0.35)
+        mouse(0, 29)
+        self.wait(lambda: self.tmux("display-message", "-p", "-t", "fixture:", "#{window_index}")
+                  .strip() == "10")
+        mouse(32, 22)
+        mouse(32, 8)
+        mouse(0, 8, release=True)
+        self.wait(lambda: self.tmux("list-clients", "-F", "#{client_key_table}").strip() == "root")
+        self.assertEqual(order(), ["L02", "L01", "OPS", "OPS"])
+
     def menu(self, target, key):
         self.drain()
         child = subprocess.Popen(
