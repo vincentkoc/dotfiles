@@ -812,13 +812,137 @@ class StorageTest(unittest.TestCase):
         target = self.home / ".codex/worktrees/example-project/disabled-hooks"
         self.assertEqual(self.git(target, "status", "--porcelain"), "")
 
+    @unittest.skipUnless(sys.platform == "darwin", "APFS native sharing")
+    def test_checkout_prefers_nearer_sibling_and_verifies_its_dirty_bytes(self):
+        sibling = self.root / "near sibling"
+        self.git(self.repo, "worktree", "add", "--lock", "--detach", str(sibling))
+        for name in ("new", "dirty", "staged", "later"):
+            (sibling / name).write_text(name + "\n")
+        self.git(sibling, "add", ".")
+        self.git(sibling, "commit", "-qm", "requested")
+        requested = self.git(sibling, "rev-parse", "HEAD")
+        (sibling / "later").write_text("different revision\n")
+        self.git(sibling, "commit", "-qam", "newer")
+        (sibling / "dirty").write_text("private work\n")
+        (sibling / "staged").write_text("staged work\n")
+        self.git(sibling, "add", "staged")
+        before = self.git(sibling, "status", "--porcelain")
+        self.env["DOTFILES_GWT_COW"] = "all"
+        result = self.gwt("new", "nearby", requested, "--full")
+        report = next(json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"checkout_sharing"'))
+        self.assertEqual(report["cloned_files"], 3)  # file, executable and new
+        self.assertEqual(report["donor_selection"], "registered-worktree-on-target-filesystem")
+        target = self.home / ".codex/worktrees/example-project/nearby"
+        for name in ("new", "dirty", "staged", "later"):
+            self.assertEqual((target / name).read_text(), name + "\n")
+        self.assertEqual(self.git(target, "status", "--porcelain"), "")
+        (target / "new").write_text("independent\n")
+        self.assertEqual((sibling / "new").read_text(), "new\n")
+        self.assertEqual(self.git(sibling, "status", "--porcelain"), before)
+        self.assertIn("locked", self.git(self.repo, "worktree", "list", "--porcelain"))
+
+    def donor_entries(self, target):
+        return [(mode, oid, name) for line in self.git(target, "ls-tree", "-r", "HEAD").encode().splitlines()
+                for header, name in [line.split(b"\t", 1)] for mode, _, oid in [header.split()]
+                if mode in (b"100644", b"100755")]
+
+    def test_checkout_scores_selected_paths_and_skips_sparse_or_protected_donors(self):
+        sibling = self.root / "full"
+        sparse = self.root / "sparse"
+        target = self.root / "new"
+        self.git(self.repo, "worktree", "add", "--detach", str(sibling))
+        (sibling / "extra").write_text("extra\n")
+        self.git(sibling, "add", ".")
+        self.git(sibling, "commit", "-qm", "extra file")
+        requested = self.git(sibling, "rev-parse", "HEAD")
+        self.git(self.repo, "worktree", "add", "--detach", str(sparse), requested)
+        self.git(sparse, "sparse-checkout", "set", "--no-cone", "/file")
+        self.git(self.repo, "worktree", "add", "--no-checkout", "--detach", str(target), requested)
+        self.assertFalse((sparse / "extra").exists())
+        entries = self.donor_entries(target)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            ns = runpy.run_path(str(HELPER))
+            choose = ns["same_filesystem_donor"]
+
+            def donor(selected):
+                return choose(self.repo, target, self.repo / ".git", selected, [])[0]
+
+            # Selection, not HEAD equality, decides. Full coverage keeps the source.
+            score = mock.Mock(wraps=ns["checkout_matches"])
+            with mock.patch.dict(choose.__globals__, checkout_matches=score):
+                self.assertEqual(donor([entry for entry in entries if entry[2] == b"file"]), self.repo)
+                self.assertEqual(score.call_count, 1)
+            self.assertEqual(donor(entries), sibling)
+            self.configure(protected=[str(sibling)])
+            self.assertEqual(donor(entries), self.repo)
+
+    def test_checkout_shortlist_is_bounded_and_keeps_source_on_ties(self):
+        target = self.root / "new"
+        self.git(self.repo, "worktree", "add", "--no-checkout", "--detach", str(target))
+        entries = self.donor_entries(target)
+        (self.repo / "file").write_text("staged change\n")
+        self.git(self.repo, "add", "file")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            ns = runpy.run_path(str(HELPER))
+            candidates = [self.root / f"linked-{n}" for n in range(ns["DONOR_LIMIT"] + 1)]
+            for path in reversed(candidates):
+                self.git(self.repo, "worktree", "add", "--detach", str(path))
+                self.git(path, "update-index", "--skip-worktree", "file")
+                (path / "file").unlink()
+                os.utime(path, (1000000000, 1000000000))
+            choose = ns["same_filesystem_donor"]
+            score = mock.Mock(wraps=ns["checkout_matches"])
+            with mock.patch.dict(choose.__globals__, checkout_matches=score):
+                self.assertEqual(choose(self.repo, target, self.repo / ".git", entries, [])[0], self.repo)
+            self.assertEqual([c.args[0] for c in score.call_args_list], [self.repo, *candidates[:-1]])
+
+    def test_checkout_index_rejects_partial_results_and_unmerged_entries(self):
+        import time
+        ns = runpy.run_path(str(HELPER))
+        metadata = ns["donor_metadata"]
+        self.assertEqual(metadata(self.repo, 0, "ls-files"), b"")
+        with mock.patch.dict(metadata.__globals__, DONOR_OUTPUT_LIMIT=2):
+            self.assertEqual(metadata(self.repo, time.monotonic() + 3, "ls-files"), b"")
+        oid = b"1" * 40
+        name = b"a\tb\nc"
+        rows = [tag + b" " + oid + b" " + stage + b"\t" + name + b"\0" for tag, stage in
+                [(b"H 100644", b"0"), (b"H 100644", b"2"), (b"S 100644", b"0"),
+                 (b"H 100755", b"0"), (b"H 120000", b"0"), (b"M 100644", b"3")]]
+        count = ns["checkout_matches"]
+        with mock.patch.dict(count.__globals__, donor_metadata=lambda *args: b"".join(rows)):
+            self.assertEqual(count(self.repo, 0, {name: (b"100644", oid)}, []), 1)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "native checkout")
+    def test_checkout_falls_back_when_donor_root_changes_after_selection(self):
+        sibling = self.root / "sibling"
+        self.git(self.repo, "worktree", "add", "--detach", str(sibling))
+        for kind in ("gone", "directory", "link"):
+            with self.subTest(kind=kind):
+                target = self.root / kind
+                self.git(self.repo, "worktree", "add", "--no-checkout", "--detach", str(target))
+                with mock.patch.dict(os.environ, {**self.env, "GWT_NEW_WORKTREE": str(target)}, clear=True):
+                    checkout = runpy.run_path(str(HELPER))["checkout_files"]
+                    path = self.root / ("replaced-" + kind)
+                    if kind == "directory":
+                        path.mkdir()
+                    elif kind == "link":
+                        path.symlink_to(sibling, target_is_directory=True)
+                    with mock.patch.dict(checkout.__globals__, same_filesystem_donor=lambda *args: (path, sibling.stat())):
+                        with mock.patch("builtins.print") as output:
+                            checkout(SimpleNamespace(source=self.repo, target=target, scope="all"))
+                    report = json.loads(output.call_args.args[0])
+                    self.assertEqual(report["fallback"], "donor-replaced" if kind == "directory" else "donor-unavailable")
+                    self.assertEqual([entry.name for entry in target.iterdir()], [".git"])
+                self.git(target, "checkout", "-f")
+                self.assertEqual((target / "file").read_text(), "current\n")
+
     def test_cross_volume_source_uses_registered_same_volume_donor(self):
         candidate = self.root / "same-volume-donor"
         target = self.root / "new-target"
         self.git(self.repo, "worktree", "add", "--detach", str(candidate), "HEAD")
         self.git(self.repo, "worktree", "add", "--no-checkout", "--detach", str(target), "HEAD")
         namespace = runpy.run_path(str(HELPER))
-        original_stat = Path.stat
+        original_stat = Path.lstat
 
         def different_source_device(path, *args, **kwargs):
             info = original_stat(path, *args, **kwargs)
@@ -828,8 +952,10 @@ class StorageTest(unittest.TestCase):
                 return os.stat_result(fields)
             return info
 
-        with mock.patch.object(Path, "stat", different_source_device):
-            self.assertEqual(namespace["same_filesystem_donor"](self.repo, target), candidate)
+        entries = self.donor_entries(target)
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(Path, "lstat", different_source_device):
+            donor = namespace["same_filesystem_donor"](self.repo, target, self.repo / ".git", entries, [])
+            self.assertEqual(donor[0], candidate)
 
     @unittest.skipUnless(sys.platform == "darwin", "APFS managed permissions")
     def test_all_tracked_sharing_keeps_managed_full_checkout_private_modes(self):
