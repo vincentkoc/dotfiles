@@ -1766,7 +1766,6 @@ gwt() {
 
             worktree_parent="$root/$repo_slug"
             worktree_path="$worktree_parent/$branch_slug"
-            mkdir -p "$worktree_parent" || return 1
 
             if [[ -e "$worktree_path" || -L "$worktree_path" ]]; then
                 local existing_path existing_branch
@@ -1812,7 +1811,7 @@ gwt() {
                 [[ -n "$cow_source" ]] && routed_args+=(--cow-from "$cow_source")
                 [[ "$finish_managed" == true ]] && routed_args+=(--finish-managed)
                 [[ -n "$dependency_source" ]] && routed_args+=(--dependency-source "$dependency_source")
-                (builtin cd -- "$selected_owner" && gwt "${routed_args[@]}") || return 1
+                (builtin cd -- "$selected_owner" && gwt "${routed_args[@]}") || return
                 repo_slug=$(_gwt_repo_slug "$selected_owner") || return 1
                 worktree_path="$root/$repo_slug/$branch_slug"
                 cd "$worktree_path" || return 1
@@ -1826,6 +1825,9 @@ gwt() {
                 echo "gwt: repair the clone first or use a full non-promisor worktree source" >&2
                 return 1
             fi
+
+            _gwt_storage admit --repo "$selected_owner" --target "$worktree_path" || return
+            mkdir -p "$worktree_parent" || return 1
 
             if [[ "$profile" != "full" ]]; then
                 if [[ -n "$profile" ]]; then
@@ -1887,6 +1889,8 @@ gwt() {
                 expected_head=$(_gwt_git_probe rev-parse --verify "$resolved_start_point^{commit}") || return 1
                 add_args+=(-b "$branch" "$worktree_path" "$resolved_start_point")
             fi
+            # Ref refresh can consume capacity after the first admission.
+            _gwt_storage admit --repo "$selected_owner" --target "$worktree_path" || return
             (
                 if [[ "$finish_managed" == true ]]; then umask 077; fi
                 git worktree add "${add_args[@]}"
