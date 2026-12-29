@@ -347,11 +347,26 @@ swap, the migration decodes the stored blob through that same reader and
 compares it with the original text. Each row is a compare-and-swap, so a row
 that changed meanwhile is left alone and counted as `changed_elsewhere`.
 
-Covered columns: `retirement.inventory` and `retirement.intent`, and the
-`unstarted_removal_recoveries` and `removal_reconciliations` fact columns.
-`removal_abort_history` is append-only, enforced by a no-update trigger, so it
-stays plaintext. New writes are plaintext. Run the migration again to store
-them.
+GWT can encode `retirement.inventory`, `retirement.intent`, the intent, result
+and fact in `unstarted_removal_recoveries`, and `removal_reconciliations.fact`.
+Terminal results and immutable history keep their existing formats.
+
+**Future writes are plaintext by default.** A migration leaves this choice
+alone. After upgrading every client of a ledger, the operator can opt that
+ledger into compression for new snapshots of at least 64 KiB.
+
+```sh
+gwt finish-compact --snapshots --write-mode on            # preview the choice
+gwt finish-compact --snapshots --write-mode on --apply    # enable for future writes
+gwt finish-compact --snapshots --write-mode off --apply   # keep existing snapshots
+```
+
+Check `write_mode` with `gwt finish-compact --snapshots`. The setting survives
+restarts. It changes no existing records and starts no background job.
+`--min-bytes` applies only to a migration. GWT verifies each encoded value
+and stores it in the same transaction as its reference. A successful manual
+closeout discards its newly created temporary intent blob. Incomplete
+operations retain their exact evidence.
 
 The migration never waits for the lifecycle lock. It holds the lock for slices
 of about 2 seconds and releases it between slices. If another owner holds the
@@ -363,8 +378,10 @@ when a pass completes. `--vacuum` works as above.
 codec raises `ValueError` when it parses a reference. Its CLI reports that as
 `state-or-proof-unavailable` and changes nothing. This affects every command
 that reads an encoded row, including `finish-status --all`. Install the codec
-version before you run `--apply` on a host. To downgrade, run
-`--snapshots --restore --apply` first.
+version before you run `--apply` on a host. To downgrade, use the current
+helper to run `gwt finish-compact --snapshots --restore --apply`. Restore
+switches future writes off before the first slice. If interrupted, run it
+again. Confirm `complete` is true and `write_mode` is `off` before downgrading.
 
 ### Maintenance hook
 
@@ -380,7 +397,10 @@ gwt finish-maintenance --apply --expect <fingerprint>
 `--report` holds only the shared lock. It returns:
 
 - the database identity (`path`, `device`, `inode`, `bytes`, `fingerprint`);
-- `reclaimableBytes`, an estimate;
+- `reclaimableBytes`, an estimate that includes compressed blobs with no
+  remaining references. `pending.unreferencedBlobs` and
+  `pending.unreferencedBytes` show their count and compressed size.
+  Freed pages can stay inside SQLite until VACUUM runs.
 - `requiredFreeBytes`, which is twice the file size, for VACUUM;
 - `freeBytes`, `blockers`, the planned `steps` and the lock model
   (`owner-flock-nonblocking`, never waits);
