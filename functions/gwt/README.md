@@ -940,6 +940,20 @@ does not mask configured folder placement.
 `external-tmp` creates invocation-scoped scratch below `worktree_root`, never
 the shared volume root. No global temporary-directory setting changes.
 
+For macOS validation, choose a qualified Mac and verify the checkout and output
+locations before creation. Include SwiftPM `.build` directories, their `checkouts`
+and `artifacts`, nested builds, `dist`, `.artifacts` and any outputs in the durable
+owner. Neither `external-tmp` nor the shell's working directory moves explicit
+output paths. Follow the project's supported layout. Stop if the approved
+destination is unavailable.
+
+Budget overlapping downloads, builds and staging per volume, including the
+required reserve. Where configured, run
+`task-runtime admit --path <output-path> --planned-bytes <peak-bytes>` on each
+output volume and stop on refusal. Otherwise check capacity explicitly. Report
+path totals, APFS private bytes and measured free-space change separately. Leave
+cleanup to the native owner. Age alone never authorizes removal.
+
 Codex's supported `desktop.git-worktree-root` setting controls future native
 allocation. Native Codex does not call this guard. Existing Codex, Claude and
 GWT trees retain their original paths and lifecycle owners; this change does
