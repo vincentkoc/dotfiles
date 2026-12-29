@@ -17,6 +17,7 @@ import shutil
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -280,6 +281,87 @@ def device_renumbering(recorded, current, keys):
     if len(set(devices.values())) != len(devices):
         raise Retain("worktree-identity-changed")
     return devices
+
+
+def darwin_volume_uuid(fd):
+    # Darwin sys/attr.h: ATTR_CMN_RETURNED_ATTRS and ATTR_VOL_INFO | ATTR_VOL_UUID.
+    # The result is a length, five returned masks and the 16-byte filesystem UUID.
+    request = struct.pack("=HH5I", 5, 0, 0x80000000, 0x80040000, 0, 0, 0)
+    response = struct.Struct("=6I16s")
+    data = ctypes.create_string_buffer(response.size)
+    read = ctypes.CDLL("/usr/lib/libSystem.B.dylib").fgetattrlist
+    read.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    read.restype = ctypes.c_int
+    if read(fd, request, data, len(data), 0) != 0:
+        return None
+    *header, value = response.unpack(data.raw)
+    if header != [response.size, 0x80000000, 0x40000, 0, 0, 0] or not any(value):
+        return None
+    return value
+
+
+def volume_observation(worktree_id, snap, *, enrolling=False):
+    """Diagnostic only. A UUID match never substitutes for native revalidation."""
+    if sys.platform != "darwin":
+        return None
+    keys = ("path", "gitdir", "common", "owner")
+    current = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            # Hold all four directories to detect path replacement during sampling.
+            descriptors = []
+            for key in keys:
+                path = snap[key]
+                if not isinstance(path, str) or not os.path.isabs(path) or physical(path) != path:
+                    return None
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                stack.callback(os.close, fd)
+                details = os.fstat(fd)
+                if details.st_uid != os.getuid():
+                    return None
+                descriptors.append(fd)
+                current[key + "_id"] = [details.st_dev, details.st_ino]
+            devices = device_renumbering(snap, current, current.keys())
+            changed = any(old != new for old, new in devices.items())
+            if enrolling and changed:
+                return None
+            digest = hashlib.sha256(uuid.UUID(worktree_id).bytes)
+            for fd in descriptors:
+                value = darwin_volume_uuid(fd)
+                if value is None:
+                    return None
+                digest.update(value)
+            for key in keys:
+                if physical(snap[key]) != snap[key] or identity(snap[key]) != current[key + "_id"]:
+                    return None
+            return "v1:" + digest.hexdigest(), changed
+    # RuntimeError includes Retain and symlink loops from older pathlib versions.
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OSError, RuntimeError):
+        return None
+
+
+def compare_volumes(db, row):
+    result = {"filesystem_uuids": "unrecorded", "device_numbers_changed": None}
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enrollment_volumes'").fetchone():
+        return result
+    baseline = db.execute("SELECT fingerprint FROM enrollment_volumes WHERE worktree_id=?",
+                          (row["id"],)).fetchone()
+    if baseline is None:
+        return result
+    result["filesystem_uuids"] = "unknown"
+    if not isinstance(baseline[0], str) or not re.fullmatch(r"v1:[a-f0-9]{64}", baseline[0]):
+        return result
+    recorded, _, lock = inventory_identity(row["identity"])
+    if not lock or any(recorded[key] is None for key in ("checkout", "admin", "common", "owner")):
+        return result
+    if recorded["checkout"]["path"] != row["path"]:
+        return result
+    observation = volume_observation(row["id"], json.loads(row["identity"]))
+    if observation is not None:
+        digest, changed = observation
+        result["filesystem_uuids"] = "same" if digest == baseline[0] else "different"
+        result["device_numbers_changed"] = changed
+    return result
 
 
 @diagnostic_phase("worktree-identity")
@@ -5158,7 +5240,7 @@ def parser():
         "reconcile-orphan",
         "guard",
     ))
-    result.add_argument("--worktree", default=os.getcwd())
+    result.add_argument("--worktree")
     result.add_argument(
         "--managed-root",
         default=os.environ.get(
@@ -5182,6 +5264,7 @@ def parser():
     result.add_argument("--all", action="store_true")
     result.add_argument("--read-only", action="store_true")
     result.add_argument("--inventory-json", action="store_true")
+    result.add_argument("--compare-volumes", action="store_true")
     result.add_argument("--removal-receipt", action="store_true")
     result.add_argument("--unstarted-removal", action="store_true")
     result.add_argument("--apply", action="store_true")
@@ -5321,6 +5404,14 @@ def process_one(db, row, args):
 @diagnostic_phase("dispatch")
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.compare_volumes:
+        allowed = {"command", "worktree", "state_dir", "managed_root", "read_only", "compare_volumes"}
+        if (args.command != "status" or not args.read_only or not os.path.isabs(args.worktree or "")
+                or any(value is not None and value is not False and value != []
+                       for name, value in vars(args).items() if name not in allowed)):
+            raise Retain("compare-volumes-requires-one-explicit-read-only-status")
+    if args.worktree is None:
+        args.worktree = os.getcwd()
     if args.plan_submodule:
         if (args.command != "remove" or not args.finalized
                 or args.keep_local_checkpoint or args.acknowledge_device_renumbering
@@ -5635,9 +5726,14 @@ def main(argv=None):
                 output = [summary(db, row) for row in db.execute(
                     "SELECT * FROM worktrees ORDER BY path")]
             else:
-                output = [summary(db, get_row(db, args.worktree))]
+                row = get_row(db, args.worktree)
+                if args.compare_volumes and args.worktree != row["path"]:
+                    raise Retain("compare-volumes-requires-recorded-checkout-path")
+                output = [summary(db, row)]
                 if args.removal_receipt:
-                    output[0]["removal_receipt"] = removal_receipt(db, get_row(db, args.worktree))
+                    output[0]["removal_receipt"] = removal_receipt(db, row)
+                if args.compare_volumes:
+                    output[0]["volume_comparison"] = compare_volumes(db, row)
         print(json.dumps(output, sort_keys=True))
         return 0
     if args.all:
@@ -5698,6 +5794,7 @@ def main(argv=None):
             worktree_id = str(uuid.uuid4())
             who = owner_id(args)
             ensure_owner_schema(db)
+            volumes = volume_observation(worktree_id, snap, enrolling=True) if args.new_token else None
             with db:
                 db.execute(
                     "INSERT INTO worktrees(id, path, identity, created_at, state, reason) "
@@ -5716,6 +5813,12 @@ def main(argv=None):
                 if args.new_token:
                     db.execute("INSERT INTO retirement(worktree_id, holder_contract) VALUES (?, ?)",
                                (worktree_id, safety().HOLDER_COVERAGE))
+                    if volumes is not None:
+                        # Keep evidence in the enrollment transaction and out of immutable identity.
+                        db.execute("CREATE TABLE IF NOT EXISTS enrollment_volumes ("
+                                   "worktree_id TEXT PRIMARY KEY REFERENCES worktrees(id), fingerprint TEXT NOT NULL)")
+                        db.execute("INSERT INTO enrollment_volumes(worktree_id, fingerprint) VALUES (?, ?)",
+                                   (worktree_id, volumes[0]))
         try:
             row = get_row(db, args.worktree)
         except Retain:
