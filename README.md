@@ -439,6 +439,10 @@ report the locked values, including `ssh:expose_auth_info=no` and
 
 ## Tmux Menus
 
+Run `tt` for the launcher, `tt help` for everyday commands, or `tt help all`
+for advanced commands. `tt exit` detaches your tmux client and keeps the session
+running. Use `tt attach <session>` to reopen it.
+
 Click **Inbox** beside **CX SAVE** to open the current session’s attention list.
 It shows agents ready for input, approval requests, and retained exited agent
 panes. Select a pane to jump to it. Pane colors and markers are independent of
@@ -503,6 +507,18 @@ the row from the Inbox. `tt inbox list` includes accepted records. GitHub
 review gates and Git worktree ownership are managed by their existing tools.
 
 ## Linked Tmux Snapshots
+
+Start with **Recovery status** or `tt status`. Use **Preview recovery
+snapshot** or `tt restore-preview [file]` to see saved pane and window counts,
+exact agent resume plans, shell panes, and slots that need manual review.
+Choose **Save recovery snapshot** or run `tt codex-snapshot` to save the current
+map and keep a copy in snapshot history.
+
+After a server loss, cold recovery rebuilds pane slots with their saved window
+names, titles and working directories. It resumes verified Codex IDs using the
+agent's own saved history. Unresolved agent slots reopen as labelled shells.
+Use the live server for running shell processes and tmux scrollback. Cold
+recovery uses the standard layout for each supported pane count.
 
 Snapshots retain every session/window context of a linked physical pane.
 An existing-server restore validates all selected contexts and resumes each
