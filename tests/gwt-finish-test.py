@@ -1221,6 +1221,41 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result["checkout"], "removed", result)
         self.assertFalse(self.wt.exists())
 
+    def test_baseline_deadline_is_not_a_new_evaluation_failure(self):
+        with mock.patch.object(FINISH.safety(), "inventory", side_effect=FINISH.Retain("admission-deadline")):
+            result = self.finish()[1][0]
+        self.assertEqual(result["reason"], "admission-deadline")
+        self.assertEqual(result["automatic_handoff"]["blocker"], "admission-deadline")
+        self.assertEqual(result["retention_diagnostics"], {
+            "baseline_capture": {"category": "deadline", "phase": "checkout-inventory"}})
+        replay = self.call("check", "--apply")[1][0]
+        self.assertEqual(replay["reason"], "admission-deadline")
+        self.assertNotIn("retention_diagnostics", replay)
+        self.call("resume")
+        removed = self.finish()[1][0]
+        self.assertEqual(removed["checkout"], "removed")
+        self.assertNotIn("retention_diagnostics", removed)
+
+    def test_report_only_batch_keeps_child_details_on_the_failing_row(self):
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        self.assertEqual(self.finish()[1][0]["reason"], "pr-not-merged")
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE worktrees SET checked_at=0 WHERE path=?", (str(self.wt),))
+
+        def missing_object(snap, git, until):
+            git(snap["path"], "--no-replace-objects", "cat-file", "-t", "private-secret")
+
+        with mock.patch.object(FINISH.safety(), "inventory", side_effect=missing_object):
+            status, (first, second) = self.call("check", "--all")
+        self.assertEqual((status, first["worktree"], first["reason"]), (0, str(self.wt), "git-failed"))
+        diagnostic = first["retention_diagnostics"]["evaluation"]
+        self.assertEqual((diagnostic["operation"], diagnostic["cause"]), ("cat-file", "exit-status"))
+        self.assertGreater(diagnostic["stderr_bytes"], 0)
+        self.assertNotIn("private-secret", json.dumps(first))
+        self.assertNotIn("retention_diagnostics", second)
+        self.assertNotIn("retention_diagnostics", self.call("status", "--read-only")[1][0])
+        self.assertTrue(self.wt.exists() and self.legacy.exists())
+
     def test_old_private_v2_enrollment_cannot_adopt_bounded_automatic_contract(self):
         with FINISH.ledger(self.state) as db:
             db.execute("ALTER TABLE retirement DROP COLUMN holder_contract")
@@ -1505,6 +1540,7 @@ class ReleaseTests(unittest.TestCase):
         with mock.patch.object(FINISH.safety(), "supervise", side_effect=partially_remove):
             result = self.finish("--release")[1][0]
         self.assertEqual(result["checkout"], "unknown")
+        self.assertNotIn("retention_diagnostics", result)
         self.assertTrue(self.wt.exists())
         self.assertFalse(self.admin.exists())
         self.assertEqual(self.call("check", "--apply")[1][0]["retirement_state"], "incomplete")
@@ -2108,6 +2144,60 @@ class ForegroundCompletionTests(unittest.TestCase):
         FINISH.qualified_policy.side_effect = FINISH.Retain("foreground-must-not-need-automatic-policy")
 
     tearDown = ReleaseTests.tearDown
+
+    def test_retained_git_probes_keep_separate_fresh_diagnostics(self):
+        native = FINISH.safety().supervise
+        failures = iter([{"limit": 1}, {"deadline": 0}])
+
+        def bounded(command, **options):
+            if "ls-tree" in command:
+                options.update(next(failures))
+            return native(command, **options)
+
+        with mock.patch.object(FINISH.safety(), "supervise", side_effect=bounded):
+            status, (result,) = self.finish()
+        self.assertEqual((status, result["checkout"], result["reason"]), (0, "retained", "git-failed"))
+        self.assertEqual(result["automatic_handoff"]["blocker"], "git-failed")
+        self.assertEqual(result["released_owners"], ["owner-1"])
+        details = result.pop("retention_diagnostics")
+        first, second = details["evaluation"], details["baseline_capture"]
+        self.assertEqual((first["cause"], first["pass"]), ("output-limit", "initial"))
+        self.assertTrue(first["started"] and first["reaped"])
+        self.assertEqual(second["cause"], "deadline")
+        self.assertFalse(second["started"])
+        self.assertNotIn("pass", second)
+        for diagnostic in (first, second):
+            self.assertEqual((diagnostic["phase"], diagnostic["operation"]), ("checkout-inventory", "ls-tree"))
+            self.assertNotIn(str(self.wt), json.dumps(diagnostic))
+        self.assertEqual(self.call("status", "--read-only")[1][0], result)
+        with FINISH.read_only_ledger(self.state) as db:
+            item = FINISH.retirement(db, FINISH.get_row(db, self.wt))
+            self.assertIsNone(item["intent"])
+            self.assertIsNone(item["result"])
+            self.assertEqual(set(json.loads(item["inventory"])), {"schema", "baseline", "blocker", "discard_ignored"})
+        FINISH.qualified_policy.side_effect = None
+        replay = self.call("check", "--apply")[1][0]
+        self.assertEqual(replay["reason"], "git-failed")
+        self.assertNotIn("retention_diagnostics", replay)
+        self.assertEqual((self.admin / "locked").read_text().strip(), "gwt-finish.v2:" + self.token)
+
+    def test_retained_admission_deadline_has_a_pass_and_no_child(self):
+        module = FINISH.safety()
+        inventory = module.admin_inventory
+        passes = iter(["initial", "recheck", "baseline"])
+
+        def expire(snap, git, until, **kwargs):
+            if next(passes) == "recheck":
+                module.tick(0)
+            return inventory(snap, git, until, **kwargs)
+
+        with mock.patch.object(module, "admin_inventory", side_effect=expire), \
+                mock.patch.object(FINISH, "manual_holders"):
+            result = self.finish()[1][0]
+        self.assertEqual(result["reason"], "admission-deadline")
+        self.assertEqual(result["automatic_handoff"]["baseline"], "ready")
+        self.assertEqual(result["retention_diagnostics"], {
+            "evaluation": {"category": "deadline", "pass": "recheck", "phase": "admin-inventory"}})
 
     @unittest.skipUnless(shutil.which("lsof"), "native lsof unavailable")
     def test_plain_finish_removes_merged_checkout_without_activation(self):
@@ -12593,6 +12683,27 @@ class FailureDiagnosticTests(unittest.TestCase):
         self.assertNotIn("private-secret", errors)
         self.assertNotIn('"returncode"', errors)
 
+    def test_retention_diagnostics_never_copy_operands_or_custom_metadata(self):
+        for args, operation in (
+            (("--no-replace-objects", "--literal-pathspecs", "rev-list", "--", "private-secret"), "rev-list"),
+            (("--no-replace-objects", "-c", "core.attributesFile=/dev/null", "check-attr"), "check-attr"),
+            (("-c", "private-secret", "status"), "other"),
+            (("private-secret", "--", "ls-tree"), "other"),
+        ):
+            error = FINISH.Retain("git-failed")
+            error._gwt_child_diagnostic = {"cause": "private-secret", "operation": "status",
+                                           "returncode": True, "argv": ["private-secret"]}
+            error._gwt_admission_phase = error._gwt_pre_intent_pass = "private-secret"
+            with self.subTest(args=args), mock.patch.object(FINISH, "run", side_effect=error), \
+                    self.assertRaises(FINISH.Retain) as raised:
+                FINISH.git("private-secret", *args)
+            details = {}
+            FINISH.retention_diagnostic(details, "evaluation", raised.exception)
+            self.assertEqual(details["evaluation"]["operation"], operation)
+            self.assertEqual(details["evaluation"]["cause"], "supervisor-error")
+            self.assertNotIn("returncode", details["evaluation"])
+            self.assertNotIn("private-secret", json.dumps(details))
+
     def test_malformed_github_proof_keeps_owner_phase_without_body(self):
         def invoke(_):
             with mock.patch.object(FINISH, "run", return_value=types.SimpleNamespace(stdout=b"private-secret")):
@@ -12620,7 +12731,7 @@ class FailureDiagnosticTests(unittest.TestCase):
             db.set_authorizer(lambda op, table, _column, _database, _trigger:
                 sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_UPDATE and table == "worktrees" else sqlite3.SQLITE_OK)
             def invoke(_):
-                args = types.SimpleNamespace(pr="fixture-pr", target="main", wait_for=[])
+                args = types.SimpleNamespace(pr="fixture-pr", target="main", wait_for=[], stack_parent=[])
                 with mock.patch.object(FINISH, "revalidate", return_value={"repo":"example/repo","head":"a"*40}), \
                         mock.patch.object(FINISH, "owner_id", return_value="owner-1"), \
                         mock.patch.object(FINISH, "pr", return_value={"repo":"example/repo","head":"a"*40,"url":"fixture-pr","target":"main"}):

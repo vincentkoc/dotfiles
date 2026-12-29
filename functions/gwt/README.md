@@ -1589,7 +1589,16 @@ Legacy full-inventory receipts keep their original exact comparison. Failed
 capture preserves completion and owner release, but cannot authorize automatic
 retry: status reports the blocker and requires that owner to resume then finish
 again. `automatic_handoff` reports baseline readiness and native qualification
-separately; it does not attest consumer installation or a scheduled retry.
+separately. It does not attest consumer installation or a scheduled retry.
+
+If a checkout is retained, inspect `retention_diagnostics` in the immediate
+JSON from `gwt finish`, `gwt release` or `gwt finish-check`. When available,
+`evaluation` identifies the failed check and `baseline_capture` describes a
+separate attempt to record the release inventory. These entries report the
+Git operation and bounded child failure, or an admission deadline, with the
+phase and pass when known. They omit arguments, paths and command output.
+Later status reads and replayed blockers cannot reconstruct those details.
+
 Checkout and admin files, directories and links receive no-follow xattr-name
 checks, including Darwin compression names. Only the OS-created
 `com.apple.provenance` tracking attribute is disposable; resource forks,
