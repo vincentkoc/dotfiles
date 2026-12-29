@@ -710,7 +710,7 @@ directory for durable agent-created proof repositories, not every temporary file
 ## Tracked-file checkout sharing
 
 New worktrees try copy-on-write sharing for tracked regular files, including
-`.agents`, using the selected source checkout as the donor. Each cloned file
+`.agents`. GWT selects one checkout on the destination volume. Each cloned file
 must match the requested commit's blob before Git refreshes its index entry.
 Unverified donor snapshots stay in a temporary private directory (mode `0700`)
 and are published atomically only after validation, without replacing any file
@@ -721,11 +721,17 @@ Git then completes checkout, including sparse membership, symlinks, and files
 that cannot be shared. Skills remain ordinary, independently editable files;
 changing either checkout cannot change the other.
 
-When the source and destination are on different volumes, GWT first looks for
-an existing registered worktree on the destination volume, preferring the
-requested commit. Its files receive the same byte validation. If none is
-available, creation falls back to native copying; a later checkout can share
-from that first worktree. No existing checkout is relocated or modified.
+GWT compares the requested paths, modes and blob IDs after sparse selection
+with the source index. If the source is on another volume or misses files,
+GWT considers up to four registered worktrees on the destination volume.
+It checks exact revisions first, then recently modified checkout roots.
+The index with the most matches wins. The source wins ties. Sparse omissions
+and unresolved merges do not count. Optional Git queries share a three-second
+budget and discard results over 16 MiB each.
+
+The index is only a hint. Git fills any gaps, including edited files and
+files whose donor disappeared. Existing checkouts keep their files, locks
+and owners. Dependency sharing has its own eligibility checks.
 
 This uses APFS cloning on macOS and `FICLONE` on supported Linux filesystems.
 Cross-filesystem, unsupported, missing, or modified source files fall back to
