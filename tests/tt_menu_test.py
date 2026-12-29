@@ -101,6 +101,42 @@ class MenuTests(unittest.TestCase):
     def panes(self):
         return self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").splitlines()
 
+    def test_launcher_explains_recovery_and_shows_saved_status_table(self):
+        picker = self.root / "fzf"
+        picker.write_text(
+            '#!/bin/sh\nawk -v prefix="$TT_TEST_CHOICE" '
+            "'{print > \"/dev/stderr\"} index($0,prefix) == 1 {print}'\n"
+        )
+        picker.chmod(0o700)
+        snapshot = self.root / ".local/state/tt/codex-cockpit.tsv"
+        snapshot.parent.mkdir(parents=True)
+        saved = "fixture:1.1\tcodex\t/work\tNeeds review\tcodex\t\tunresolved\t\tsaved\t\n"
+        snapshot.write_text(saved)
+
+        def tt(choice, *args):
+            result = subprocess.run(
+                ["/bin/bash", str(ROOT / "bin/tt"), *args],
+                env=dict(self.env, PATH=f"{self.root}:{self.env['PATH']}", TT_TEST_CHOICE=choice),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        status = tt("Recovery status  ·")
+        self.assertIn("Save recovery snapshot  ·  Save window names", status.stderr)
+        self.assertIn("Preview recovery snapshot  ·  See what can reopen (read-only)", status.stderr)
+        self.assertIn("Detach from tmux  ·  Leave the session and agents running", status.stderr)
+        self.assertIn("Close menu  ·  Dismiss the launcher", status.stderr)
+        self.assertIn("Cockpit recovery", status.stdout)
+        self.assertRegex(status.stdout, r"Resume plans\s+0 exact · 1 need review")
+        self.assertNotIn(str(snapshot), status.stdout)
+        plain = tt("", "status", "--plain")
+        self.assertIn("restore: 0 exact, 1 unresolved", plain.stdout)
+        self.assertIn(str(snapshot), plain.stdout)
+        self.assertIn("Needs review", tt("Preview recovery snapshot  ·").stdout)
+        self.assertEqual(tt("Close menu  ·").stdout, "")
+        self.assertEqual(snapshot.read_text(), saved)
+
     def test_exit_detaches_only_the_interactive_client(self):
         self.tmux("respawn-pane", "-k", "-t", self.pane, "/bin/sh")
         before = self.panes()

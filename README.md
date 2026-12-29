@@ -439,7 +439,7 @@ report the locked values, including `ssh:expose_auth_info=no` and
 
 ## Tmux Menus
 
-Run `tt` for the launcher, `tt help` for everyday commands, or `tt help all`
+Run `tt` for the launcher with descriptions, `tt help` for everyday commands, or `tt help all`
 for advanced commands. `tt exit` detaches your tmux client and keeps the session
 running. Use `tt attach <session>` to reopen it.
 
@@ -508,7 +508,9 @@ review gates and Git worktree ownership are managed by their existing tools.
 
 ## Linked Tmux Snapshots
 
-Start with **Recovery status** or `tt status`. Use **Preview recovery
+Start with **Recovery status** or `tt status` for the recovery table.
+`tt status --plain` prints the detailed diagnostics for scripts.
+Use **Preview recovery
 snapshot** or `tt restore-preview [file]` to see saved pane and window counts,
 exact agent resume plans, shell panes, and slots that need manual review.
 Choose **Save recovery snapshot** or run `tt codex-snapshot` to save the current
