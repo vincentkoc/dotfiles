@@ -383,6 +383,8 @@ tmux_conf_copy_to_os_clipboard=true
 
 # start with mouse mode enabled
 set -g mouse on
+# Show a draggable scrollbar in copy and view mode.
+set -gwq pane-scrollbars modal
 
 # Preserve modified keys like Shift-Enter through tmux for TUIs.
 set -g extended-keys on

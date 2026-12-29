@@ -439,6 +439,8 @@ Confirmation keeps the original pane/window ID; changing focus cannot redirect
 it, and a removed target is never replaced by the current pane or window.
 Right-click uses the clicked pane, socket and client. SSH/mosh panes still
 receive the mouse event. Alt-right-click keeps the native copy/search menu.
+Scroll up in a shell pane or press prefix then `[` to open scrollback and use
+the draggable scrollbar. Press `q` to return to the pane.
 `tt pane-menu-bind /absolute/socket` installs only the ordinary pane mouse binding
 on an existing server; it does not reload configuration or change CX SAVE bindings.
 

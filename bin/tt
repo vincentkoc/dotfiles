@@ -1186,6 +1186,7 @@ apply_recovery_theme() {
   "$TMUX_BIN" set-environment -g ITERM2_DISABLE_SHELL_INTEGRATION 1
   "$TMUX_BIN" set-environment -g ITERM_DISABLE_PROMPT_MARK 1
   "$TMUX_BIN" set -g mouse on
+  "$TMUX_BIN" set -gwq pane-scrollbars modal
   "$TMUX_BIN" set -g history-limit 100000
   "$TMUX_BIN" set -g status on
   "$TMUX_BIN" set -g status-position top
