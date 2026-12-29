@@ -300,6 +300,18 @@ For an approved Mosh host, add its alias to `quickssh_mosh_hosts` in the private
 the allowed UDP range, replacing hyphens in the alias with underscores.
 Hosts without that setting keep Mosh's default range. Forwarding still uses SSH.
 
+A managed alias can select a Keymaker target and auth route in private
+`quickssh_hosts.sh`. Example:
+
+```bash
+quickssh_keymaker_targets_example_builder='example-builder'
+quickssh_keymaker_auth_example_builder='desktop'
+```
+
+This dispatches to `keymaker ssh example-builder --auth desktop`. Use a
+Keymaker release that supports the configured auth and transport options.
+Quickssh reports an incomplete mapping or a failure from the selected route.
+
 The Linux tmux profile keeps the desktop status/tab colors, powerline separators,
 indicators, and `tt` note/pane menus without macOS clipboard helpers or GUI setup.
 On an existing server, parse it with `tmux source-file -n ~/.tmux.conf.local`,

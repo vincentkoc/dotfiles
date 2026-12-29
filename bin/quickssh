@@ -163,6 +163,27 @@ service_account_target() {
   printf '%s\n' "${!target_var}"
 }
 
+keymaker_route() {
+  local alias_key="${1//-/_}" target_var auth_var route_target route_auth
+
+  [[ -n "$alias_key" && "$alias_key" != *[!a-zA-Z0-9_]* ]] || return 1
+  load_legacy_hosts || return 1
+  target_var="quickssh_keymaker_targets_${alias_key}"
+  auth_var="quickssh_keymaker_auth_${alias_key}"
+  if ! declare -p "$target_var" >/dev/null 2>&1 &&
+     ! declare -p "$auth_var" >/dev/null 2>&1; then
+    return 1
+  fi
+  route_target="${!target_var:-}"
+  route_auth="${!auth_var:-}"
+  if [[ ! "$route_target" =~ ^[a-z][a-z0-9-]{0,47}$ ||
+        ! "$route_auth" =~ ^[a-z][a-z0-9-]{0,47}$ ]]; then
+    printf 'quickssh: Keymaker mapping requires a target and named auth route\n' >&2
+    return 2
+  fi
+  printf '%s\t%s\n' "$route_target" "$route_auth"
+}
+
 legacy_host_mosh_ports() {
   local alias_key="${1//-/_}" ports_var
 
@@ -356,8 +377,24 @@ fi
 target="$input"
 port=""
 service_target=""
+keymaker_target=""
+keymaker_auth=""
+route_status=0
 
-if service_target="$(service_account_target "$input")"; then
+if route="$(keymaker_route "$input")"; then
+  IFS=$'\t' read -r keymaker_target keymaker_auth <<< "$route"
+else
+  route_status=$?
+fi
+if (( route_status > 1 )); then
+  exit "$route_status"
+fi
+
+if [[ -n "$keymaker_target" ]]; then
+  if legacy_host_prefers_mosh "$input"; then
+    use_mosh=true
+  fi
+elif service_target="$(service_account_target "$input")"; then
   # Resolve opted-in aliases before the desktop password/clipboard path.
   # The private helper owns credentials and routing; failures never fall back.
   if legacy_host_prefers_mosh "$input"; then
@@ -424,8 +461,12 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ -n "$service_target" ]]; then
-  transport=(fleet-credentials ssh "$service_target")
+if [[ -n "$keymaker_target" || -n "$service_target" ]]; then
+  if [[ -n "$keymaker_target" ]]; then
+    transport=(keymaker ssh "$keymaker_target" --auth "$keymaker_auth")
+  else
+    transport=(fleet-credentials ssh "$service_target")
+  fi
   [[ -z "$local_port" ]] || transport+=(--local-forward "$local_port:$destination_port")
   if [[ "$use_mosh" == "true" ]]; then
     transport+=(--mosh)
