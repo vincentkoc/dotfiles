@@ -98,6 +98,22 @@ def common(repo):
     return Path(value(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
 
 
+def admit(args):
+    required = policy().get("requireDiskAdmission", False)
+    if type(required) is not bool:
+        raise ValueError("requireDiskAdmission must be a boolean")
+    if not required:
+        return 0
+    runtime = Path(__file__).resolve().with_name("task-runtime")
+    # Checkout files and refreshed objects can land on different volumes.
+    # Keep capacity defaults and diagnostics with the revision-local owner.
+    for path in (args.target, common(args.repo)):
+        result = subprocess.run([str(runtime), "admit", "--path", str(path)], env=ENV)
+        if result.returncode:
+            return result.returncode
+    return 0
+
+
 def protected(repo, data, store=None):
     path = Path(repo).resolve()
     store = store or common(path)
@@ -914,6 +930,9 @@ def main():
     owner.add_argument("--repo", default=".")
     owner.add_argument("--branch", default="")
     owner.add_argument("--start", default="")
+    admission = commands.add_parser("admit", help="internal to gwt new")
+    admission.add_argument("--repo", required=True)
+    admission.add_argument("--target", required=True)
     audit = commands.add_parser("pack-audit", help="inspect the current Git store with AgentRinse", allow_abbrev=False)
     audit.add_argument("--pack", help="marked pack basename to compare with the multi-pack index")
     audit.add_argument("--json", action="store_true")
@@ -947,6 +966,8 @@ def main():
                    "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
         if any(name in os.environ for name in routing):
             raise ValueError("unset repository-routing Git environment variables before using gwt-storage")
+        if args.command == "admit":
+            return admit(args)
         {"owner": select, "pack-audit": pack_audit, "snapshot": snapshot, "cow": cow, "agent-checkout": checkout_files,
          "checkout": checkout_files,
          "dependencies": dependencies}[args.command](args)

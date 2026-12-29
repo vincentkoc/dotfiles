@@ -170,6 +170,30 @@ Owner selection establishes eligibility, not full object integrity. It does
 not change the behavior of repository-native worktree commands. Run native
 OpenClaw PR commands from the selected owner. Do not relocate active bases.
 
+### Disk admission for new checkouts
+
+Add `"requireDiskAdmission": true` to the version 1 storage policy to require
+capacity admission for new `gwt new` and `gwt add` paths. The field must be a
+boolean. An omitted or false field keeps admission disabled.
+
+GWT runs the same revision's `bin/task-runtime admit` against the exact checkout
+destination and the selected owner's common Git directory. It checks before
+creating parent directories, refreshing refs or creating lifecycle tokens.
+It checks both paths again immediately before `git worktree add` because a
+ref refresh can consume space. Full, sparse, shared, CoW and finish-managed
+creation use the same checks.
+
+The runtime keeps its default 8 GiB reserve and zero planned bytes.
+`AGENT_DISK_RESERVE_GIB` and `AGENT_PLANNED_WRITE_BYTES` retain their runtime
+meaning. Set planned bytes for the expected writes before creation. Admission
+accepts capacity equal to reserve plus planned bytes. Refusals keep their
+diagnostics and exit status, including 75 for insufficient capacity. Missing
+helpers and observation errors stop creation without a fallback.
+
+Existing checkout access and lifecycle commands do not consult this field.
+The external-storage guard remains independent and still applies. Admission
+observes current capacity and does not reserve space against other writers.
+
 ## Cancelled or superseded work
 
 Use `gwt cancel --reason 'superseded by ...' [--worktree <path>]` when the

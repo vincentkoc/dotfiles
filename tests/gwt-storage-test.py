@@ -4,6 +4,7 @@ import json
 import os
 import runpy
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -62,7 +63,7 @@ class StorageTest(unittest.TestCase):
 
     def gwt(self, *args, cwd=None, ok=True):
         return self.run_command(["zsh", "-f", "-c", 'source "$1"; shift; gwt "$@"', "fixture",
-                                 str(ROOT / "functions/gwt/gwt.zsh"), *map(str, args)], cwd=cwd, ok=ok)
+                                 str(getattr(self, "gwt_source", ROOT / "functions/gwt/gwt.zsh")), *map(str, args)], cwd=cwd, ok=ok)
 
     def configure(self, owners=None, protected=None):
         path = self.home / ".config/gwt/storage.json"
@@ -146,6 +147,203 @@ class StorageTest(unittest.TestCase):
         self.gwt("new", "fresh", "HEAD", "--full")
         fresh = old.with_name("fresh")
         self.assertEqual(self.git(fresh, "rev-parse", "--git-common-dir"), str(target / ".git"))
+
+    def disk_admission_fixture(self, available):
+        source = self.root / "revision"
+        for name in ("functions/gwt/gwt.zsh", "bin/gwt-storage",
+                     "bin/agent-worktree-ops/worktree-storage-guard"):
+            destination = source / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, destination)
+        self.gwt_source = source / "functions/gwt/gwt.zsh"
+        self.runtime_calls = self.root / "runtime-calls.json"
+        self.runtime_control = self.root / "runtime-control.json"
+        self.runtime_control.write_text(json.dumps({"available": available}))
+        self.runtime = source / "bin/task-runtime"
+        # Exercise the real admit parser and threshold with only capacity injected.
+        self.runtime.write_text(
+            "#!/usr/bin/env python3\nimport json, pathlib, runpy, sys\n"
+            f"calls_path = pathlib.Path({str(self.runtime_calls)!r})\n"
+            f"control = json.loads(pathlib.Path({str(self.runtime_control)!r}).read_text())\n"
+            "calls = json.loads(calls_path.read_text()) if calls_path.exists() else []\n"
+            "calls.append(sys.argv[1:])\ncalls_path.write_text(json.dumps(calls))\n"
+            "if 'failure' in control:\n"
+            "    print('fixture admission error', file=sys.stderr)\n"
+            "    raise SystemExit(control['failure'])\n"
+            f"runtime = runpy.run_path({str(ROOT / 'bin/task-runtime')!r})\n"
+            "capacity = control['available'][min(len(calls) - 1, len(control['available']) - 1)]\n"
+            "runtime['admit'].__globals__['available_bytes'] = lambda path: capacity\n"
+            "raise SystemExit(runtime['main']())\n"
+        )
+        self.runtime.chmod(0o755)
+        finish = source / "bin/agent-worktree-ops/agent-worktree-finish"
+        finish.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, sys\n"
+            f"with pathlib.Path({str(self.root / 'lifecycle-calls')!r}).open('a') as calls:\n"
+            "    calls.write(sys.argv[1] + '\\n')\nraise SystemExit(99)\n"
+        )
+        finish.chmod(0o755)
+        config = self.home / ".config/gwt/storage.json"
+        if not config.exists():
+            self.configure()
+        policy = json.loads(config.read_text())
+        policy["requireDiskAdmission"] = True
+        config.write_text(json.dumps(policy))
+        self.env.update(DOTFILES_GWT_COW="0", WORKTREE_STORAGE_GUARD_TESTING="1",
+                        WORKTREE_STORAGE_CONFIG=str(self.root / "external-storage.json"))
+        for name in ("AGENT_DISK_RESERVE_GIB", "AGENT_PLANNED_WRITE_BYTES", "DOTFILES_GWT_FINISH_STATE"):
+            self.env.pop(name, None)
+
+    def admission_calls(self):
+        return json.loads(self.runtime_calls.read_text()) if self.runtime_calls.exists() else []
+
+    def git_metadata(self, repo):
+        return {str(path.relative_to(repo)): path.read_bytes()
+                for path in (repo / ".git").rglob("*") if path.is_file()}
+
+    def test_disk_admission_refuses_all_creation_modes_before_metadata(self):
+        self.disk_admission_fixture([8 * 1024**3 - 1])
+        self.git(self.repo, "branch", "blocked-6")
+        before = self.git_metadata(self.repo)
+        for number, (verb, options, sharing) in enumerate((
+            ("new", ["--full"], "0"), ("add", ["--full"], "0"),
+            ("new", ["--profile", "small"], "0"), ("new", ["--full"], "all"),
+            ("new", ["--cow-from", str(self.repo)], "0"),
+            ("new", ["--finish-managed"], "0"),
+            ("new", ["--full"], "0"),  # Existing branch, absent checkout.
+        )):
+            with self.subTest(verb=verb, options=options, sharing=sharing):
+                self.env["DOTFILES_GWT_COW"] = sharing
+                result = self.gwt(verb, f"blocked-{number}", "HEAD", *options, ok=False)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertIn('"status":"persistence-degraded"', result.stdout)
+                self.assertEqual(self.git_metadata(self.repo), before)
+                self.assertFalse((self.home / ".codex/worktrees").exists())
+                self.assertFalse((self.root / "lifecycle-calls").exists())
+
+    def test_disk_admission_checks_selected_owner_and_preserves_routed_status(self):
+        owner = self.other_owner()
+        self.disk_admission_fixture([8 * 1024**3, 0])
+        before = [self.git_metadata(repo) for repo in (self.repo, owner)]
+        result = self.gwt("add", "blocked", "HEAD", "--full", ok=False)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        destination = self.home / ".codex/worktrees/example-project/blocked"
+        self.assertEqual(self.admission_calls(), [
+            ["admit", "--path", str(destination)], ["admit", "--path", str(owner / ".git")]])
+        self.assertEqual([self.git_metadata(repo) for repo in (self.repo, owner)], before)
+        self.assertFalse(destination.parent.exists())
+
+    def test_disk_admission_equal_threshold_preserves_runtime_defaults_and_settings(self):
+        self.disk_admission_fixture([8 * 1024**3])
+        for branch, reserve, planned in (("defaults", 8 * 1024**3, 0), ("configured", 1024**3, 37)):
+            with self.subTest(branch=branch):
+                if branch == "configured":
+                    self.env.update(AGENT_DISK_RESERVE_GIB="1", AGENT_PLANNED_WRITE_BYTES="37")
+                    self.runtime_control.write_text(json.dumps({"available": [reserve + planned]}))
+                result = self.gwt("new", branch, "HEAD", "--full")
+                reports = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"available_bytes"')]
+                target = self.home / ".codex/worktrees/example-project" / branch
+                self.assertEqual([report["path"] for report in reports], [str(target), str(self.repo / ".git")] * 2)
+                self.assertTrue(all(report["reserve_bytes"] == reserve and report["planned_bytes"] == planned
+                                    and report["status"] == "admitted" for report in reports))
+                self.assertEqual(self.git(target, "rev-parse", "HEAD"), self.git(self.repo, "rev-parse", "HEAD"))
+
+    def test_disk_admission_checks_before_and_after_real_ref_refresh(self):
+        self.disk_admission_fixture([8 * 1024**3, 8 * 1024**3, 0])
+        remote = self.root / "remote.git"
+        self.git(self.repo, "clone", "--bare", "--no-hardlinks", str(self.repo), str(remote))
+        self.git(self.repo, "config", f"url.{remote}.insteadOf", "https://github.com/example/project.git")
+        original = self.git(self.repo, "rev-parse", "HEAD")
+        for index, capacities in enumerate(([0], [8 * 1024**3] * 2 + [0], [8 * 1024**3] * 3 + [0])):
+            with self.subTest(refused_path=index):
+                updated = self.git(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                   "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", f"remote-{index}")
+                self.git(remote, "update-ref", "refs/heads/main", updated)
+                self.git(self.repo, "update-ref", "refs/remotes/origin/main", original)
+                self.runtime_control.write_text(json.dumps({"available": capacities}))
+                self.runtime_calls.unlink(missing_ok=True)
+                before = self.git(self.repo, "worktree", "list", "--porcelain")
+                result = self.gwt("new", f"refresh-{index}", "origin/main", "--full", ok=False)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertEqual(self.git(self.repo, "rev-parse", "origin/main"), original if index == 0 else updated)
+                self.assertEqual(self.git(self.repo, "worktree", "list", "--porcelain"), before)
+                self.assertFalse(self.git(self.repo, "for-each-ref", "--format=%(refname)", f"refs/heads/refresh-{index}"))
+                self.assertFalse((self.repo / ".git/FETCH_HEAD").exists())
+                self.assertEqual(len(self.admission_calls()), len(capacities))
+
+    def test_disk_admission_opt_out_does_not_require_runtime(self):
+        self.disk_admission_fixture([0])
+        self.runtime.unlink()
+        config = self.home / ".config/gwt/storage.json"
+        for index, policy in enumerate((None, {"version": 1, "owners": {}, "protected": []},
+                                        {"version": 1, "owners": {}, "protected": [], "requireDiskAdmission": False})):
+            with self.subTest(policy=policy):
+                if policy is None:
+                    config.unlink()
+                else:
+                    config.write_text(json.dumps(policy))
+                self.gwt("new", f"optional-{index}", "HEAD", "--full")
+        self.assertEqual(self.admission_calls(), [])
+
+    def test_disk_admission_errors_fail_closed_without_path_fallback(self):
+        self.disk_admission_fixture([0])
+        fallback = self.root / "task-runtime"
+        fallback.write_text('#!/bin/sh\necho wrong-runtime\nexit 0\n')
+        fallback.chmod(0o755)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
+        before = self.git_metadata(self.repo)
+        self.runtime_control.write_text(json.dumps({"failure": 23}))
+        result = self.gwt("new", "error", "HEAD", "--full", ok=False)
+        self.assertEqual(result.returncode, 23)
+        self.assertIn("fixture admission error", result.stderr)
+        self.runtime.chmod(0o600)
+        result = self.gwt("new", "inaccessible", "HEAD", "--full", ok=False)
+        self.assertIn("task-runtime", result.stderr)
+        self.assertNotIn("wrong-runtime", result.stdout)
+        self.runtime.unlink()
+        result = self.gwt("new", "missing", "HEAD", "--full", ok=False)
+        self.assertIn("task-runtime", result.stderr)
+        self.assertNotIn("wrong-runtime", result.stdout)
+        self.assertEqual(self.git_metadata(self.repo), before)
+        self.assertFalse((self.home / ".codex/worktrees").exists())
+
+    def test_disk_admission_invalid_opt_in_keeps_existing_access_and_owner_inspection(self):
+        self.disk_admission_fixture([8 * 1024**3])
+        self.gwt("new", "existing", "HEAD", "--full")
+        self.runtime_calls.unlink()
+        config = self.home / ".config/gwt/storage.json"
+        for invalid in ("true", 1, None, {}):
+            with self.subTest(invalid=invalid):
+                config.write_text(json.dumps({"version": 1, "owners": {}, "protected": [], "requireDiskAdmission": invalid}))
+                for verb in ("new", "add", "cd"):
+                    self.gwt(verb, "existing")
+                self.gwt("owner")
+                self.gwt("root")
+                result = self.gwt("new", "invalid", "HEAD", "--full", ok=False)
+                self.assertIn("requireDiskAdmission must be a boolean", result.stderr)
+        self.assertEqual(self.admission_calls(), [])
+
+        for command in ("finish-status", "resume", "recover-missing", "cancel", "release"):
+            with self.subTest(command=command):
+                target = self.home / ".codex/worktrees/example-project/existing"
+                result = self.gwt(command, "--worktree", str(target), ok=False)
+                self.assertEqual(result.returncode, 99, result.stderr)
+                self.assertNotIn("requireDiskAdmission", result.stderr)
+        self.assertEqual(self.admission_calls(), [])
+
+    def test_disk_admission_does_not_replace_external_storage_guard(self):
+        self.disk_admission_fixture([8 * 1024**3])
+        Path(self.env["WORKTREE_STORAGE_CONFIG"]).write_text('{}')
+        for required in (False, True):
+            self.configure()
+            config = self.home / ".config/gwt/storage.json"
+            policy = json.loads(config.read_text())
+            policy["requireDiskAdmission"] = required
+            config.write_text(json.dumps(policy))
+            result = self.gwt("new", "external-blocked", "HEAD", ok=False)
+            self.assertIn("required config missing or invalid", result.stderr)
+            self.assertEqual(self.admission_calls(), [])
+            self.assertFalse((self.home / ".codex/worktrees").exists())
 
     def test_local_only_branch_does_not_move(self):
         self.other_owner()
