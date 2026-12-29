@@ -398,7 +398,8 @@ set -g pane-border-status off
 set -g @tt_inbox_live '#{?#{||:#{==:#{@tt_attention_request},approve/#{pane_pid}},#{==:#{@tt_omp_state},permission}},Approval needed,#{?#{||:#{==:#{@tt_attention_request},waiting/#{pane_pid}},#{==:#{@tt_omp_state},waiting}},Ready for input,}}'
 set -g @tt_inbox_item '#{?pane_dead,#{?#{||:#{m/r:^(CODEX|CLAUDE|OMP)$,#{@tt_agent_kind}},#{m/r:^(waiting|approve)/#{pane_pid}$,#{@tt_attention_request}}},Exited,},#{E:@tt_inbox_live}}'
 set -g @tt_inbox_count '#{n:#{W:#{P:#{?#{E:@tt_inbox_item},x,}}}}'
-set -g @tt_inbox_total '#{e|+|:#{E:@tt_inbox_count},#{?@tt_inbox_tasks,#{@tt_inbox_tasks},0}}'
+set -g @tt_inbox_cached_count '#(exec tmux -N -S #{q:socket_path} display-message -p -t #{q:session_id}: "##{E:@tt_inbox_count}" 2>/dev/null)'
+set -g @tt_inbox_total '#{e|+|:#{?#{m/r:^[0-9]+$,#{E:@tt_inbox_cached_count}},#{E:@tt_inbox_cached_count},0},#{?@tt_inbox_tasks,#{@tt_inbox_tasks},0}}'
 set -g @tt_inbox_badge '#[range=user|tt-inbox,fg=#e0af68,bg=#1a1b26,bold] Inbox#{?#{!=:#{E:@tt_inbox_total},0}, #{E:@tt_inbox_total},} #[range=right,none]'
 set -g @tt_inbox_label '#{?#{E:@tt_inbox_item},#{E:@tt_inbox_item} · #{?#{!=:#{@tt_base_title},},#{@tt_base_title},#{pane_title}},}'
 set -g @tt_inbox_open "if-shell 'test -x \"\$HOME/bin/tt-inbox\"' { run-shell -b '\"\$HOME/bin/tt-inbox\" --socket ##{q:socket_path} --session ##{q:session_id} --pane ##{q:pane_id} --client ##{q:client_name} menu' } { if-shell -F '##{E:@tt_inbox_count}' { choose-tree -N -f '##{&&:##{==:##{session_id},#{session_id}},##{E:@tt_inbox_item}}' -F '##{E:@tt_inbox_label}' } { display-message 'Attention inbox is clear' } }"

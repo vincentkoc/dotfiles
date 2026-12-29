@@ -476,7 +476,8 @@ install.sh                                  # Dependency installer
 ## Cockpit Inbox
 
 Click **Inbox** in the status bar or press **Prefix + Shift-I**. Input requests,
-reviews and handoffs share the same list.
+reviews and handoffs share the same list. The badge refreshes the pane count in
+the background. Opening the Inbox reads current pane state.
 
 Track a pull request from its pane with `tt inbox review <PR URL>`.
 The row shows the last observed status. Open it to refresh GitHub review

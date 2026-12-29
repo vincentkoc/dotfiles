@@ -176,12 +176,14 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(order(), ["L02", "L01", "OPS", "OPS"])
 
     def test_attention_inbox_badge_and_exact_pane_jump(self):
+        self.tmux("set-environment", "-g", "PATH", f"{Path(TMUX).parent}:{self.env['PATH']}")
         subprocess.run(
             [str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
             env=self.env, capture_output=True, text=True, check=True, timeout=5,
         )
         self.tmux("set-option", "-g", "mouse", "on")
         self.tmux("set-option", "-g", "status-position", "top")
+        self.tmux("set-option", "-g", "status-interval", "1")
         self.tmux("set-option", "-g", "status-right", "#{E:@tt_inbox_badge} SAVE")
         self.tmux("bind-key", "-T", "root", "MouseDown1StatusRight",
                   "set-option", "-g", "@fixture_save_clicked", "1")
@@ -283,13 +285,13 @@ class MenuTests(unittest.TestCase):
         ghx.chmod(0o700)
 
         def tt(pane, *args, check=True):
-            result = subprocess.run([str(ROOT / "bin/tt"), "inbox", "--pane", pane, *args],
+            result = subprocess.run(["/bin/bash", str(ROOT / "bin/tt"), "inbox", "--pane", pane, *args],
                                     cwd=repo, env=self.env, capture_output=True, text=True, timeout=8)
             if check:
                 self.assertEqual(result.returncode, 0, result.stderr)
             return result
 
-        subprocess.run([str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+        subprocess.run(["/bin/bash", str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
                        env=self.env, capture_output=True, text=True, check=True, timeout=5)
         self.tmux("set-option", "-g", "status-position", "top")
         self.tmux("set-option", "-g", "mouse", "on")
