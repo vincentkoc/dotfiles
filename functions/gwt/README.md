@@ -729,6 +729,13 @@ directory for durable agent-created proof repositories, not every temporary file
 
 ## Tracked-file checkout sharing
 
+Choose the checkout size before creating a worktree. Use a sparse profile for
+focused edits. If a build or source sync requires every tracked path, start
+with `gwt new <branch> <start-point> --full --finish-managed` on the managed
+route. Budget for a full native checkout even when sharing is available.
+`gwt sparse add` and `gwt sparse full` use Git directly. Newly included files
+can take private space because GWT only seeds an empty checkout.
+
 New worktrees try copy-on-write sharing for tracked regular files, including
 `.agents`. GWT selects one checkout on the destination volume. Each cloned file
 must match the requested commit's blob before Git refreshes its index entry.
@@ -766,8 +773,12 @@ Existing worktrees are never converted or rewritten.
 Set `DOTFILES_GWT_COW=0` for native creation, `agents` to share only `.agents`,
 or `all` (the default) to share every eligible tracked file. The older
 `DOTFILES_GWT_AGENT_COW=0|1` override is respected when the new setting is absent.
-Sharing output reports cloned
-file count and logical bytes; it does not measure exclusive physical savings.
+The sharing report counts cloned files and logical bytes. `scope: all` includes
+regular files across the repository, subject to the selected profile.
+`sparse_omitted_files` counts regular files in that scope excluded by the
+profile, separately from `skipped_files` during cloning. A full profile omits
+zero. If GWT cannot determine sparse membership, it reports `null`.
+These counts do not measure exclusive physical savings.
 No additional persistent cache, symlinked skill directory, or immutable donor
 is required.
 

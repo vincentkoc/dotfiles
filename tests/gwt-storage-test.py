@@ -619,6 +619,8 @@ class StorageTest(unittest.TestCase):
                 result = self.gwt("new", profile, "HEAD", "--profile", profile)
                 report = next(json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"checkout_sharing"'))
                 self.assertEqual(report["cloned_files"], 2 if present else 0)
+                self.assertEqual(report["sparse_omitted_files"], 0 if present else 2)
+                self.assertEqual(report["skipped_files"], 0)
                 target = self.home / ".codex/worktrees/example-project" / profile
                 self.assertEqual((target / ".agents/skills/example/SKILL.md").exists(), present)
                 self.assertEqual(self.git(target, "status", "--porcelain"), "")
@@ -657,9 +659,33 @@ class StorageTest(unittest.TestCase):
         result = self.gwt("new", "selected", "HEAD", "--profile", "selected")
         report = next(json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"checkout_sharing"'))
         self.assertEqual(report["cloned_files"], 4)
+        self.assertEqual(report["sparse_omitted_files"], 1)
+        self.assertEqual(report["skipped_files"], 0)
         target = self.home / ".codex/worktrees/example-project/selected"
         self.assertFalse((target / ".agents/skills/example/tool").exists())
         self.assertEqual(self.git(target, "status", "--porcelain"), "")
+
+        (profiles / "default.profile").write_text("selected\n")
+        result = self.gwt("new", "whole", "HEAD", "--full", "--finish-managed")
+        report = next(json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"checkout_sharing"'))
+        self.assertEqual(report["sparse_omitted_files"], 0)
+        self.assertEqual(report["cloned_files"], 5)
+        whole = self.home / ".codex/worktrees/example-project/whole"
+        self.assertTrue((whole / ".agents/skills/example/tool").is_file())
+        self.assertEqual(self.git(whole, "status", "--porcelain"), "")
+        self.assertFalse((target / ".agents/skills/example/tool").exists())
+
+    def test_unreadable_sparse_rules_leave_omission_count_unknown(self):
+        target = self.root / "unseeded"
+        self.git(self.repo, "worktree", "add", "--no-checkout", "--detach", str(target))
+        self.env["GWT_NEW_WORKTREE"] = str(target)
+        result = self.helper("checkout", "--source", self.repo, "--target", target,
+                             "--profile-file", self.root / "missing.patterns")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["fallback"], "native-sparse-rule-query-unavailable")
+        self.assertIsNone(report["sparse_omitted_files"])
+        self.assertEqual(self.git(target, "ls-files"), "")
+        self.assertEqual(list(target.iterdir()), [target / ".git"])
 
     @unittest.skipUnless(sys.platform == "darwin", "APFS fallback")
     def test_all_tracked_sharing_falls_back_when_clone_is_unsupported(self):
