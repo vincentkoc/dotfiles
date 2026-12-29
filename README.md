@@ -351,10 +351,12 @@ three columns and two rows.
 
 Snapshots include owner state and exit status; recovery still reads legacy
 eight-column files. They keep the task title set by `tt title`, falling back to
-the terminal title when no task title is set. Exited session IDs are retained
-only with matching saved server, pane and process-start evidence. Reaped owners
-without that evidence remain unresolved in the new snapshot; prior recovery
-history is preserved.
+the current terminal title when no task title is set. ASCII control characters
+in titles are recorded as spaces so each title fits on one TSV row. With
+autosave enabled, `tt title` saves the cockpit immediately. Exited session IDs
+are retained only with matching saved server, pane and process-start evidence.
+Reaped owners without that evidence remain unresolved in the new snapshot.
+Older snapshots remain in history.
 Snapshot history is unlimited by default (`TT_SNAPSHOT_HISTORY_MAX=-1`). Set a
 positive limit to prune older files, or `0` to stop recording new history without
 deleting existing files. The autosave timer inherits the same setting.

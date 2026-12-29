@@ -34,6 +34,8 @@ TT_WSL_BRIDGE_PENDING_PID=""
 TT_WSL_BRIDGE_PENDING_STARTTIME=""
 TT_WSL_BRIDGE_PENDING_NS=""
 TT_WSL_BRIDGE_PENDING_EXE=""
+# Pane labels are single-line. Match the snapshot writer and treat "0" as a title.
+TMUX_PANE_TITLE_FORMAT=$'#{s/[\001-\037\177]/ /:#{?#{!=:#{@tt_base_title},},#{@tt_base_title},#{pane_title}}}'
 
 agent_invocation() {
   [[ -n "${CODEX_THREAD_ID:-}" ||
@@ -1260,7 +1262,7 @@ apply_studio_pane_titles() {
   fi
 
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-status top
-  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#ff9e64,#9ece6a}}},bold]$agent_label#[default] #{?@tt_base_title,#{@tt_base_title},#{pane_title}} "
+  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#ff9e64,#9ece6a}}},bold]$agent_label#[default] $TMUX_PANE_TITLE_FORMAT "
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-style "fg=#292e42,bg=default"
   "$TMUX_BIN" set-window-option -t "$target" -q pane-active-border-style "fg=#7aa2f7,bg=default"
 }
@@ -1290,11 +1292,16 @@ set_agent_pane_title() {
   fi
   [[ -n "$target" && -n "$title" ]] || { echo "usage: tt title [target] <short title>" >&2; exit 2; }
 
-  "$TMUX_BIN" set-option -pt "$target" @tt_base_title "$title" 2>/dev/null || true
+  title="$(printf '%s' "$title" | LC_ALL=C tr '\001-\037\177' ' ')"
+  "$TMUX_BIN" set-option -pt "$target" @tt_base_title "$title" || return
   path="$("$TMUX_BIN" display-message -p -t "$target" '#{pane_current_path}' 2>/dev/null || true)"
   set_pane_git_label "$target" "$path"
-  "$TMUX_BIN" select-pane -t "$target" -T "$title" 2>/dev/null || true
-  write_agent_cockpit_state "$(agent_cockpit_state_file)" --quiet
+  "$TMUX_BIN" select-pane -t "$target" -T "${title//#/##}" || return
+  if [[ -e "$(agent_autosave_off_dir)" ]]; then
+    write_agent_cockpit_state "$(agent_cockpit_state_file)" --quiet
+  else
+    autosave_snapshot_cycle
+  fi
 }
 
 sync_agent_pane_context() {
@@ -2548,11 +2555,10 @@ human_age() {
   fi
 }
 
-manifest_value_for() {
+manifest_title_for() {
   local manifest="$1"
   local wanted_session="$2"
   local wanted_pane="$3"
-  local wanted_field="$4"
   local session pane dir title command rows
 
   [[ -f "$manifest" ]] || return 0
@@ -2563,17 +2569,7 @@ manifest_value_for() {
   while IFS=$'\034' read -r session pane dir title command || [[ -n "${session:-}" ]]; do
     [[ -n "${session:-}" && "${session:0:1}" != "#" ]] || continue
     [[ "$session" == "$wanted_session" && "$pane" == "$wanted_pane" ]] || continue
-    case "$wanted_field" in
-      dir)
-        printf '%s\n' "$dir"
-        ;;
-      title)
-        printf '%s\n' "$title"
-        ;;
-      command)
-        printf '%s\n' "$command"
-        ;;
-    esac
+    printf '%s\n' "$title"
     return 0
   done < <(printf '%s\n' "$rows")
 }
@@ -2606,19 +2602,19 @@ apply_agent_manifest_metadata() {
 }
 
 collect_agent_cockpit_state() {
-  local seed panes session profile window pane window_panes dir start_command current_command live_title base_title seed_title seed_command command title
+  local seed panes session profile window pane window_panes dir title
   seed="$(agent_cockpit_manifest)"
   if [[ "$seed" == "$(agent_cockpit_state_file)" ]]; then
     seed="$(agent_cockpit_seed_manifest)"
   fi
 
-  if ! panes="$("$TMUX_BIN" list-panes -a -F '#{session_name}	#{@tt_profile}	#{window_index}	#{pane_index}	#{window_panes}	#{pane_current_path}	#{pane_start_command}	#{pane_current_command}	#{pane_title}	#{@tt_base_title}' 2>/dev/null | tsv_records 10)"; then
+  if ! panes="$("$TMUX_BIN" list-panes -a -F "#{session_name}	#{@tt_profile}	#{window_index}	#{pane_index}	#{window_panes}	#{pane_current_path}	$TMUX_PANE_TITLE_FORMAT" 2>/dev/null | tsv_records 7)"; then
     printf 'tt snapshot failed: could not list tmux panes\n' >&2
     return 1
   fi
 
   printf '# session\tpane\tdir\ttitle\tcommand\n'
-  while IFS=$'\034' read -r session profile window pane window_panes dir start_command current_command live_title base_title || [[ -n "${session:-}" ]]; do
+  while IFS=$'\034' read -r session profile window pane window_panes dir title || [[ -n "${session:-}" ]]; do
     [[ -n "${session:-}" ]] || continue
     [[ "$session" != ttm-* ]] || continue
     [[ "$profile" != "ops" ]] || continue
@@ -2627,24 +2623,13 @@ collect_agent_cockpit_state() {
     # The legacy agent manifest has no window column. Never alias later windows.
     [[ "$window" == "1" ]] || continue
 
-    seed_title="$(manifest_value_for "$seed" "$session" "$pane" title)"
-    seed_command="$(manifest_value_for "$seed" "$session" "$pane" command)"
-
-    if [[ -n "$base_title" ]]; then
-      title="$base_title"
-    elif [[ -z "$seed_command" && "$current_command" == "zsh" && -n "$live_title" && "$live_title" != "zsh" ]]; then
-      title="$live_title"
-    elif [[ -n "$seed_title" ]]; then
-      title="$seed_title"
-    elif [[ -n "$live_title" ]]; then
-      title="$live_title"
-    else
-      title="$(fallback_title_for_path "$dir")"
+    if [[ -z "$title" ]]; then
+      title="$(manifest_title_for "$seed" "$session" "$pane")" || return
+      [[ -n "$title" ]] || title="$(fallback_title_for_path "$dir")"
     fi
 
     # The publisher supplies canonical commands from exact live session metadata.
-    command=""
-    printf '%s\t%s\t%s\t%s\t%s\n' "$session" "$pane" "$dir" "$title" "$command"
+    printf '%s\t%s\t%s\t%s\t\n' "$session" "$pane" "$dir" "$title"
   done < <(printf '%s\n' "$panes")
 }
 

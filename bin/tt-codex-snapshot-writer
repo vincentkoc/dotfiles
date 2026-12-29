@@ -168,10 +168,9 @@ SID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
 PANE_FORMAT = (
-    "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t"
-    # Match the pane border: an agent's transient title must not replace the
-    # operator's task title in recovery snapshots.
-    "#{pane_tty}\t#{?@tt_base_title,#{@tt_base_title},#{pane_title}}\t"
+    "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t"
+    # Match tt's pane border and remove record separators before parsing.
+    "#{s/[\x01-\x1f\x7f]/ /:#{?#{!=:#{@tt_base_title},},#{@tt_base_title},#{pane_title}}}\t"
     "#{pane_current_command}\t#{pane_current_path}\t"
     "#{pane_dead}\t#{pane_dead_status}"
 )
@@ -2640,7 +2639,8 @@ def _recover_cold(schema, source, selector, expected_running):
         if kind == "TT-OMP-SESSION":
             kind = "OMP"
         checked(["set-option", "-pt", pane, "@tt_agent_kind", kind])
-        checked(["select-pane", "-t", pane, "-T", title])
+        # tmux expands formats in -T. Saved title text must stay literal.
+        checked(["select-pane", "-t", pane, "-T", title.replace("#", "##")])
         if command:
             pending.append((pane, gate, command, cwd))
 

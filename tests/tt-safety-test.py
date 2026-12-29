@@ -3099,13 +3099,14 @@ class ShellRecordFeedTests(unittest.TestCase):
 
     def collector(self, rows):
         return self.shell(
-            ["tsv_records", "manifest_value_for", "fallback_title_for_path",
+            ["tsv_records", "manifest_title_for", "fallback_title_for_path",
              "collect_agent_cockpit_state"],
             """
 agent_cockpit_manifest() { printf '%s\\n' "$MANIFEST"; }
 agent_cockpit_state_file() { printf '%s\\n' /fixture/unused; }
 fake_tmux() { [[ "$1" == list-panes ]]; printf '%s' "$PANE_ROWS"; }
 TMUX_BIN=fake_tmux
+TMUX_PANE_TITLE_FORMAT=pane-title
 collect_agent_cockpit_state
 """, PANE_ROWS=rows,
         )
@@ -3162,9 +3163,8 @@ apply_pane_marker_style %7 violet
 
     def test_collector_preserves_large_rows_empty_fields_and_filters(self):
         title = "worker " + "x" * 4096
-        selected = ["fixture", "studio", "1", "1", "2", "/fixture/work dir",
-                    "never execute; false", "zsh", "live", title]
-        rows = [selected, ["empty", "", "1", "2", "6", "/fixture/empty", "", "sh", "", ""]]
+        selected = ["fixture", "studio", "1", "1", "2", "/fixture/work dir", title]
+        rows = [selected, ["empty", "", "1", "2", "6", "/fixture/empty", ""]]
         for field, value in ((0, "ttm-hidden"), (1, "ops"), (1, "mobile"), (2, "2")):
             excluded = selected.copy()
             excluded[field] = value
@@ -3174,25 +3174,23 @@ apply_pane_marker_style %7 violet
         self.assert_ok(self.collector("".join("\t".join(row) + "\n" for row in rows)), expected)
 
     def test_collector_rejects_malformed_late_row_before_emitting_header(self):
-        valid = "fixture\tstudio\t1\t1\t6\t/fixture\t\tsh\t" + "x" * 4096 + "\t\n"
-        for invalid in ("bad\trow\n", "bad\rfield\tstudio\t1\t1\t6\t/fixture\t\tsh\t\t\n",
-                        "bad\x1cfield\tstudio\t1\t1\t6\t/fixture\t\tsh\t\t\n"):
+        valid = "fixture\tstudio\t1\t1\t6\t/fixture\t" + "x" * 4096 + "\n"
+        for invalid in ("bad\trow\n", "bad\rfield\tstudio\t1\t1\t6\t/fixture\t\n",
+                        "bad\x1cfield\tstudio\t1\t1\t6\t/fixture\t\n"):
             with self.subTest(invalid=invalid):
                 result = self.collector(valid + invalid)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("invalid snapshot fields", result.stderr)
 
-    def test_manifest_lookup_keeps_empty_fields_and_early_return(self):
+    def test_manifest_title_lookup_keeps_empty_fields_and_early_return(self):
         title = "seed " + "x" * 4096
         self.manifest.write_text(f"fixture\t1\t/fixture/work dir\t{title}\t\n" * 8)
-        for field, expected in (("dir", "/fixture/work dir\n"), ("title", title + "\n"), ("command", "\n")):
-            with self.subTest(field=field):
-                result = self.shell(
-                    ["tsv_records", "manifest_value_for"],
-                    'manifest_value_for "$MANIFEST" fixture 1 "$FIELD"\n', FIELD=field,
-                )
-                self.assert_ok(result, expected)
+        result = self.shell(
+            ["tsv_records", "manifest_title_for"],
+            'manifest_title_for "$MANIFEST" fixture 1\n',
+        )
+        self.assert_ok(result, title + "\n")
 
     def test_manifest_metadata_keeps_assignments_in_current_shell(self):
         rows = [f"fixture\t{i}\t/fixture/work dir\t{'x' * 100}\t" for i in range(1, 41)]
