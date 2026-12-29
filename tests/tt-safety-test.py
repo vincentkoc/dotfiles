@@ -1359,7 +1359,10 @@ class OutsideInventoryTests(Fixture):
             def record():
                 locked("history")
                 archive(self.source, history)
-            def agent_records(args, **kwargs):
+            def tmux_records(args, **kwargs):
+                if args[1:3] == ["list-windows", "-a"]:
+                    locked("windows")
+                    return "cockpit:1\t@2\tops\n"
                 locked("agent records")
                 self.assertEqual(args[-1], "snapshot-records")
                 return ""
@@ -1371,13 +1374,14 @@ class OutsideInventoryTests(Fixture):
                 writer, "collect_markers", return_value={rows[0][0]: "default"}
             ), patch.object(writer, "write_snapshot", side_effect=publish), patch.object(
                 writer, "record_snapshot_history", side_effect=record
-            ), patch.object(writer, "run", side_effect=agent_records), patch.object(writer.signal, "setitimer"):
+            ), patch.object(writer, "run", side_effect=tmux_records), patch.object(writer.signal, "setitimer"):
                 self.assertEqual(writer.main(), 0)
                 self.assertEqual(optional.call_count, 1)
-            expected = ["identity", "rows", "outside", "identity", "publish", "history"]
+            expected = ["identity", "rows", "outside", "identity", "windows", "publish", "history"]
             self.assertEqual(events, (["agent records"] if autosave else []) + expected)
             text = self.source.read_text()
             self.assertEqual(writer.parse_snapshot_rows(text), rows)
+            self.assertEqual(writer.saved_window_names(text), {"cockpit:1": "ops"})
             self.assertEqual(len(list(history.iterdir())), 1)
             self.assertEqual(next(history.iterdir()).read_text(), text)
             with writer.acquire_snapshot_lock():
@@ -2369,6 +2373,8 @@ fi
         ), patch.object(writer, "OUTPUT", codex), patch.object(
             writer, "run", return_value=f"factory2\t1\t{self.cwd}\tworker\t\n"
         ), patch.object(writer, "restore_identity", return_value=self.identity), patch.object(
+            writer, "collect_window_names", return_value={"factory2:1": "main", "cockpit:1": "ops"}
+        ), patch.object(
             writer, "write_snapshot", side_effect=publish
         ), patch.object(writer, "record_snapshot_history", side_effect=archive), patch.object(
             writer.signal, "signal"
@@ -2686,6 +2692,7 @@ class LinkedPaneTests(Fixture):
         with patch.object(writer, "AUTOSAVE", False), patch.object(writer, "AGENT_ONLY", False), \
              patch.object(writer, "restore_identity", return_value=self.identity), \
              patch.object(writer, "build_rows", return_value=rows), \
+             patch.object(writer, "run", return_value="cockpit:1\t@2\tops\nlinked:2\t@2\tops\n"), \
              patch.object(writer, "write_snapshot", side_effect=lambda rows, header:
                           write_snapshot(rows, self.source, header)), \
              patch.object(writer, "record_snapshot_history", side_effect=lambda:
@@ -2694,6 +2701,7 @@ class LinkedPaneTests(Fixture):
             self.assertEqual(writer.main(), 0)
             first = self.source.read_bytes()
             self.assertEqual(writer.parse_snapshot_rows(first.decode()), rows)
+            self.assertEqual(writer.saved_window_names(first.decode()), {"cockpit:1": "ops", "linked:2": "ops"})
             self.assertEqual(writer.saved_restore_identity(first.decode()), self.identity)
             self.assertEqual(len(list(history.glob("*.tsv"))), 1)
             self.assertEqual(writer.main(), 0)

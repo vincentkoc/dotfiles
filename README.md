@@ -357,6 +357,9 @@ autosave enabled, `tt title` saves the cockpit immediately. Exited session IDs
 are retained only with matching saved server, pane and process-start evidence.
 Reaped owners without that evidence remain unresolved in the new snapshot.
 Older snapshots remain in history.
+Cockpit snapshots also save each tmux window name by session and window index.
+Cold recovery restores the saved names. Older snapshots use the default
+`ops`, `L1`, `L2` sequence.
 Snapshot history is unlimited by default (`TT_SNAPSHOT_HISTORY_MAX=-1`). Set a
 positive limit to prune older files, or `0` to stop recording new history without
 deleting existing files. The autosave timer inherits the same setting.
