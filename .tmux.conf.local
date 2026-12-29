@@ -273,7 +273,7 @@ set -g status-style "fg=#565f89,bg=#1a1b26,none" #!important
 setw -g window-style "fg=#c0caf5,bg=#1a1b26" #!important
 setw -g window-active-style "fg=#c0caf5,bg=#1a1b26" #!important
 set -g status-left "#[fg=#15161e,bg=#ff9e64,bold] ❐ #S #[fg=#ff9e64,bg=#1a1b26,none] " #!important
-set -g status-right "#[fg=#565f89,bg=#1a1b26]#{?client_prefix,⌨ ,  }#{?mouse,↗ ,  }#{?session_many_attached,⚇ ,}#{?pane_synchronized,⚏ ,}#[fg=#9ece6a,bg=#1a1b26,none]#[fg=#1a1b26,bg=#9ece6a,bold] CX SAVE #[fg=#f7768e,bg=#9ece6a,none]#[fg=#c0caf5,bg=#f7768e,bold] %R %d %b #{user}@#{?@tt_host,#{@tt_host},#h} " #!important
+set -g status-right "#{E:@tt_inbox_badge}#[fg=#565f89,bg=#1a1b26]#{?client_prefix,⌨ ,  }#{?mouse,↗ ,  }#{?session_many_attached,⚇ ,}#{?pane_synchronized,⚏ ,}#[fg=#9ece6a,bg=#1a1b26,none]#[fg=#1a1b26,bg=#9ece6a,bold] CX SAVE #[fg=#f7768e,bg=#9ece6a,none]#[fg=#c0caf5,bg=#f7768e,bold] %R %d %b #{user}@#{?@tt_host,#{@tt_host},#h} " #!important
 setw -g window-status-separator "" #!important
 setw -g window-status-format "#[fg=#1a1b26,bg=#1a1b26,none]#[fg=#565f89,bg=#1a1b26,none] #I #W #[fg=#1a1b26,bg=#1a1b26,none]" #!important
 setw -g window-status-current-format "#[fg=#1a1b26,bg=#7aa2f7,none]#[fg=#1a1b26,bg=#7aa2f7,bold] #I #W #[fg=#7aa2f7,bg=#1a1b26,none]" #!important
@@ -395,27 +395,33 @@ set -ga terminal-features ",xterm*:extkeys"
 set -g pane-border-status off
 
 # Cockpit windows use the same grid and titles as their initial windows.
+set -g @tt_inbox_live '#{?#{||:#{==:#{@tt_attention_request},approve/#{pane_pid}},#{==:#{@tt_omp_state},permission}},Approval needed,#{?#{||:#{==:#{@tt_attention_request},waiting/#{pane_pid}},#{==:#{@tt_omp_state},waiting}},Ready for input,}}'
+set -g @tt_inbox_item '#{?pane_dead,#{?#{||:#{m/r:^(CODEX|CLAUDE|OMP)$,#{@tt_agent_kind}},#{m/r:^(waiting|approve)/#{pane_pid}$,#{@tt_attention_request}}},Exited,},#{E:@tt_inbox_live}}'
+set -g @tt_inbox_count '#{n:#{W:#{P:#{?#{E:@tt_inbox_item},x,}}}}'
+set -g @tt_inbox_badge '#[range=user|tt-inbox,fg=#e0af68,bg=#1a1b26,bold] #{?#{E:@tt_inbox_count},#{E:@tt_inbox_count} need you,Inbox} #[range=right,none]'
+set -g @tt_inbox_label '#{?#{E:@tt_inbox_item},#{E:@tt_inbox_item} · #{?#{!=:#{@tt_base_title},},#{@tt_base_title},#{pane_title}},}'
+set -g @tt_inbox_open "if-shell -F '##{E:@tt_inbox_count}' { choose-tree -N -f '##{&&:##{==:##{session_id},#{session_id}},##{E:@tt_inbox_item}}' -F '##{E:@tt_inbox_label}' } { display-message 'Attention inbox is clear' }"
 bind c run-shell -b "TT_OPERATOR_TMUX_SCOPE=new-window:#{q:socket_path}:'#{session_id}':#{window_id} \"\$HOME/bin/tt\" new-window --socket #{q:socket_path} --target #{pane_id}" #!important
 bind -T root MouseDown1Status if-shell -F '#{==:#{mouse_status_range},window}' {
     set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
     switch-client -t =
     switch-client -T tt-tab-drag
-} { switch-client -t = }
+} { if-shell -F '#{==:#{mouse_status_range},tt-inbox}' { run-shell -C '#{E:@tt_inbox_open}' } { switch-client -t = } }
 bind -T root SecondClick1Status if-shell -F '#{==:#{mouse_status_range},window}' {
     set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
     switch-client -t =
     switch-client -T tt-tab-drag
-} { switch-client -t = }
+} { if-shell -F '#{==:#{mouse_status_range},tt-inbox}' { run-shell -C '#{E:@tt_inbox_open}' } { switch-client -t = } }
 bind -T root DoubleClick1Status if-shell -F '#{==:#{mouse_status_range},window}' {
     set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
     switch-client -t =
     switch-client -T tt-tab-drag
-} { switch-client -t = }
+} { if-shell -F '#{==:#{mouse_status_range},tt-inbox}' { run-shell -C '#{E:@tt_inbox_open}' } { switch-client -t = } }
 bind -T root TripleClick1Status if-shell -F '#{==:#{mouse_status_range},window}' {
     set-option -F @tt_tab_drag '#{client_pid} #{window_index}.#{window_id}'
     switch-client -t =
     switch-client -T tt-tab-drag
-} { switch-client -t = }
+} { if-shell -F '#{==:#{mouse_status_range},tt-inbox}' { run-shell -C '#{E:@tt_inbox_open}' } { switch-client -t = } }
 bind -T tt-tab-drag MouseDrag1Status switch-client -T tt-tab-drag
 bind -T tt-tab-drag MouseDrag1StatusDefault switch-client -T tt-tab-drag
 bind -T tt-tab-drag MouseDrag1StatusLeft switch-client -T tt-tab-drag

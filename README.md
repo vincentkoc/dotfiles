@@ -434,6 +434,11 @@ report the locked values, including `ssh:expose_auth_info=no` and
 
 ## Tmux Menus
 
+Click **Inbox** beside **CX SAVE** to open the current session’s attention list.
+It shows agents ready for input, approval requests, and retained exited agent
+panes. Select a pane to jump to it. Pane colors and markers are independent of
+these signals.
+
 Click a window tab to select it or drag it onto another tab to swap their
 positions. Click the session label at the left of the status bar to open the
 window picker. Right-click a tab for rename and window actions. Drag swapping

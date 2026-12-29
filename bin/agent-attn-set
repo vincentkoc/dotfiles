@@ -46,11 +46,25 @@ for ((depth=0; depth<128 && ancestor>1 && ancestor!=pane_pid; depth++)); do
 done
 [[ "$ancestor" == "$pane_pid" ]] || exit 0
 
-format='#{pid}|#{pane_id}|#{pane_pid}|#{@tt_marker}|#{window-style}|#{window-active-style}'
+format='#{pid}|#{pane_id}|#{pane_pid}|#{@tt_marker}|#{window-style}|#{window-active-style}|#{@tt_attention_request}'
 details="$("${tmux_command[@]}" display-message -p -t "$pane" "$format" 2>/dev/null)" || exit 0
-IFS='|' read -r actual_server actual_pane actual_pid marker old_style old_active extra <<<"$details"
+IFS='|' read -r actual_server actual_pane actual_pid marker old_style old_active old_request extra <<<"$details"
 [[ "$actual_server" == "$server" && "$actual_pane" == "$pane" &&
    "$actual_pid" == "$pane_pid" && -z "$extra" ]] || exit 0
+
+# Record the agent event even when a user marker owns the pane appearance.
+request=
+[[ "$state" == reset ]] || request="$state/$pane_pid"
+identity_guard="#{&&:#{==:#{pid},$server},#{&&:#{==:#{pane_id},$pane},#{&&:#{==:#{pane_pid},$pane_pid},#{==:#{pane_dead},0}}}}"
+if [[ "$request" != "$old_request" ]]; then
+  if [[ -n "$request" ]]; then
+    inbox_command="set-option -pt $pane @tt_attention_request '$request'"
+  else
+    inbox_command="set-option -pqu -t $pane @tt_attention_request"
+  fi
+  "${tmux_command[@]}" if-shell -F -t "$pane" "$identity_guard" "$inbox_command" >/dev/null 2>&1 || true
+fi
+
 # Explicit user markers and custom styles/titles are not owned by this hook.
 [[ -z "$marker" ]] || exit 0
 # No -A: an inherited/global value is not proof that this hook owns the pane.
@@ -98,7 +112,7 @@ else
 fi
 
 # Recheck the target inside tmux's command queue before applying pane-only options.
-guard="#{&&:#{==:#{pid},$server},#{&&:#{==:#{pane_id},$pane},#{&&:#{==:#{pane_pid},$pane_pid},#{==:#{@tt_marker},}}}}"
+guard="#{&&:$identity_guard,#{==:#{@tt_marker},}}"
 [[ "$old_style$old_active" != *[!a-zA-Z0-9#=,.\ _-]* ]] || exit 0
 old_style="${old_style//,/#,}"
 old_active="${old_active//,/#,}"

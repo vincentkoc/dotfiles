@@ -170,6 +170,74 @@ class MenuTests(unittest.TestCase):
         self.wait(lambda: self.tmux("list-clients", "-F", "#{client_key_table}").strip() == "root")
         self.assertEqual(order(), ["L02", "L01", "OPS", "OPS"])
 
+    def test_attention_inbox_badge_and_exact_pane_jump(self):
+        subprocess.run(
+            [str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+            env=self.env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        self.tmux("set-option", "-g", "mouse", "on")
+        self.tmux("set-option", "-g", "status-position", "top")
+        self.tmux("set-option", "-g", "status-right", "#{E:@tt_inbox_badge} SAVE")
+        self.tmux("bind-key", "-T", "root", "MouseDown1StatusRight",
+                  "set-option", "-g", "@fixture_save_clicked", "1")
+        self.tmux("refresh-client", "-t", self.client)
+
+        def click(x, y=1):
+            os.write(self.master, f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
+
+        self.output("Inbox")
+        click(91)
+        self.output("Attention inbox is clear")
+        self.assertEqual(self.tmux("display-message", "-p", "#{pane_in_mode}").strip(), "0")
+
+        self.tmux("split-window", "-h", "-t", self.other, "sleep 120")
+        self.tmux("select-window", "-t", self.pane)
+        self.tmux("set-option", "-pt", self.other, "@tt_marker", "blue")
+        self.tmux("set-option", "-pt", self.other, "window-style", "bg=blue")
+        self.tmux(
+            "respawn-pane", "-k", "-t", self.other, "/bin/sh", "-c",
+            'PATH="$2:$PATH" /bin/bash "$1" waiting codex; exec sleep 120',
+            "sh", str(ROOT / "bin/agent-attn-set"), str(Path(TMUX).parent),
+        )
+        pid = self.tmux("display-message", "-p", "-t", self.other, "#{pane_pid}").strip()
+        self.wait(lambda: self.tmux("show-options", "-pt", self.other, "-qv", "@tt_attention_request")
+                  .strip() == f"waiting/{pid}")
+        self.assertEqual(self.tmux("show-options", "-pt", self.other, "-qv", "window-style").strip(), "bg=blue")
+        self.tmux("set-option", "-pt", self.other, "@tt_base_title", "ready worker")
+        self.tmux("set-option", "-pt", self.pane, "@tt_attention_request", "waiting/1")
+
+        approval = self.tmux("new-window", "-d", "-t", "fixture:",
+                             "-P", "-F", "#{pane_id}", "sleep 120").strip()
+        self.tmux("set-option", "-pt", approval, "@tt_omp_state", "permission")
+        self.tmux("set-option", "-pt", approval, "@tt_base_title", "approval worker")
+        self.tmux("set-option", "-gw", "remain-on-exit", "on")
+        exited = self.tmux("new-window", "-d", "-t", "fixture:",
+                           "-P", "-F", "#{pane_id}", "exit 7").strip()
+        self.wait(lambda: self.tmux("display-message", "-p", "-t", exited, "#{pane_dead}").strip() == "1")
+        self.tmux("set-option", "-pt", exited, "@tt_agent_kind", "CODEX")
+        self.tmux("set-option", "-pt", exited, "@tt_base_title", "exited worker")
+
+        self.tmux("refresh-client", "-t", self.client)
+        self.output("3 need you")
+        click(89)
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_mode}").strip() == "tree-mode")
+        screen = bytearray()
+
+        def picker_rendered():
+            if select.select([self.master], [], [], 0.03)[0]:
+                screen.extend(os.read(self.master, 65536))
+            return all(label in screen for label in (b"ready worker", b"approval worker", b"exited worker"))
+
+        self.wait(picker_rendered)
+        item = re.search(rb"\(([0-9A-Za-z])\)[^\n]*ready worker", screen)
+        self.assertIsNotNone(item, bytes(screen))
+        os.write(self.master, item.group(1))
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_id}").strip() == self.other)
+
+        time.sleep(0.35)
+        click(98)
+        self.wait(lambda: self.tmux("show-options", "-gqv", "@fixture_save_clicked").strip() == "1")
+
     def menu(self, target, key):
         self.drain()
         child = subprocess.Popen(
