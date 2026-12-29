@@ -1,5 +1,6 @@
 """Menu safety on a disposable server, HOME and PTY; never use the default socket."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -88,7 +89,10 @@ class MenuTests(unittest.TestCase):
             if select.select([self.master], [], [], 0.03)[0]:
                 data.extend(os.read(self.master, 65536))
             return text.encode() in data
-        self.wait(received)
+        try:
+            self.wait(received)
+        except AssertionError as exc:
+            raise AssertionError(f"expected {text!r} in terminal output {bytes(data[-2000:])!r}") from exc
 
     def drain(self):
         while select.select([self.master], [], [], 0)[0]:
@@ -130,6 +134,7 @@ class MenuTests(unittest.TestCase):
         self.wait(lambda: active_name() == "L01")
         self.assertEqual(order(), ["OPS", "L01", "L02"])
 
+        time.sleep(0.35)
         mouse(0, 8)
         drag_client = "#{client_key_table}:#{@tt_tab_drag}"
         source = self.tmux("display-message", "-p", "-t", self.pane, "#{window_id}").strip()
@@ -218,7 +223,7 @@ class MenuTests(unittest.TestCase):
         self.tmux("set-option", "-pt", exited, "@tt_base_title", "exited worker")
 
         self.tmux("refresh-client", "-t", self.client)
-        self.output("3 need you")
+        self.output("Inbox 3")
         click(89)
         self.wait(lambda: self.tmux("display-message", "-p", "#{pane_mode}").strip() == "tree-mode")
         screen = bytearray()
@@ -237,6 +242,105 @@ class MenuTests(unittest.TestCase):
         time.sleep(0.35)
         click(98)
         self.wait(lambda: self.tmux("show-options", "-gqv", "@fixture_save_clicked").strip() == "1")
+
+    def test_review_and_handoff_inbox(self):
+        self.tmux("rename-window", "-t", self.pane, "ops")
+        self.tmux("rename-window", "-t", self.other, "l2")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "tt-inbox").symlink_to(ROOT / "bin/tt-inbox")
+        path = os.pathsep.join(str(Path(shutil.which(tool)).parent) for tool in ("python3", "git", "tmux"))
+        self.env["PATH"] = path + os.pathsep + self.env["PATH"]
+        self.tmux("set-environment", "-g", "PATH", self.env["PATH"])
+        self.tmux("set-environment", "-g", "TT_TMUX_BIN", TMUX)
+        repo = self.root / "work tree"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], env=self.env, text=True).strip()
+
+        def commit(message):
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                "commit", "--allow-empty", "-qm", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q")
+        old = commit("reviewed")
+        head = commit("current")
+        url = "https://github.com/example/project/pull/482"
+        response = {"data": {"repository": {"pullRequest": {
+            "title": "API cleanup", "state": "OPEN", "isDraft": False,
+            "headRefOid": head, "baseRefOid": old, "reviewDecision": "REVIEW_REQUIRED",
+            "mergeStateStatus": "BLOCKED", "comments": {"nodes": []},
+            "reviews": {"nodes": [{"state": "APPROVED", "submittedAt": "2026-01-01",
+                                   "url": url + "#pullrequestreview-1", "commit": {"oid": old}}]},
+            "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": {"state": "SUCCESS"}}}]},
+        }}}}
+        payload = self.root / "response.json"
+        payload.write_text(json.dumps(response))
+        ghx = bin_dir / "ghx"
+        ghx.write_text('#!/bin/sh\ncat "$HOME/response.json"\n')
+        ghx.chmod(0o700)
+
+        def tt(pane, *args, check=True):
+            result = subprocess.run([str(ROOT / "bin/tt"), "inbox", "--pane", pane, *args],
+                                    cwd=repo, env=self.env, capture_output=True, text=True, timeout=8)
+            if check:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        subprocess.run([str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+                       env=self.env, capture_output=True, text=True, check=True, timeout=5)
+        self.tmux("set-option", "-g", "status-position", "top")
+        self.tmux("set-option", "-g", "mouse", "on")
+        self.tmux("set-option", "-g", "status-right", "#{E:@tt_inbox_badge}")
+        notes = self.root / "notes #1.txt"
+        notes.write_text("targeted test log")
+        handoff_args = ("handoff", "--to", "ops", "--title", "retry tests",
+                        "--next", "integrate", "--evidence-note", "targeted checks passed",
+                        "--evidence", str(notes))
+        item_id = tt(self.other, *handoff_args).stdout.strip()
+        self.assertIn("open Inbox from the ops window",
+                      tt(self.other, "accept", item_id, head, check=False).stderr)
+        review_id = tt(self.pane, "review", url).stdout.strip()
+        self.assertEqual(json.loads(tt(self.pane, "list").stdout)[0]["review"]["GitHub"]["state"], "stale")
+        self.tmux("refresh-client", "-t", self.client)
+        self.output("Inbox 2")
+        os.write(self.master, b"\x1b[<0;96;1M\x1b[<0;96;1m")
+        self.output("stale")
+        os.write(self.master, b"\r")
+        self.output("review required")
+        os.write(self.master, b"q")
+        self.output("ready for ops")
+        os.write(self.master, b"\x1b[B\r")
+        self.output("Accept handoff")
+        os.write(self.master, b"1")
+        self.output("targeted test log")
+        os.write(self.master, b"\r")
+        self.tmux("display-message", "-c", self.client, "fixture popup closed")
+        self.output("fixture popup closed")
+        # Run the same callbacks from a real client and verify native menu actions.
+        tt(self.pane, "--client", self.client, "details", item_id)
+        self.output("Accept handoff")
+        os.write(self.master, b"a")
+        self.output("accepted by ops")
+        self.assertEqual(json.loads(tt(self.pane, "list").stdout)[1]["head"], head)
+        self.assertEqual(json.loads(tt(self.pane, "list").stdout)[1]["done"], "accepted")
+        self.wait(lambda: self.tmux("display-message", "-p", "#{E:@tt_inbox_total}").strip() == "1")
+
+        item_id = tt(self.other, *handoff_args).stdout.strip()
+        commit("changed after handoff")
+        self.assertIn("different revision", tt(self.pane, "accept", item_id, head, check=False).stderr)
+        self.assertTrue(tt(self.pane, "accept", item_id, old, check=False).returncode)
+        tt(self.pane, "dismiss", review_id)
+        tt(self.other, "dismiss", item_id)
+        self.tmux("set-option", "-pt", self.other, "@tt_omp_state", "permission")
+        self.tmux("set-option", "-pt", self.other, "@tt_base_title", "new attention")
+        self.drain()
+        os.write(self.master, b"q")
+        self.output("Approval needed")
+        os.write(self.master, b"\r")
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_id}").strip() == self.other)
 
     def menu(self, target, key):
         self.drain()

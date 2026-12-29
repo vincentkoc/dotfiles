@@ -473,6 +473,29 @@ userscripts/                                # UserMonkey userscripts source
 install.sh                                  # Dependency installer
 ```
 
+## Cockpit Inbox
+
+Click **Inbox** in the status bar or press **Prefix + Shift-I**. Input requests,
+reviews and handoffs share the same list.
+
+Track a pull request from its pane with `tt inbox review <PR URL>`.
+The row shows the last observed status. Open it to refresh GitHub review
+evidence, checks and landing status. The review link identifies its source and
+reviewed commit. A missing reviewed base is shown as unverified. Use
+**Stop tracking** when the PR can leave your Inbox.
+
+Offer the current clean worktree to another window in the same session.
+
+```sh
+tt inbox handoff --to ops --title "retry tests" --next "integrate the fix" \
+  --evidence-note "targeted tests passed" --evidence /path/to/test.log
+```
+
+The receiving window can accept after `tt` verifies that the worktree still
+holds the offered commit. Acceptance records the receiving window and removes
+the row from the Inbox. `tt inbox list` includes accepted records. GitHub
+review gates and Git worktree ownership are managed by their existing tools.
+
 ## Linked Tmux Snapshots
 
 Snapshots retain every session/window context of a linked physical pane.

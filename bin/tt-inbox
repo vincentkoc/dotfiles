@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Local cockpit Inbox for agent attention, review evidence, and handoffs."""
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sqlite3
+import stat
+import subprocess
+import sys
+from urllib.parse import urlsplit
+import uuid
+
+
+PR_URL = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/([1-9][0-9]*)/?", re.ASCII)
+OBJECT_ID = re.compile(r"[a-f0-9]{40}")
+BOTS = {"clawsweeper", "openclaw-clawsweeper"}
+PR_QUERY = """
+query($owner:String!, $repo:String!, $number:Int!) {
+  repository(owner:$owner, name:$repo) {
+    pullRequest(number:$number) {
+      title state isDraft headRefOid baseRefOid reviewDecision mergeStateStatus
+      commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+      reviews(last:20) { nodes { state submittedAt url commit { oid } } }
+      comments(last:20) { nodes { author { __typename login } body updatedAt url } }
+    }
+  }
+}
+"""
+
+
+def run(*args, timeout=8, cwd=None):
+    return subprocess.run(args, cwd=cwd, timeout=timeout, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+
+
+def clean(value):
+    return "".join(c if c.isprintable() else " " for c in str(value)).strip()
+
+
+def short(value):
+    return value[:8] if value else "unknown"
+
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def github_review(pr, number):
+    head = pr["headRefOid"]
+    base = pr["baseRefOid"]
+    if not OBJECT_ID.fullmatch(head) or not OBJECT_ID.fullmatch(base):
+        raise ValueError("GitHub did not return an exact PR revision")
+    entries = []
+    for review in pr["reviews"]["nodes"]:
+        if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED") and review.get("commit"):
+            result = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
+                      "COMMENTED": "commented"}[review["state"]]
+            entries.append((review["submittedAt"], "GitHub", result,
+                            review["commit"]["oid"], None, review["url"]))
+    for comment in pr["comments"]["nodes"]:
+        author = comment.get("author") or {}
+        if author.get("__typename") != "Bot" or author.get("login", "").removesuffix("[bot]") not in BOTS:
+            continue
+        markers = re.findall(r"^<!-- clawsweeper-verdict:([\w-]+) ([^>]+) -->$", comment["body"], re.M)
+        for verdict, attributes in markers:
+            attrs = dict(re.findall(r"(\w+)=([^\s]+)", attributes))
+            if attrs.get("item") == number and OBJECT_ID.fullmatch(attrs.get("sha", "")):
+                entries.append((attrs.get("reviewed_at", comment["updatedAt"]), "ClawSweeper",
+                                verdict.replace("-", " "), attrs["sha"], attrs.get("base_sha"), comment["url"]))
+
+    result = {"head": head, "base": base, "seen": stamp(), "title": pr["title"]}
+    for source in ("GitHub", "ClawSweeper"):
+        reviews = sorted((e for e in entries if e[1] == source), key=lambda e: e[0], reverse=True)
+        current = next((e for e in reviews if e[3] == head and e[4] in (None, base)), None)
+        if current or reviews:
+            _, _, verdict, reviewed_head, reviewed_base, url = current or reviews[0]
+            result[source] = {"state": verdict if current else "stale", "head": reviewed_head,
+                              "base": reviewed_base, "url": url}
+    nodes = pr["commits"]["nodes"]
+    commit = nodes[0]["commit"] if len(nodes) == 1 else {}
+    rollup = commit.get("statusCheckRollup") if commit.get("oid") == head else None
+    result["ci"] = {"SUCCESS": "passed", "FAILURE": "failed", "ERROR": "error",
+                    "PENDING": "pending", "EXPECTED": "expected"}.get((rollup or {}).get("state"), "unknown")
+    if pr["state"] != "OPEN":
+        result["landing"] = pr["state"].lower()
+    elif pr["isDraft"]:
+        result["landing"] = "draft"
+    elif pr["mergeStateStatus"] == "BLOCKED" and pr["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+        result["landing"] = {"REVIEW_REQUIRED": "review required",
+                             "CHANGES_REQUESTED": "changes requested"}[pr["reviewDecision"]]
+    else:
+        result["landing"] = (pr.get("mergeStateStatus") or "UNKNOWN").lower().replace("_", " ")
+    return result
+
+
+def fetch_review(url):
+    owner, repo, number = PR_URL.fullmatch(url).groups()
+    installed_ghx = Path.home() / "bin/ghx"
+    ghx = str(installed_ghx) if installed_ghx.is_file() else "ghx"
+    try:
+        data = json.loads(run(ghx, "--no-cache", "api", "graphql", "-f", f"query={PR_QUERY}",
+                              "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={number}"))
+        return github_review(data["data"]["repository"]["pullRequest"], number)
+    except (OSError, subprocess.SubprocessError, TypeError, KeyError, ValueError):
+        return {"error": "GitHub unavailable", "seen": stamp()}
+
+
+def git_at(path, *args):
+    return run("git", "--no-optional-locks", "--no-lazy-fetch", "-C", path, *args).strip()
+
+
+def worktree(path):
+    root = git_at(path, "rev-parse", "--show-toplevel")
+    head = git_at(root, "rev-parse", "HEAD")
+    # Reject unrecorded source changes, and fence HEAD across the check.
+    if git_at(root, "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("worktree has uncommitted source changes")
+    if git_at(root, "rev-parse", "HEAD") != head:
+        raise ValueError("worktree HEAD changed during verification")
+    directory = Path(root).stat()
+    return root, head, [directory.st_dev, directory.st_ino]
+
+
+def https_url(value):
+    url = urlsplit(value)
+    return (url.scheme == "https" and bool(url.hostname) and url.username is None
+            and all(c.isprintable() and not c.isspace() for c in value))
+
+
+class Inbox:
+    def __init__(self, args):
+        self.socket = args.socket or os.environ.get("TMUX", "").split(",", 1)[0]
+        self.pane = args.pane or os.environ.get("TMUX_PANE")
+        self.client = args.client
+        if not self.socket.startswith("/") or not self.pane or not re.fullmatch(r"%\d+", self.pane):
+            raise ValueError("run inside tmux or pass an exact socket and pane")
+        target = args.session or self.pane
+        self.session, name = self.tmux("display-message", "-p", "-t", target,
+                                       "#{session_id}\t#{session_name}").rstrip("\n").split("\t", 1)
+        self.scope = json.dumps([self.socket, name])
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tt" / "inbox"
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.db = sqlite3.connect(state / "records.sqlite3", isolation_level=None)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS item (
+            scope TEXT, id TEXT, payload TEXT, PRIMARY KEY (scope, id))""")
+
+    def tmux(self, *args):
+        return run(*self.tmux_command(*args))
+
+    def tmux_command(self, *args):
+        return [os.environ.get("TT_TMUX_BIN") or "tmux", "-N", "-S", self.socket, *args]
+
+    def overlay(self, *args):
+        # From an external client, tmux waits for the overlay to close.
+        subprocess.Popen(self.tmux_command(*args), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def items(self):
+        return [json.loads(row[0]) for row in self.db.execute(
+            "SELECT payload FROM item WHERE scope = ? ORDER BY rowid DESC", (self.scope,))]
+
+    def get(self, item_id, *, required=True):
+        row = self.db.execute("SELECT payload FROM item WHERE scope = ? AND id = ?",
+                              (self.scope, item_id)).fetchone()
+        if row is None:
+            if not required:
+                return None
+            raise ValueError("Inbox item is gone. Reopen Inbox to refresh.")
+        return json.loads(row[0])
+
+    def save(self, item, previous=None):
+        if previous is None:
+            self.db.execute("INSERT INTO item VALUES (?, ?, ?)",
+                            (self.scope, item["id"], json.dumps(item)))
+        else:
+            updated = self.db.execute("UPDATE item SET payload = ? WHERE scope = ? AND id = ? AND payload = ?",
+                                      (json.dumps(item), self.scope, item["id"], json.dumps(previous)))
+            if updated.rowcount != 1:
+                raise ValueError("Inbox item changed. Reopen Inbox to refresh.")
+        self.badge()
+
+    def badge(self):
+        # Serialize with other writers so a slower client cannot publish an older count.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            count = sum(not item.get("done") for item in self.items())
+            self.tmux("set-option", "-t", self.session, "@tt_inbox_tasks", str(count))
+
+    def panes(self):
+        fields = "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{window_name}\t#{E:@tt_inbox_item}\t#{E:@tt_inbox_label}"
+        return [line.split("\t", 5) for line in self.tmux(
+            "list-panes", "-s", "-t", self.session, "-F", fields).split("\n") if line]
+
+    def pane_identity(self):
+        for pane, pid, _, lane, _, _ in self.panes():
+            if pane == self.pane:
+                return pid, lane
+        raise ValueError("pane is outside this Inbox's session")
+
+    def lane_is_unique(self, lane):
+        names = self.tmux("list-windows", "-t", self.session, "-F", "#{window_name}").splitlines()
+        return names.count(lane) == 1
+
+    def accept(self, item_id, expected_head):
+        item = self.get(item_id)
+        _, lane = self.pane_identity()
+        if item["kind"] != "handoff" or item.get("done") or item["head"] != expected_head:
+            raise ValueError("handoff changed. Reopen Inbox to refresh.")
+        if lane != item["to"] or not self.lane_is_unique(lane):
+            raise ValueError(f"open Inbox from the {item['to']} window to accept")
+        if worktree(item["worktree"]) != (item["worktree"], item["head"], item["directory"]):
+            raise ValueError("handoff worktree moved to a different revision")
+        self.save(dict(item, done="accepted", accepted_by=lane, accepted_at=stamp()), item)
+
+    def callback(self, *args):
+        command = shlex.join([str(Path(__file__).resolve()), "--socket", self.socket,
+                              "--session", self.session, "--pane", self.pane,
+                              "--client", self.client, *args])
+        return "run-shell -b " + shlex.quote(command.replace("#", "##"))
+
+    def display(self, title, rows):
+        if not self.client:
+            raise ValueError("open Inbox from the tmux status bar")
+        width = int(self.tmux("display-message", "-p", "-c", self.client, "#{client_width}"))
+        limit = max(1, min(118, width - 16))
+        fields = []
+        for text, key, action in rows:
+            label = clean(text)[:limit].replace("#", "##")
+            if label.startswith("-"):
+                label = " " + label
+            fields.extend((label if action else "-" + label, key, action))
+        self.overlay("display-menu", "-c", self.client, "-t", self.pane,
+                     "-T", title[:limit].replace("#", "##"), "-x", "C", "-y", "C", "--", *fields)
+
+    def menu(self, page=0):
+        rows = []
+        lanes = {}
+        for pane, pid, _, lane, attention, label in self.panes():
+            if (pane, pid) in lanes:
+                continue
+            lanes[pane, pid] = lane
+            if attention:
+                rows.append((f"{lane}  {label}", "", self.callback("jump", pane, pid)))
+        for item in self.items():
+            if item.get("done"):
+                continue
+            lane = lanes.get((item["pane"], item["pid"]), item["lane"])
+            if item["kind"] == "review":
+                result = item["review"]
+                review = result.get("ClawSweeper") or result.get("GitHub")
+                summary = result.get("error") or f"{review['state'] if review else 'no review seen'} · CI {result['ci']} (cached)"
+                label = f"{lane}  review    {item['title'][:44]}   {summary}"
+            else:
+                label = f"{lane}  handoff   {item['title'][:44]}   ready for {item['to']}"
+            rows.append((label, "", self.callback("details", item["id"])))
+        self.badge()
+        height = int(self.tmux("display-message", "-p", "-c", self.client, "#{client_height}"))
+        size = max(1, min(16, height - 6))
+        page = max(0, min(page, (len(rows) - 1) // size))
+        visible = rows[page * size:(page + 1) * size] or [("Inbox clear", "", "")]
+        if page:
+            visible.append(("Previous page", "p", self.callback("menu", str(page - 1))))
+        if (page + 1) * size < len(rows):
+            visible.append(("Next page", "n", self.callback("menu", str(page + 1))))
+        self.display("Inbox", visible)
+
+    def details(self, item_id):
+        item = self.get(item_id)
+        if item["kind"] == "review":
+            self.tmux("display-message", "-c", self.client, "Refreshing review evidence…")
+            result = fetch_review(item["url"])
+            self.save(dict(item, review=result, title=review_title(result, item["url"])), item)
+            item["title"] = review_title(result, item["url"])
+            rows = []
+            if "error" in result:
+                rows.append((result["error"], "", ""))
+            else:
+                rows.append((f"HEAD {short(result['head'])} · base {short(result['base'])}", "", ""))
+                for source in ("ClawSweeper", "GitHub"):
+                    if evidence := result.get(source):
+                        base = short(evidence["base"]) if evidence["base"] else "unverified"
+                        rows.append((f"{source} review  {evidence['state']} · {short(evidence['head'])} · base {base}",
+                                     "v" if source == "ClawSweeper" else "g", self.callback("open", evidence["url"])))
+                if not any(source in result for source in ("GitHub", "ClawSweeper")):
+                    rows.append(("Review   none seen in recent GitHub activity", "", ""))
+                rows.extend(((f"CI       {result['ci']} on {short(result['head'])}", "", ""),
+                             (f"Landing  {result['landing']} · GitHub", "", "")))
+            rows.append(("Open PR", "p", self.callback("open", item["url"])))
+            rows.append(("Jump to pane", "j", self.callback("jump", item["pane"], item["pid"])))
+            rows.append(("Stop tracking", "d", self.callback("dismiss", item_id)))
+        else:
+            _, lane = self.pane_identity()
+            owner = item.get("accepted_by", item["lane"])
+            state = f"accepted by {owner}" if item.get("done") else f"{owner} · waiting for {item['to']}"
+            rows = [(f"HEAD     {short(item['head'])}", "", ""),
+                    (f"Evidence {item['evidence_note']}", "", ""),
+                    (f"Next     {item['next']}", "", ""),
+                    (f"Owner    {state}", "", ""),
+                    ("Open worktree", "w", self.callback("worktree", item_id))]
+            for number, link in enumerate(item["evidence"], 1):
+                action = self.callback("open", link) if https_url(link) else self.callback("evidence", item_id, str(number))
+                rows.append((f"View evidence {number}", str(number), action))
+            if not item.get("done") and lane == item["to"]:
+                rows.append(("Accept handoff", "a", self.callback("accept", item_id, item["head"])))
+            elif not item.get("done") and lane == item["lane"]:
+                rows.append(("Withdraw handoff", "d", self.callback("dismiss", item_id)))
+        rows.append(("Back to Inbox", "q", self.callback("menu")))
+        self.display(f"{item['kind'].title()} · {clean(item['title'])[:48]}", rows)
+
+    def jump(self, pane, pid):
+        window = next((r[2] for r in self.panes() if (r[0], r[1]) == (pane, pid)), None)
+        if window is None:
+            raise ValueError("pane is gone or has a different process")
+        self.tmux("switch-client", "-c", self.client, "-t", f"{self.session}:{window}.{pane}")
+
+    def dismiss(self, item_id):
+        item = self.get(item_id)
+        if not item.get("done"):
+            if item["kind"] == "handoff" and self.pane_identity()[1] != item["lane"]:
+                raise ValueError("withdraw from the sending window")
+            self.save(dict(item, done="dismissed"), item)
+
+    def evidence(self, item_id, number):
+        links = self.get(item_id)["evidence"]
+        if not 1 <= number <= len(links):
+            raise ValueError("evidence link is unavailable")
+        self.overlay("display-popup", "-c", self.client, "-t", self.pane, "-E",
+                     "-T", "Evidence", "-w", "85%", "-h", "80%",
+                     str(Path(__file__).resolve()), "preview", links[number - 1])
+
+
+def review_title(result, url):
+    return f"{clean(result.get('title') or url.split('/')[4])} #{url.rstrip('/').split('/')[-1]}"
+
+
+def open_target(target):
+    if not https_url(target) and not Path(target).is_dir():
+        raise ValueError("expected an HTTPS link or an existing worktree")
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    subprocess.Popen([opener, target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def preview(path):
+    # Read a bounded text excerpt without interpreting terminal control sequences.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("evidence must be a regular file")
+        content = stream.read(16385)
+    for line in content[:16384].decode(errors="replace").splitlines():
+        print(clean(line))
+    if len(content) > 16384:
+        print("[excerpt limited to 16 KiB]")
+    input("Press Enter to close ")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="tt inbox")
+    for option in ("socket", "session", "pane", "client"):
+        parser.add_argument("--" + option)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list", help="print Inbox records, including accepted handoffs")
+    review = commands.add_parser("review", help="track a GitHub pull request from this pane")
+    review.add_argument("url")
+    handoff = commands.add_parser("handoff", help="offer this clean worktree at its exact commit")
+    handoff.add_argument("--to", required=True, help="receiving window name")
+    handoff.add_argument("--title", required=True)
+    handoff.add_argument("--next", required=True)
+    handoff.add_argument("--evidence-note", required=True)
+    handoff.add_argument("--evidence", action="append", default=[], metavar="URL-OR-FILE")
+    menu = commands.add_parser("menu", help=argparse.SUPPRESS)
+    menu.add_argument("page", type=int, nargs="?", default=0)
+    for command in ("details", "accept", "dismiss", "worktree"):
+        action = commands.add_parser(command, help=argparse.SUPPRESS)
+        action.add_argument("id")
+        if command == "accept":
+            action.add_argument("head")
+    jump = commands.add_parser("jump", help=argparse.SUPPRESS)
+    jump.add_argument("target")
+    jump.add_argument("pid")
+    commands.add_parser("open", help=argparse.SUPPRESS).add_argument("url")
+    evidence = commands.add_parser("evidence", help=argparse.SUPPRESS)
+    evidence.add_argument("id")
+    evidence.add_argument("number", type=int)
+    commands.add_parser("preview", help=argparse.SUPPRESS).add_argument("file")
+    return parser.parse_args()
+
+
+def create(inbox, args):
+    pid, lane = inbox.pane_identity()
+    item = {"id": uuid.uuid4().hex, "kind": args.action, "pane": inbox.pane, "pid": pid,
+            "lane": lane, "created": stamp()}
+    if args.action == "review":
+        url = args.url.rstrip("/")
+        if not PR_URL.fullmatch(url):
+            raise ValueError("expected https://github.com/OWNER/REPO/pull/NUMBER")
+        result = fetch_review(url)
+        item.update(url=url, review=result, title=review_title(result, url))
+        item["id"] = uuid.uuid5(uuid.NAMESPACE_URL, url.casefold()).hex
+        previous = inbox.get(item["id"], required=False)
+        inbox.save(item, previous)
+    else:
+        if args.to == lane or not inbox.lane_is_unique(args.to):
+            raise ValueError("name a different, unique receiving window in this session")
+        if len(args.evidence) > 3:
+            raise ValueError("provide up to three evidence links")
+        evidence = []
+        for link in args.evidence:
+            if https_url(link):
+                evidence.append(link)
+            else:
+                path = Path(link).resolve()
+                if not path.is_file():
+                    raise ValueError("evidence must be an HTTPS link or an existing file")
+                evidence.append(str(path))
+        root, head, directory = worktree(os.getcwd())
+        item.update(to=args.to, title=clean(args.title), worktree=root, head=head,
+                    directory=directory, evidence=evidence, evidence_note=clean(args.evidence_note), next=clean(args.next))
+        if not all(item[key] for key in ("title", "evidence_note", "next")):
+            raise ValueError("provide a title, evidence note, and next action")
+        inbox.save(item)
+    print(item["id"])
+
+
+def main():
+    args = parse_args()
+    if args.action == "preview":
+        try:
+            preview(args.file)
+        except (OSError, ValueError) as exc:
+            print(clean(exc))
+            input("Press Enter to close ")
+        return
+    inbox = Inbox(args)
+    with closing(inbox.db):
+        try:
+            dispatch(inbox, args)
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            if args.client:
+                inbox.tmux("display-message", "-c", args.client, clean(error_message(exc)).replace("#", "##"))
+            raise
+
+
+def dispatch(inbox, args):
+    if args.action in ("handoff", "review"):
+        create(inbox, args)
+    elif args.action == "list":
+        print(json.dumps(inbox.items(), indent=2))
+    elif args.action == "menu":
+        inbox.menu(args.page)
+    elif args.action == "details":
+        inbox.details(args.id)
+    elif args.action == "accept":
+        inbox.accept(args.id, args.head)
+        if args.client:
+            inbox.details(args.id)
+    elif args.action == "dismiss":
+        inbox.dismiss(args.id)
+        if args.client:
+            inbox.menu()
+    elif args.action == "jump":
+        inbox.jump(args.target, args.pid)
+    elif args.action == "open":
+        open_target(args.url)
+    elif args.action == "worktree":
+        open_target(inbox.get(args.id)["worktree"])
+    elif args.action == "evidence":
+        inbox.evidence(args.id, args.number)
+
+
+def error_message(exc):
+    return "tmux or Git command failed" if isinstance(exc, subprocess.SubprocessError) else clean(exc)
+
+
+if __name__ == "__main__":
+    try:
+        os.umask(0o077)
+        main()
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        print(f"tt inbox: {error_message(exc)}", file=sys.stderr)
+        sys.exit(1)
