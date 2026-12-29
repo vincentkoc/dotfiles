@@ -434,11 +434,23 @@ report the locked values, including `ssh:expose_auth_info=no` and
 
 ## Tmux Menus
 
+Click **Inbox** beside **CX SAVE** to open the current session’s attention list.
+It shows agents ready for input, approval requests, and retained exited agent
+panes. Select a pane to jump to it. Pane colors and markers are independent of
+these signals.
+
+Click a window tab to select it or drag it onto another tab to swap their
+positions. Click the session label at the left of the status bar to open the
+window picker. Right-click a tab for rename and window actions. Drag swapping
+skips windows with multiple links in the same session.
+
 Pane and window mouse menus ask for confirmation before kill or respawn.
 Confirmation keeps the original pane/window ID; changing focus cannot redirect
 it, and a removed target is never replaced by the current pane or window.
 Right-click uses the clicked pane, socket and client. SSH/mosh panes still
 receive the mouse event. Alt-right-click keeps the native copy/search menu.
+Scroll up in a shell pane or press prefix then `[` to open scrollback and use
+the draggable scrollbar. Press `q` to return to the pane.
 `tt pane-menu-bind /absolute/socket` installs only the ordinary pane mouse binding
 on an existing server; it does not reload configuration or change CX SAVE bindings.
 
@@ -460,6 +472,30 @@ git-sparse/                                 # Per-repo sparse-checkout profiles
 userscripts/                                # UserMonkey userscripts source
 install.sh                                  # Dependency installer
 ```
+
+## Cockpit Inbox
+
+Click **Inbox** in the status bar or press **Prefix + Shift-I**. Input requests,
+reviews and handoffs share the same list. The badge refreshes the pane count in
+the background. Opening the Inbox reads current pane state.
+
+Track a pull request from its pane with `tt inbox review <PR URL>`.
+The row shows the last observed status. Open it to refresh GitHub review
+evidence, checks and landing status. The review link identifies its source and
+reviewed commit. A missing reviewed base is shown as unverified. Use
+**Stop tracking** when the PR can leave your Inbox.
+
+Offer the current clean worktree to another window in the same session.
+
+```sh
+tt inbox handoff --to ops --title "retry tests" --next "integrate the fix" \
+  --evidence-note "targeted tests passed" --evidence /path/to/test.log
+```
+
+The receiving window can accept after `tt` verifies that the worktree still
+holds the offered commit. Acceptance records the receiving window and removes
+the row from the Inbox. `tt inbox list` includes accepted records. GitHub
+review gates and Git worktree ownership are managed by their existing tools.
 
 ## Linked Tmux Snapshots
 

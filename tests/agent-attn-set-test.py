@@ -28,7 +28,7 @@ if args[0] == "display-message":
     if "@tt_marker" not in args[-1]:
         print("|".join([data["server"],"%7",data["pane_pid"],"0"]))
     else:
-        print("|".join([data["server"],"%7",data["pane_pid"],data["marker"],data["style"],data["active"]]))
+        print("|".join([data["server"],"%7",data["pane_pid"],data["marker"],data["style"],data["active"],data.get("request","")]))
 elif args[0] == "show-option":
     print(data["state"] if args[-1] == "@agent_attention_state" else data.get("local_"+args[-1], ""))
 elif args[0] != "if-shell":
@@ -107,7 +107,10 @@ class AttentionTests(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def mutations(self, calls):
-        return [call for call in calls if call[3] == "if-shell"]
+        return [call for call in calls if call[3] == "if-shell" and "@tt_attention_request" not in call[-1]]
+
+    def inbox_updates(self, calls):
+        return [call[-1] for call in calls if call[3] == "if-shell" and "@tt_attention_request" in call[-1]]
 
     @staticmethod
     def process_group_exists(pid):
@@ -138,7 +141,9 @@ class AttentionTests(unittest.TestCase):
         for key, value in (("server", "999"), ("pane_pid", "99999999")):
             self.data.update(server="42", pane_pid=str(os.getpid()))
             self.data[key] = value
-            self.assertEqual(self.mutations(self.hook()), [])
+            calls = self.hook()
+            self.assertEqual(self.mutations(calls), [])
+            self.assertEqual(self.inbox_updates(calls), [])
 
     def test_wait_is_scoped(self):
         mutations = self.mutations(self.hook())
@@ -150,17 +155,28 @@ class AttentionTests(unittest.TestCase):
             self.assertNotIn(forbidden, mutation[-1])
 
     def test_unchanged_wait_has_no_mutation(self):
-        self.data.update(state="waiting", style="fg=default,bg=#241d12", active="fg=default,bg=#2f2517")
+        self.data.update(state="waiting", style="fg=default,bg=#241d12", active="fg=default,bg=#2f2517",
+                         request=f"waiting/{self.data['pane_pid']}")
         calls = self.hook()
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.mutations(calls), [])
 
-    def test_marked_or_custom_pane_is_untouched(self):
+    def test_marked_or_custom_pane_keeps_its_style(self):
         self.data["marker"] = "green"
-        self.assertEqual(self.mutations(self.hook()), [])
+        calls = self.hook()
+        self.assertEqual(self.mutations(calls), [])
+        request = f"waiting/{self.data['pane_pid']}"
+        self.assertEqual(self.inbox_updates(calls), [f"set-option -pt %7 @tt_attention_request '{request}'"])
+        (self.root / "log").unlink()
+        self.data["request"] = request
+        self.assertEqual(self.inbox_updates(self.hook("reset")), ["set-option -pqu -t %7 @tt_attention_request"])
+        (self.root / "log").unlink()
         self.data["marker"] = ""
+        self.data["request"] = ""
         self.data["local_window-style"] = "bg=red"
-        self.assertEqual(self.mutations(self.hook()), [])
+        calls = self.hook()
+        self.assertEqual(self.mutations(calls), [])
+        self.assertEqual(self.inbox_updates(calls), [f"set-option -pt %7 @tt_attention_request '{request}'"])
 
     def test_reset_restores_inherited_style_without_touching_title(self):
         self.data.update(state="waiting", style="fg=default,bg=#241d12", active="fg=default,bg=#2f2517")

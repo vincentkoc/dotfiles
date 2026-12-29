@@ -222,7 +222,8 @@ class TmuxFixture(unittest.TestCase):
     def mutations(self):
         log = self.root / "calls"
         return [
-            line for line in log.read_text().splitlines() if " if-shell " in line
+            line for line in log.read_text().splitlines()
+            if " if-shell " in line and "@tt_attention_request" not in line
         ] if log.exists() else []
 
     def cleanup_server(self):
@@ -247,6 +248,7 @@ class LiveAttentionTests(TmuxFixture):
         self.assertEqual(self.option(pane, "window-style"), "fg=default,bg=#241d12")
         self.assertEqual(self.option(pane, "window-active-style"), "fg=default,bg=#2f2517")
         self.assertEqual(self.option(pane, "@agent_attention_state"), "waiting")
+        self.assertEqual(self.option(pane, "@tt_attention_request"), f"waiting/{self.owner['identity']['pid']}")
         applied = len(self.mutations())
         self.assertEqual(applied, 1)
 
@@ -259,6 +261,7 @@ class LiveAttentionTests(TmuxFixture):
         self.assertEqual(self.option(pane, "window-style"), "")
         self.assertEqual(self.option(pane, "window-active-style"), "")
         self.assertEqual(self.option(pane, "@agent_attention_state"), "")
+        self.assertEqual(self.option(pane, "@tt_attention_request"), "")
         self.assertEqual(self.pane_state(pane), self.owner_before)
         self.assertEqual(self.pane_state(self.other["pane"]), self.other_before)
 
@@ -268,6 +271,7 @@ class LiveAttentionTests(TmuxFixture):
         applied = len(self.mutations())
         self.invoke("waiting")
         self.assertEqual(len(self.mutations()), applied)
+        self.assertEqual(self.option(pane, "@tt_attention_request"), f"waiting/{self.owner['identity']['pid']}")
         self.assertEqual(self.pane_state(pane), custom)
         self.assertEqual(self.pane_state(self.other["pane"]), self.other_before)
 

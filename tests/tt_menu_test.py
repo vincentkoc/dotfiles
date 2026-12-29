@@ -1,5 +1,6 @@
 """Menu safety on a disposable server, HOME and PTY; never use the default socket."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -88,7 +89,10 @@ class MenuTests(unittest.TestCase):
             if select.select([self.master], [], [], 0.03)[0]:
                 data.extend(os.read(self.master, 65536))
             return text.encode() in data
-        self.wait(received)
+        try:
+            self.wait(received)
+        except AssertionError as exc:
+            raise AssertionError(f"expected {text!r} in terminal output {bytes(data[-2000:])!r}") from exc
 
     def drain(self):
         while select.select([self.master], [], [], 0)[0]:
@@ -96,6 +100,249 @@ class MenuTests(unittest.TestCase):
 
     def panes(self):
         return self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").splitlines()
+
+    def test_window_tab_drag_and_picker(self):
+        self.tmux("rename-window", "-t", self.pane, "OPS")
+        self.tmux("rename-window", "-t", self.other, "L01")
+        self.tmux("new-window", "-d", "-t", "fixture:", "-n", "L02", "sleep 120")
+        for option, value in (
+            ("mouse", "on"), ("status-position", "top"), ("status-left", " win "),
+            ("status-right", ""), ("window-status-format", " [#W] "),
+            ("window-status-current-format", " [#W] "), ("window-status-separator", ""),
+        ):
+            self.tmux("set-option", "-g", option, value)
+        subprocess.run(
+            [str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+            env=self.env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        self.tmux("refresh-client", "-t", self.client)
+        self.output("[L02]")
+
+        def mouse(button, x, y=1, release=False):
+            os.write(self.master, f"\x1b[<{button};{x};{y}{'m' if release else 'M'}".encode())
+            time.sleep(0.05)
+
+        def order():
+            return self.tmux("list-windows", "-t", "fixture", "-F", "#{window_name}").splitlines()
+
+        def active_name():
+            return self.tmux("display-message", "-p", "-t", "fixture:", "#{window_name}").strip()
+
+        before = self.panes()
+        mouse(0, 15)
+        mouse(0, 15, release=True)
+        self.wait(lambda: active_name() == "L01")
+        self.assertEqual(order(), ["OPS", "L01", "L02"])
+
+        time.sleep(0.35)
+        mouse(0, 8)
+        drag_client = "#{client_key_table}:#{@tt_tab_drag}"
+        source = self.tmux("display-message", "-p", "-t", self.pane, "#{window_id}").strip()
+        self.wait(lambda: self.tmux("display-message", "-p", "-c", self.client, drag_client)
+                  .strip().endswith(f" 0.{source}"))
+        self.tmux("select-window", "-t", self.other)
+        mouse(32, 15)
+        mouse(32, 22)
+        mouse(0, 22, release=True)
+        self.wait(lambda: order() == ["L02", "L01", "OPS"] and active_name() == "OPS")
+        self.assertCountEqual(self.panes(), before)
+
+        time.sleep(0.35)
+        mouse(0, 8)
+        mouse(32, 15)
+        mouse(32, 15, y=4)
+        mouse(0, 15, y=4, release=True)
+        self.wait(lambda: active_name() == "L02")
+        self.assertEqual(order(), ["L02", "L01", "OPS"])
+        self.assertEqual(self.tmux("display-message", "-p", "#{pane_in_mode}").strip(), "0")
+
+        mouse(0, 2)
+        mouse(0, 2, release=True)
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_mode}").strip() == "tree-mode")
+        os.write(self.master, b"q")
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_in_mode}").strip() == "0")
+
+        self.tmux("link-window", "-s", "fixture:2", "-t", "fixture:10")
+        self.tmux("refresh-client", "-t", self.client)
+        self.wait(lambda: order() == ["L02", "L01", "OPS", "OPS"])
+        time.sleep(0.35)
+        mouse(0, 29)
+        self.wait(lambda: self.tmux("display-message", "-p", "-t", "fixture:", "#{window_index}")
+                  .strip() == "10")
+        mouse(32, 22)
+        mouse(32, 8)
+        mouse(0, 8, release=True)
+        self.wait(lambda: self.tmux("list-clients", "-F", "#{client_key_table}").strip() == "root")
+        self.assertEqual(order(), ["L02", "L01", "OPS", "OPS"])
+
+    def test_attention_inbox_badge_and_exact_pane_jump(self):
+        self.tmux("set-environment", "-g", "PATH", f"{Path(TMUX).parent}:{self.env['PATH']}")
+        subprocess.run(
+            [str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+            env=self.env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        self.tmux("set-option", "-g", "mouse", "on")
+        self.tmux("set-option", "-g", "status-position", "top")
+        self.tmux("set-option", "-g", "status-interval", "1")
+        self.tmux("set-option", "-g", "status-right", "#{E:@tt_inbox_badge} SAVE")
+        self.tmux("bind-key", "-T", "root", "MouseDown1StatusRight",
+                  "set-option", "-g", "@fixture_save_clicked", "1")
+        self.tmux("refresh-client", "-t", self.client)
+
+        def click(x, y=1):
+            os.write(self.master, f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
+
+        self.output("Inbox")
+        click(91)
+        self.output("Attention inbox is clear")
+        self.assertEqual(self.tmux("display-message", "-p", "#{pane_in_mode}").strip(), "0")
+
+        self.tmux("split-window", "-h", "-t", self.other, "sleep 120")
+        self.tmux("select-window", "-t", self.pane)
+        self.tmux("set-option", "-pt", self.other, "@tt_marker", "blue")
+        self.tmux("set-option", "-pt", self.other, "window-style", "bg=blue")
+        self.tmux(
+            "respawn-pane", "-k", "-t", self.other, "/bin/sh", "-c",
+            'PATH="$2:$PATH" /bin/bash "$1" waiting codex; exec sleep 120',
+            "sh", str(ROOT / "bin/agent-attn-set"), str(Path(TMUX).parent),
+        )
+        pid = self.tmux("display-message", "-p", "-t", self.other, "#{pane_pid}").strip()
+        self.wait(lambda: self.tmux("show-options", "-pt", self.other, "-qv", "@tt_attention_request")
+                  .strip() == f"waiting/{pid}")
+        self.assertEqual(self.tmux("show-options", "-pt", self.other, "-qv", "window-style").strip(), "bg=blue")
+        self.tmux("set-option", "-pt", self.other, "@tt_base_title", "ready worker")
+        self.tmux("set-option", "-pt", self.pane, "@tt_attention_request", "waiting/1")
+
+        approval = self.tmux("new-window", "-d", "-t", "fixture:",
+                             "-P", "-F", "#{pane_id}", "sleep 120").strip()
+        self.tmux("set-option", "-pt", approval, "@tt_omp_state", "permission")
+        self.tmux("set-option", "-pt", approval, "@tt_base_title", "approval worker")
+        self.tmux("set-option", "-gw", "remain-on-exit", "on")
+        exited = self.tmux("new-window", "-d", "-t", "fixture:",
+                           "-P", "-F", "#{pane_id}", "exit 7").strip()
+        self.wait(lambda: self.tmux("display-message", "-p", "-t", exited, "#{pane_dead}").strip() == "1")
+        self.tmux("set-option", "-pt", exited, "@tt_agent_kind", "CODEX")
+        self.tmux("set-option", "-pt", exited, "@tt_base_title", "exited worker")
+
+        self.tmux("refresh-client", "-t", self.client)
+        self.output("Inbox 3")
+        click(89)
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_mode}").strip() == "tree-mode")
+        screen = bytearray()
+
+        def picker_rendered():
+            if select.select([self.master], [], [], 0.03)[0]:
+                screen.extend(os.read(self.master, 65536))
+            return all(label in screen for label in (b"ready worker", b"approval worker", b"exited worker"))
+
+        self.wait(picker_rendered)
+        item = re.search(rb"\(([0-9A-Za-z])\)[^\n]*ready worker", screen)
+        self.assertIsNotNone(item, bytes(screen))
+        os.write(self.master, item.group(1))
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_id}").strip() == self.other)
+
+        time.sleep(0.35)
+        click(98)
+        self.wait(lambda: self.tmux("show-options", "-gqv", "@fixture_save_clicked").strip() == "1")
+
+    def test_review_and_handoff_inbox(self):
+        self.tmux("rename-window", "-t", self.pane, "ops")
+        self.tmux("rename-window", "-t", self.other, "l2")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "tt-inbox").symlink_to(ROOT / "bin/tt-inbox")
+        path = os.pathsep.join(str(Path(shutil.which(tool)).parent) for tool in ("python3", "git", "tmux"))
+        self.env["PATH"] = path + os.pathsep + self.env["PATH"]
+        self.tmux("set-environment", "-g", "PATH", self.env["PATH"])
+        self.tmux("set-environment", "-g", "TT_TMUX_BIN", TMUX)
+        repo = self.root / "work tree"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], env=self.env, text=True).strip()
+
+        def commit(message):
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                "commit", "--allow-empty", "-qm", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q")
+        old = commit("reviewed")
+        head = commit("current")
+        url = "https://github.com/example/project/pull/482"
+        response = {"data": {"repository": {"pullRequest": {
+            "title": "API cleanup", "state": "OPEN", "isDraft": False,
+            "headRefOid": head, "baseRefOid": old, "reviewDecision": "REVIEW_REQUIRED",
+            "mergeStateStatus": "BLOCKED", "comments": {"nodes": []},
+            "reviews": {"nodes": [{"state": "APPROVED", "submittedAt": "2026-01-01",
+                                   "url": url + "#pullrequestreview-1", "commit": {"oid": old}}]},
+            "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": {"state": "SUCCESS"}}}]},
+        }}}}
+        payload = self.root / "response.json"
+        payload.write_text(json.dumps(response))
+        ghx = bin_dir / "ghx"
+        ghx.write_text('#!/bin/sh\ncat "$HOME/response.json"\n')
+        ghx.chmod(0o700)
+
+        def tt(pane, *args, check=True):
+            result = subprocess.run(["/bin/bash", str(ROOT / "bin/tt"), "inbox", "--pane", pane, *args],
+                                    cwd=repo, env=self.env, capture_output=True, text=True, timeout=8)
+            if check:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        subprocess.run(["/bin/bash", str(ROOT / "bin/tt"), "window-menu-bind", self.socket],
+                       env=self.env, capture_output=True, text=True, check=True, timeout=5)
+        self.tmux("set-option", "-g", "status-position", "top")
+        self.tmux("set-option", "-g", "mouse", "on")
+        self.tmux("set-option", "-g", "status-right", "#{E:@tt_inbox_badge}")
+        notes = self.root / "notes #1.txt"
+        notes.write_text("targeted test log")
+        handoff_args = ("handoff", "--to", "ops", "--title", "retry tests",
+                        "--next", "integrate", "--evidence-note", "targeted checks passed",
+                        "--evidence", str(notes))
+        item_id = tt(self.other, *handoff_args).stdout.strip()
+        self.assertIn("open Inbox from the ops window",
+                      tt(self.other, "accept", item_id, head, check=False).stderr)
+        review_id = tt(self.pane, "review", url).stdout.strip()
+        self.assertEqual(json.loads(tt(self.pane, "list").stdout)[0]["review"]["GitHub"]["state"], "stale")
+        self.tmux("refresh-client", "-t", self.client)
+        self.output("Inbox 2")
+        os.write(self.master, b"\x1b[<0;96;1M\x1b[<0;96;1m")
+        self.output("stale")
+        os.write(self.master, b"\r")
+        self.output("review required")
+        os.write(self.master, b"q")
+        self.output("ready for ops")
+        os.write(self.master, b"\x1b[B\r")
+        self.output("Accept handoff")
+        os.write(self.master, b"1")
+        self.output("targeted test log")
+        os.write(self.master, b"\r")
+        self.tmux("display-message", "-c", self.client, "fixture popup closed")
+        self.output("fixture popup closed")
+        # Run the same callbacks from a real client and verify native menu actions.
+        tt(self.pane, "--client", self.client, "details", item_id)
+        self.output("Accept handoff")
+        os.write(self.master, b"a")
+        self.output("accepted by ops")
+        self.assertEqual(json.loads(tt(self.pane, "list").stdout)[1]["head"], head)
+        self.assertEqual(json.loads(tt(self.pane, "list").stdout)[1]["done"], "accepted")
+        self.wait(lambda: self.tmux("display-message", "-p", "#{E:@tt_inbox_total}").strip() == "1")
+
+        item_id = tt(self.other, *handoff_args).stdout.strip()
+        commit("changed after handoff")
+        self.assertIn("different revision", tt(self.pane, "accept", item_id, head, check=False).stderr)
+        self.assertTrue(tt(self.pane, "accept", item_id, old, check=False).returncode)
+        tt(self.pane, "dismiss", review_id)
+        tt(self.other, "dismiss", item_id)
+        self.tmux("set-option", "-pt", self.other, "@tt_omp_state", "permission")
+        self.tmux("set-option", "-pt", self.other, "@tt_base_title", "new attention")
+        self.drain()
+        os.write(self.master, b"q")
+        self.output("Approval needed")
+        os.write(self.master, b"\r")
+        self.wait(lambda: self.tmux("display-message", "-p", "#{pane_id}").strip() == self.other)
 
     def menu(self, target, key):
         self.drain()
