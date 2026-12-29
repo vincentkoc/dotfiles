@@ -42,7 +42,7 @@
 - Never kill or interrupt Codex, Claude, Pi, OpenClaw, agent, tmux, or terminal processes belonging to another session without current-turn permission naming the exact session, pane, or PID. Restrict cleanup to child PIDs created in this task.
 - For voice-driven mutations (tmux, fleet, recovery, release), resolve exact host, session/pane/PID, action, and stop condition first.
 - Keep one execution owner per coding task; use bounded read-only leaf roles only where they reduce elapsed time or risk, each with one named output and stop condition. Delegated agents must not spawn further agent trees unless explicitly allocated. For high-risk fleet, credential, release, destructive, or recovery mutations, keep the coordinator read-only and run independent review before execution.
-- On `This content can't be shown` or a cybersecurity safety notice, stop and report it without retrying, paraphrasing, or switching models to bypass refusals.
+- If a request produces `This content can't be shown` or a cybersecurity safety notice, stop and report the affected request. Continue independent requests and runs that do not rely on it. Do not retry, paraphrase, or switch models to bypass the notice.
 
 ## Files, Artifacts & Worktrees
 - Use one gitignored private scratch directory inside the task worktree without announcing it (avoid `/tmp`, `/private/tmp`, and `~/.codex/artifacts/`; if platform temp is required, use scoped `mktemp` + `trap`/`finally` cleanup). Never redirect global `TMPDIR` or sweep by glob/age.
