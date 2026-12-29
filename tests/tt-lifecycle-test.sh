@@ -52,7 +52,7 @@ if [[ -n "${TT_TEST_TMUX_LOG:-}" ]]; then
 fi
 
 if [[ "$*" == *"list-panes -a -F"* && "$*" == *"@tt_profile"* ]]; then
-  printf 'factory2\tstudio\t1\t1\t6\t/tmp/work\t"%s codex --no-alt-screen; exec /bin/sh -il"\tcodex\ttest\ttest\n' "${TT_TEST_AGENT_PREFIX:?}"
+  printf 'factory2\tstudio\t1\t1\t6\t/tmp/work\ttest\n'
 elif [[ "$*" == *"list-panes -a -F"* && "$*" == *"session_name}:#{window_index}.#{pane_index}"* ]]; then
   printf 'cockpit:1.1\n'
 fi
@@ -82,20 +82,13 @@ TT_TMUX_BIN="$fake_tmux" "$tt" codex-restore pane cockpit:1.1 "$snapshot" \
 grep -Fq "$session_id" "$temporary/preview.out"
 
 agent_state="$temporary/agent-state.tsv"
-# shellcheck disable=SC2016
-agent_prefix='env -u NO_COLOR -u TERMINFO CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=3 COLORTERM=truecolor TERMINFO_DIRS=$HOME/.terminfo:/usr/share/terminfo'
 HOME="$temporary/home" \
   XDG_CONFIG_HOME="$temporary/config" \
   TT_LOGIN_SHELL=/bin/sh \
   TT_TMUX_BIN="$fake_tmux" \
-  TT_TEST_AGENT_PREFIX="$agent_prefix" \
   "$tt" snapshot-records >"$agent_state"
 
 grep -Fxq $'factory2\t1\t/tmp/work\ttest\t' "$agent_state"
-if grep -Fq '; exec /bin/sh -il' "$agent_state"; then
-  printf 'agent collector retained an untrusted launch command\n' >&2
-  exit 1
-fi
 
 live_tmux_bin="$(command -v tmux)"
 live_tmux_socket="s$$"

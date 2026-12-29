@@ -1359,7 +1359,10 @@ class OutsideInventoryTests(Fixture):
             def record():
                 locked("history")
                 archive(self.source, history)
-            def agent_records(args, **kwargs):
+            def tmux_records(args, **kwargs):
+                if args[1:3] == ["list-windows", "-a"]:
+                    locked("windows")
+                    return "cockpit:1\t@2\tops\n"
                 locked("agent records")
                 self.assertEqual(args[-1], "snapshot-records")
                 return ""
@@ -1371,13 +1374,14 @@ class OutsideInventoryTests(Fixture):
                 writer, "collect_markers", return_value={rows[0][0]: "default"}
             ), patch.object(writer, "write_snapshot", side_effect=publish), patch.object(
                 writer, "record_snapshot_history", side_effect=record
-            ), patch.object(writer, "run", side_effect=agent_records), patch.object(writer.signal, "setitimer"):
+            ), patch.object(writer, "run", side_effect=tmux_records), patch.object(writer.signal, "setitimer"):
                 self.assertEqual(writer.main(), 0)
                 self.assertEqual(optional.call_count, 1)
-            expected = ["identity", "rows", "outside", "identity", "publish", "history"]
+            expected = ["identity", "rows", "outside", "identity", "windows", "publish", "history"]
             self.assertEqual(events, (["agent records"] if autosave else []) + expected)
             text = self.source.read_text()
             self.assertEqual(writer.parse_snapshot_rows(text), rows)
+            self.assertEqual(writer.saved_window_names(text), {"cockpit:1": "ops"})
             self.assertEqual(len(list(history.iterdir())), 1)
             self.assertEqual(next(history.iterdir()).read_text(), text)
             with writer.acquire_snapshot_lock():
@@ -2369,6 +2373,8 @@ fi
         ), patch.object(writer, "OUTPUT", codex), patch.object(
             writer, "run", return_value=f"factory2\t1\t{self.cwd}\tworker\t\n"
         ), patch.object(writer, "restore_identity", return_value=self.identity), patch.object(
+            writer, "collect_window_names", return_value={"factory2:1": "main", "cockpit:1": "ops"}
+        ), patch.object(
             writer, "write_snapshot", side_effect=publish
         ), patch.object(writer, "record_snapshot_history", side_effect=archive), patch.object(
             writer.signal, "signal"
@@ -2686,6 +2692,7 @@ class LinkedPaneTests(Fixture):
         with patch.object(writer, "AUTOSAVE", False), patch.object(writer, "AGENT_ONLY", False), \
              patch.object(writer, "restore_identity", return_value=self.identity), \
              patch.object(writer, "build_rows", return_value=rows), \
+             patch.object(writer, "run", return_value="cockpit:1\t@2\tops\nlinked:2\t@2\tops\n"), \
              patch.object(writer, "write_snapshot", side_effect=lambda rows, header:
                           write_snapshot(rows, self.source, header)), \
              patch.object(writer, "record_snapshot_history", side_effect=lambda:
@@ -2694,6 +2701,7 @@ class LinkedPaneTests(Fixture):
             self.assertEqual(writer.main(), 0)
             first = self.source.read_bytes()
             self.assertEqual(writer.parse_snapshot_rows(first.decode()), rows)
+            self.assertEqual(writer.saved_window_names(first.decode()), {"cockpit:1": "ops", "linked:2": "ops"})
             self.assertEqual(writer.saved_restore_identity(first.decode()), self.identity)
             self.assertEqual(len(list(history.glob("*.tsv"))), 1)
             self.assertEqual(writer.main(), 0)
@@ -3099,13 +3107,14 @@ class ShellRecordFeedTests(unittest.TestCase):
 
     def collector(self, rows):
         return self.shell(
-            ["tsv_records", "manifest_value_for", "fallback_title_for_path",
+            ["tsv_records", "manifest_title_for", "fallback_title_for_path",
              "collect_agent_cockpit_state"],
             """
 agent_cockpit_manifest() { printf '%s\\n' "$MANIFEST"; }
 agent_cockpit_state_file() { printf '%s\\n' /fixture/unused; }
 fake_tmux() { [[ "$1" == list-panes ]]; printf '%s' "$PANE_ROWS"; }
 TMUX_BIN=fake_tmux
+TMUX_PANE_TITLE_FORMAT=pane-title
 collect_agent_cockpit_state
 """, PANE_ROWS=rows,
         )
@@ -3162,9 +3171,8 @@ apply_pane_marker_style %7 violet
 
     def test_collector_preserves_large_rows_empty_fields_and_filters(self):
         title = "worker " + "x" * 4096
-        selected = ["fixture", "studio", "1", "1", "2", "/fixture/work dir",
-                    "never execute; false", "zsh", "live", title]
-        rows = [selected, ["empty", "", "1", "2", "6", "/fixture/empty", "", "sh", "", ""]]
+        selected = ["fixture", "studio", "1", "1", "2", "/fixture/work dir", title]
+        rows = [selected, ["empty", "", "1", "2", "6", "/fixture/empty", ""]]
         for field, value in ((0, "ttm-hidden"), (1, "ops"), (1, "mobile"), (2, "2")):
             excluded = selected.copy()
             excluded[field] = value
@@ -3174,25 +3182,23 @@ apply_pane_marker_style %7 violet
         self.assert_ok(self.collector("".join("\t".join(row) + "\n" for row in rows)), expected)
 
     def test_collector_rejects_malformed_late_row_before_emitting_header(self):
-        valid = "fixture\tstudio\t1\t1\t6\t/fixture\t\tsh\t" + "x" * 4096 + "\t\n"
-        for invalid in ("bad\trow\n", "bad\rfield\tstudio\t1\t1\t6\t/fixture\t\tsh\t\t\n",
-                        "bad\x1cfield\tstudio\t1\t1\t6\t/fixture\t\tsh\t\t\n"):
+        valid = "fixture\tstudio\t1\t1\t6\t/fixture\t" + "x" * 4096 + "\n"
+        for invalid in ("bad\trow\n", "bad\rfield\tstudio\t1\t1\t6\t/fixture\t\n",
+                        "bad\x1cfield\tstudio\t1\t1\t6\t/fixture\t\n"):
             with self.subTest(invalid=invalid):
                 result = self.collector(valid + invalid)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("invalid snapshot fields", result.stderr)
 
-    def test_manifest_lookup_keeps_empty_fields_and_early_return(self):
+    def test_manifest_title_lookup_keeps_empty_fields_and_early_return(self):
         title = "seed " + "x" * 4096
         self.manifest.write_text(f"fixture\t1\t/fixture/work dir\t{title}\t\n" * 8)
-        for field, expected in (("dir", "/fixture/work dir\n"), ("title", title + "\n"), ("command", "\n")):
-            with self.subTest(field=field):
-                result = self.shell(
-                    ["tsv_records", "manifest_value_for"],
-                    'manifest_value_for "$MANIFEST" fixture 1 "$FIELD"\n', FIELD=field,
-                )
-                self.assert_ok(result, expected)
+        result = self.shell(
+            ["tsv_records", "manifest_title_for"],
+            'manifest_title_for "$MANIFEST" fixture 1\n',
+        )
+        self.assert_ok(result, title + "\n")
 
     def test_manifest_metadata_keeps_assignments_in_current_shell(self):
         rows = [f"fixture\t{i}\t/fixture/work dir\t{'x' * 100}\t" for i in range(1, 41)]

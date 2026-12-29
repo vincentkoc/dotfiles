@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from types import SimpleNamespace
 from shutil import copyfileobj
+from urllib.parse import unquote
 
 try:
     import fcntl
@@ -168,10 +169,9 @@ SID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
 PANE_FORMAT = (
-    "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t"
-    # Match the pane border: an agent's transient title must not replace the
-    # operator's task title in recovery snapshots.
-    "#{pane_tty}\t#{?@tt_base_title,#{@tt_base_title},#{pane_title}}\t"
+    "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t"
+    # Match tt's pane border and remove record separators before parsing.
+    "#{s/[\x01-\x1f\x7f]/ /:#{?#{!=:#{@tt_base_title},},#{@tt_base_title},#{pane_title}}}\t"
     "#{pane_current_command}\t#{pane_current_path}\t"
     "#{pane_dead}\t#{pane_dead_status}"
 )
@@ -2038,6 +2038,63 @@ def collect_markers(rows, identity):
     return colors
 
 
+WINDOW_NAMES_PREFIX = "# window-names\t"
+WINDOW_NAMES_FORMAT = (
+    "#{session_name}:#{window_index}\t#{window_id}\t"
+    # Quote TSV record separators reversibly before tmux emits the name.
+    "#{s/%/%25/;s/\t/%09/;s/\n/%0A/;s/\r/%0D/:window_name}"
+)
+
+
+def collect_window_names(identity):
+    windows = {
+        target.rsplit(".", 1)[0]: pane["window"] for target, pane in identity["panes"].items()
+    }
+    names, physical_names = {}, {}
+    for line in records(run([TMUX, "list-windows", "-a", "-F", WINDOW_NAMES_FORMAT])):
+        fields = line.split("\t")
+        if len(fields) != 3:
+            raise SnapshotError("invalid tmux window record")
+        target, window, encoded_name = fields
+        if target in names or windows.get(target) != window:
+            raise SnapshotError("window identity changed during capture")
+        name = unquote(encoded_name, errors="strict")
+        if physical_names.setdefault(window, name) != name:
+            raise SnapshotError("linked window names disagree")
+        names[target] = name
+    if names.keys() != windows.keys():
+        raise SnapshotError("window capture omitted snapshot windows")
+    return names
+
+
+def window_names_header(names):
+    return WINDOW_NAMES_PREFIX + json.dumps(names, sort_keys=True) + "\n"
+
+
+def saved_window_names(text):
+    lines = [line[len(WINDOW_NAMES_PREFIX):] for line in records(text)
+             if line.startswith(WINDOW_NAMES_PREFIX)]
+    if not lines:
+        return None
+    if len(lines) != 1:
+        raise SnapshotError("duplicate saved window name maps")
+    try:
+        pairs = json.loads(lines[0], object_pairs_hook=tuple)
+        if not isinstance(pairs, tuple):
+            raise ValueError
+        names = dict(pairs)
+        if len(names) != len(pairs) or any(not isinstance(name, str) or "\0" in name
+                                           for name in names.values()):
+            raise ValueError
+        for name in names.values():
+            name.encode("utf-8")
+    except ValueError:
+        raise SnapshotError("invalid saved window name map") from None
+    if names.keys() != {row[0].rsplit(".", 1)[0] for row in parse_snapshot_rows(text)}:
+        raise SnapshotError("saved window names do not cover the snapshot")
+    return names
+
+
 def validate_recovery(text, schema, mode="all", selector="", cold=False):
     rows = parse_tsv(text, (5,)) if schema == "agents" else parse_snapshot_rows(text)
     if schema != "agents":
@@ -2187,6 +2244,7 @@ def freeze_recovery(schema, source, selector):
     if schema not in ("codex", "agents"):
         raise SnapshotError("invalid recovery schema")
     text = read_document(source)
+    names = saved_window_names(text) if schema == "codex" else None
     rows = validate_recovery(
         text, schema, "session" if schema == "codex" else "all", selector, cold=True
     )
@@ -2203,6 +2261,9 @@ def freeze_recovery(schema, source, selector):
         colors = saved_markers(text) if schema == "codex" else None
         if colors is not None:
             handle.write(marker_header(rows, colors))
+        if names is not None:
+            windows = {row[0].rsplit(".", 1)[0] for row in rows}
+            handle.write(window_names_header({target: names[target] for target in windows}))
         for row in rows:
             handle.write("\t".join(row) + "\n")
         handle.flush()
@@ -2570,6 +2631,7 @@ def _recover_cold(schema, source, selector, expected_running):
     if schema not in ("codex", "agents") or expected_running not in ("0", "1"):
         raise SnapshotError("invalid cold recovery mode")
     text = read_document(source)
+    names = saved_window_names(text) if schema == "codex" else None
     colors = saved_markers(text) if schema == "codex" else None
     rows = validate_recovery(
         text, schema,
@@ -2640,7 +2702,8 @@ def _recover_cold(schema, source, selector, expected_running):
         if kind == "TT-OMP-SESSION":
             kind = "OMP"
         checked(["set-option", "-pt", pane, "@tt_agent_kind", kind])
-        checked(["select-pane", "-t", pane, "-T", title])
+        # tmux expands formats in -T. Saved title text must stay literal.
+        checked(["select-pane", "-t", pane, "-T", title.replace("#", "##")])
         if command:
             pending.append((pane, gate, command, cwd))
 
@@ -2661,7 +2724,13 @@ def _recover_cold(schema, source, selector, expected_running):
             windows = sorted({window for window, _ in entries})
             session_id = None
             for window_number in windows:
-                name = ("ops" if window_number == 1 else f"L{window_number - 1}") if schema == "codex" else "main"
+                if names is None:
+                    name = ("ops" if window_number == 1 else f"L{window_number - 1}") if schema == "codex" else "main"
+                else:
+                    name = names[f"{session}:{window_number}"]
+                    # -n expands tmux formats. An empty suffix also keeps a
+                    # trailing semicolon inside the argument.
+                    name = name.replace("#", "##") + "#{l:}"
                 def item(pane_number):
                     return entries[window_number, pane_number]
 
@@ -2829,9 +2898,11 @@ def main():
         if identity != restore_identity():
             raise SnapshotError("restore identities changed during collection")
         validate_linked_rows(rows, identity)
+        names = collect_window_names(identity)
         header = ("# target\tkind\tcwd\ttitle\tcurrent_command\tsession_id\t"
                   "status\trestore\towner_state\texit_status\n")
         header += "# restore-identity\t" + json.dumps(identity, sort_keys=True) + "\n"
+        header += window_names_header(names)
         header += marker_header(rows, colors)
         for target, activity in sorted(omp_activity.items()):
             header += f"# omp-activity\t{target}\t{activity}\n"

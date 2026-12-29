@@ -34,6 +34,8 @@ TT_WSL_BRIDGE_PENDING_PID=""
 TT_WSL_BRIDGE_PENDING_STARTTIME=""
 TT_WSL_BRIDGE_PENDING_NS=""
 TT_WSL_BRIDGE_PENDING_EXE=""
+# Pane labels are single-line. Match the snapshot writer and treat "0" as a title.
+TMUX_PANE_TITLE_FORMAT=$'#{s/[\001-\037\177]/ /:#{?#{!=:#{@tt_base_title},},#{@tt_base_title},#{pane_title}}}'
 
 agent_invocation() {
   [[ -n "${CODEX_THREAD_ID:-}" ||
@@ -885,6 +887,32 @@ attach_or_switch() {
   exec "$TMUX_BIN" attach -t "$session"
 }
 
+detach_own_client() {
+  local socket pane_tty client
+
+  if [[ -z "${TMUX:-}" ]]; then
+    printf 'Already outside tmux.\n'
+    return 0
+  fi
+  socket="${TMUX%%,*}"
+  if [[ "$socket" != /* || ! "${TMUX_PANE:-}" =~ ^%[0-9]+$ || ! -t 0 || ! -t 1 ]]; then
+    printf 'tt exit: run from your interactive tmux pane.\n' >&2
+    return 1
+  fi
+  pane_tty="$("$TMUX_BIN" -N -S "$socket" display-message -p -t "$TMUX_PANE" '#{pane_tty}')" || return
+  if [[ "$pane_tty" != "$(tty)" ]]; then
+    printf 'tt exit: terminal and tmux pane differ.\n' >&2
+    return 1
+  fi
+  client="$("$TMUX_BIN" -N -S "$socket" list-clients \
+    -f "#{&&:#{==:#{pane_id},$TMUX_PANE},#{==:#{client_control_mode},0}}" -F '#{client_name}')" || return
+  if [[ -z "$client" || "$client" == *$'\n'* ]]; then
+    printf 'tt exit: cannot identify one client. Use the tmux detach binding in your client.\n' >&2
+    return 1
+  fi
+  "$TMUX_BIN" -N -S "$socket" detach-client -t "$client"
+}
+
 mobile_group_session_name() {
   local source_session="$1"
   local sanitized
@@ -1260,7 +1288,7 @@ apply_studio_pane_titles() {
   fi
 
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-status top
-  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#ff9e64,#9ece6a}}},bold]$agent_label#[default] #{?@tt_base_title,#{@tt_base_title},#{pane_title}} "
+  "$TMUX_BIN" set-window-option -t "$target" -q pane-border-format " #{pane_index} #{?@tt_note,#[fg=#e0af68]● #[default],}#[fg=#{?#{==:$agent_kind,CLAUDE},#bb9af7,#{?#{==:$agent_kind,CODEX},#7dcfff,#{?#{==:$agent_kind,OMP},#ff9e64,#9ece6a}}},bold]$agent_label#[default] $TMUX_PANE_TITLE_FORMAT "
   "$TMUX_BIN" set-window-option -t "$target" -q pane-border-style "fg=#292e42,bg=default"
   "$TMUX_BIN" set-window-option -t "$target" -q pane-active-border-style "fg=#7aa2f7,bg=default"
 }
@@ -1290,11 +1318,16 @@ set_agent_pane_title() {
   fi
   [[ -n "$target" && -n "$title" ]] || { echo "usage: tt title [target] <short title>" >&2; exit 2; }
 
-  "$TMUX_BIN" set-option -pt "$target" @tt_base_title "$title" 2>/dev/null || true
+  title="$(printf '%s' "$title" | LC_ALL=C tr '\001-\037\177' ' ')"
+  "$TMUX_BIN" set-option -pt "$target" @tt_base_title "$title" || return
   path="$("$TMUX_BIN" display-message -p -t "$target" '#{pane_current_path}' 2>/dev/null || true)"
   set_pane_git_label "$target" "$path"
-  "$TMUX_BIN" select-pane -t "$target" -T "$title" 2>/dev/null || true
-  write_agent_cockpit_state "$(agent_cockpit_state_file)" --quiet
+  "$TMUX_BIN" select-pane -t "$target" -T "${title//#/##}" || return
+  if [[ -e "$(agent_autosave_off_dir)" ]]; then
+    write_agent_cockpit_state "$(agent_cockpit_state_file)" --quiet
+  else
+    autosave_snapshot_cycle
+  fi
 }
 
 sync_agent_pane_context() {
@@ -2548,11 +2581,10 @@ human_age() {
   fi
 }
 
-manifest_value_for() {
+manifest_title_for() {
   local manifest="$1"
   local wanted_session="$2"
   local wanted_pane="$3"
-  local wanted_field="$4"
   local session pane dir title command rows
 
   [[ -f "$manifest" ]] || return 0
@@ -2563,17 +2595,7 @@ manifest_value_for() {
   while IFS=$'\034' read -r session pane dir title command || [[ -n "${session:-}" ]]; do
     [[ -n "${session:-}" && "${session:0:1}" != "#" ]] || continue
     [[ "$session" == "$wanted_session" && "$pane" == "$wanted_pane" ]] || continue
-    case "$wanted_field" in
-      dir)
-        printf '%s\n' "$dir"
-        ;;
-      title)
-        printf '%s\n' "$title"
-        ;;
-      command)
-        printf '%s\n' "$command"
-        ;;
-    esac
+    printf '%s\n' "$title"
     return 0
   done < <(printf '%s\n' "$rows")
 }
@@ -2606,19 +2628,19 @@ apply_agent_manifest_metadata() {
 }
 
 collect_agent_cockpit_state() {
-  local seed panes session profile window pane window_panes dir start_command current_command live_title base_title seed_title seed_command command title
+  local seed panes session profile window pane window_panes dir title
   seed="$(agent_cockpit_manifest)"
   if [[ "$seed" == "$(agent_cockpit_state_file)" ]]; then
     seed="$(agent_cockpit_seed_manifest)"
   fi
 
-  if ! panes="$("$TMUX_BIN" list-panes -a -F '#{session_name}	#{@tt_profile}	#{window_index}	#{pane_index}	#{window_panes}	#{pane_current_path}	#{pane_start_command}	#{pane_current_command}	#{pane_title}	#{@tt_base_title}' 2>/dev/null | tsv_records 10)"; then
+  if ! panes="$("$TMUX_BIN" list-panes -a -F "#{session_name}	#{@tt_profile}	#{window_index}	#{pane_index}	#{window_panes}	#{pane_current_path}	$TMUX_PANE_TITLE_FORMAT" 2>/dev/null | tsv_records 7)"; then
     printf 'tt snapshot failed: could not list tmux panes\n' >&2
     return 1
   fi
 
   printf '# session\tpane\tdir\ttitle\tcommand\n'
-  while IFS=$'\034' read -r session profile window pane window_panes dir start_command current_command live_title base_title || [[ -n "${session:-}" ]]; do
+  while IFS=$'\034' read -r session profile window pane window_panes dir title || [[ -n "${session:-}" ]]; do
     [[ -n "${session:-}" ]] || continue
     [[ "$session" != ttm-* ]] || continue
     [[ "$profile" != "ops" ]] || continue
@@ -2627,24 +2649,13 @@ collect_agent_cockpit_state() {
     # The legacy agent manifest has no window column. Never alias later windows.
     [[ "$window" == "1" ]] || continue
 
-    seed_title="$(manifest_value_for "$seed" "$session" "$pane" title)"
-    seed_command="$(manifest_value_for "$seed" "$session" "$pane" command)"
-
-    if [[ -n "$base_title" ]]; then
-      title="$base_title"
-    elif [[ -z "$seed_command" && "$current_command" == "zsh" && -n "$live_title" && "$live_title" != "zsh" ]]; then
-      title="$live_title"
-    elif [[ -n "$seed_title" ]]; then
-      title="$seed_title"
-    elif [[ -n "$live_title" ]]; then
-      title="$live_title"
-    else
-      title="$(fallback_title_for_path "$dir")"
+    if [[ -z "$title" ]]; then
+      title="$(manifest_title_for "$seed" "$session" "$pane")" || return
+      [[ -n "$title" ]] || title="$(fallback_title_for_path "$dir")"
     fi
 
     # The publisher supplies canonical commands from exact live session metadata.
-    command=""
-    printf '%s\t%s\t%s\t%s\t%s\n' "$session" "$pane" "$dir" "$title" "$command"
+    printf '%s\t%s\t%s\t%s\t\n' "$session" "$pane" "$dir" "$title"
   done < <(printf '%s\n' "$panes")
 }
 
@@ -2776,11 +2787,8 @@ restore_preview() {
   fi
 
   check_omp_preview "$snapshot" all "" || return
+  printf 'Saved snapshot: %s\n' "$snapshot"
   awk -F '\t' '
-    BEGIN {
-      printf "%-16s %-7s %-10s %-12s %-28s %-38s %s\n", "target", "kind", "status", "bucket", "title", "cwd", "restore"
-      printf "%-16s %-7s %-10s %-12s %-28s %-38s %s\n", "------", "----", "------", "------", "-----", "---", "-------"
-    }
     $1 == "# target" {
       bucket_column = 0
       for (column = 2; column <= NF; column++) {
@@ -2788,7 +2796,13 @@ restore_preview() {
       }
       next
     }
-    $1 !~ /^#/ && ($2 == "codex" || $2 == "claude" || $2 == "omp") {
+    $1 !~ /^#/ && ($2 == "shell" || $2 == "codex" || $2 == "claude" || $2 == "omp") {
+      window = $1
+      sub(/[.][0-9]+$/, "", window)
+      if (!(window in windows)) { windows[window] = 1; window_count++ }
+      if ($2 == "shell") shells++
+      else if ($7 == "exact" && $6 != "" && $8 != "") exact++
+      else manual++
       title = $4
       cwd = $3
       if (length(title) > 27) title = substr(title, 1, 24) "..."
@@ -2796,7 +2810,13 @@ restore_preview() {
       # Legacy columns 9/10 held marker/bucket; current snapshots use owner/exit.
       bucket = bucket_column && bucket_column <= NF ? $bucket_column : ""
       if (bucket == "") bucket = "-"
-      printf "%-16s %-7s %-10s %-12s %-28s %-38s %s\n", $1, $2, $7, bucket, title, cwd, $8
+      rows[++panes] = sprintf("%-16s %-7s %-10s %-12s %-28s %-38s %s", $1, $2, $7, bucket, title, cwd, $8)
+    }
+    END {
+      printf "Saved coverage: %d panes in %d windows · %d exact agent plans · %d shells · %d agent panes need manual review\n\n",
+             panes, window_count, exact, shells, manual
+      printf "%-16s %-7s %-10s %-12s %-28s %-38s %s\n", "target", "kind", "status", "bucket", "title", "cwd", "restore"
+      for (i = 1; i <= panes; i++) print rows[i]
     }
   ' "$snapshot"
   if grep -q '^# pane-markers' "$snapshot"; then
@@ -4369,42 +4389,6 @@ list_sessions() {
   "$TMUX_BIN" list-sessions -F '#S' 2>/dev/null || true
 }
 
-session_summary() {
-  local session="$1"
-  local pane_count profile window_count
-  profile="$("$TMUX_BIN" show-options -t "$session" -qv @tt_profile 2>/dev/null || true)"
-  if [[ -n "$profile" ]]; then
-    printf '%s' "$profile"
-    return 0
-  fi
-
-  pane_count="$("$TMUX_BIN" list-panes -t "$session" 2>/dev/null | wc -l | tr -d ' ')"
-  window_count="$("$TMUX_BIN" list-windows -t "$session" 2>/dev/null | wc -l | tr -d ' ')"
-
-  if [[ "$pane_count" == "6" && "$window_count" == "1" ]]; then
-    printf 'studio'
-  else
-    printf 'plain'
-  fi
-}
-
-profile_label() {
-  case "$1" in
-    studio)
-      printf 'ai'
-      ;;
-    plain)
-      printf 'shell'
-      ;;
-    mobile)
-      printf 'mobile'
-      ;;
-    *)
-      printf '%s' "$1"
-      ;;
-  esac
-}
-
 choose_with_fzf() {
   command -v fzf >/dev/null 2>&1 || return 1
   printf '%s\n' "$@" | fzf --prompt='tt > ' --height=40% --layout=reverse --border
@@ -4423,15 +4407,11 @@ choose_with_select() {
 }
 
 choose_option() {
-  local options=("$@")
-  local selected
-
-  if selected="$(choose_with_fzf "${options[@]}")"; then
-    printf '%s\n' "$selected"
-    return 0
+  if command -v fzf >/dev/null 2>&1; then
+    choose_with_fzf "$@"
+  else
+    choose_with_select "$@"
   fi
-
-  choose_with_select "${options[@]}"
 }
 
 prompt_session_name() {
@@ -4451,137 +4431,107 @@ prompt_session_name() {
   fi
 }
 
-run_menu() {
-  local session selection summary cockpit_option
-  local -a options=()
-
-  cockpit_option="new     [cockpit] $(cockpit_topology_label) cockpit"
-  while IFS= read -r session; do
-    [[ -n "$session" ]] || continue
-    summary="$(session_summary "$session")"
-    options+=("attach  [$(profile_label "$summary")]  $session")
-  done < <(list_sessions)
-
-  options+=("new     [ai]     agent cockpit (3x2)")
-  options+=("$cockpit_option")
-  options+=("new     [shell]  normal tmux session")
-  options+=("new     [mobile] phone-sized tmux session")
-  options+=("reset   [ai]     kill server + fresh agent cockpit")
-  options+=("reset   [shell]  kill server + fresh shell session")
-  options+=("reset   [mobile] kill server + fresh phone session")
-  options+=("restore [layout] unzoom windows + retile 6-pane sessions")
-  options+=("restore [preview] Codex/Claude/OMP restore map")
-  options+=("recover [cockpit] rebuild CX-saved cockpit")
-  options+=("recover [agents] rebuild saved agent cockpit")
-  options+=("snapshot [agents] save live agent cockpit")
-  options+=("snapshot [codex]  save Codex/Claude/OMP restore map")
-  options+=("snapshot [history] list capped snapshots")
-  options+=("autosave [on]    keep agent snapshot warm")
-  options+=("autosave [off]   disable agent snapshot hooks")
-  options+=("refresh [agents] respawn agents with color env")
-  options+=("sync    [pane]   refresh branch/worktree label")
-  options+=("title   [pane]   set current pane title")
-  options+=("colorfix [theme]  reapply tmux colors/env")
-  options+=("titles  [on]     show pane title bars")
-  options+=("titles  [off]    hide pane title bars")
-  options+=("kill    [all]    stop tmux server")
-
-  selection="$(choose_option "${options[@]}")"
-
-  case "$selection" in
-    attach*)
-      attach_or_switch "${selection##*  }"
+show_help() {
+  local topic="${1:-}"
+  case "$topic" in
+    "")
+      printf '%s\n' \
+        'tt                         Open the tmux launcher' \
+        'tt attach <session>        Reopen a running session' \
+        'tt exit                    Detach your client and leave the session running' \
+        'tt ls                      List running sessions' \
+        'tt status                  Check autosave and recovery coverage' \
+        'tt codex-snapshot          Save pane and agent recovery state' \
+        'tt restore-preview [file]  Inspect a saved recovery plan' \
+        'tt help all                Show advanced commands'
       ;;
-    "new     [ai]     agent cockpit (3x2)")
-      session="$(prompt_session_name "ai session" "studio")"
-      [[ -n "$session" ]] || exit 1
-      create_studio "$session"
-      ;;
-    "$cockpit_option")
-      session="$(prompt_session_name "cockpit session" "cockpit")"
-      [[ -n "$session" ]] || exit 1
-      create_ops "$session"
-      ;;
-    "new     [shell]  normal tmux session")
-      session="$(prompt_session_name "shell session")"
-      [[ -n "$session" ]] || exit 1
-      create_plain "$session"
-      ;;
-    "new     [mobile] phone-sized tmux session")
-      session="$(prompt_session_name "mobile session" "mobile")"
-      [[ -n "$session" ]] || exit 1
-      create_mobile "$session"
-      ;;
-    "reset   [ai]     kill server + fresh agent cockpit")
-      session="$(prompt_session_name "fresh ai session" "studio")"
-      [[ -n "$session" ]] || exit 1
-      reset_to_profile ai "$session"
-      ;;
-    "reset   [shell]  kill server + fresh shell session")
-      session="$(prompt_session_name "fresh shell session" "main")"
-      [[ -n "$session" ]] || exit 1
-      reset_to_profile shell "$session"
-      ;;
-    "reset   [mobile] kill server + fresh phone session")
-      session="$(prompt_session_name "fresh mobile session" "mobile")"
-      [[ -n "$session" ]] || exit 1
-      reset_to_profile mobile "$session"
-      ;;
-    "restore [layout] unzoom windows + retile 6-pane sessions")
-      restore_studio_layout
-      ;;
-    "restore [preview] Codex/Claude/OMP restore map")
-      restore_preview
-      ;;
-    "recover [cockpit] rebuild CX-saved cockpit")
-      recover_cockpit
-      ;;
-    "recover [agents] rebuild saved agent cockpit")
-      recover_agent_cockpit
-      ;;
-    "snapshot [agents] save live agent cockpit")
-      write_agent_cockpit_state
-      ;;
-    "snapshot [codex]  save Codex/Claude/OMP restore map")
-      write_codex_cockpit_snapshot
-      ;;
-    "snapshot [history] list capped snapshots")
-      list_snapshot_history
-      ;;
-    "autosave [on]    keep agent snapshot warm")
-      activate_agent_autosave --explicit
-      ;;
-    "autosave [off]   disable agent snapshot hooks")
-      clear_agent_autosave_hooks
-      ;;
-    "refresh [agents] respawn agents with color env")
-      refresh_agent_pane_colors
-      ;;
-    "sync    [pane]   refresh branch/worktree label")
-      sync_agent_pane_context "${TMUX_PANE:-all}"
-      ;;
-    "title   [pane]   set current pane title")
-      title="$(prompt_session_name "pane title")"
-      [[ -n "$title" ]] || exit 1
-      set_agent_pane_title "$title"
-      ;;
-    "colorfix [theme]  reapply tmux colors/env")
-      apply_recovery_theme
-      install_agent_autosave_hooks
-      ;;
-    "titles  [on]     show pane title bars")
-      apply_agent_manifest_metadata "$(agent_cockpit_manifest)"
-      apply_studio_pane_titles "${TMUX_PANE:-}"
-      ;;
-    "titles  [off]    hide pane title bars")
-      clear_studio_pane_titles "${TMUX_PANE:-}"
-      ;;
-    "kill    [all]    stop tmux server")
-      kill_server
+    all)
+      show_help
+      printf '\n'
+      printf '%s\n' 'Launch and panes' \
+        '  cockpit, ai, shell, mobile, new-window, upgrade-ops-shells' \
+        '  title, titles, sync, note, marker, inbox, mosh-attn' \
+        'Snapshots and recovery' \
+        '  snapshot, codex-snapshot-show, snapshot-history, outside' \
+        '  restore-preview, codex-restore [preview|all|pane|window|session]' \
+        '  recover [cockpit|agents], recovery-config, autosave [on|off]' \
+        'Maintenance' \
+        '  doctor [--check|--fix], colorfix, status-audit, popup, wsl-bridge' \
+        '  pane-menu-bind, window-menu-bind, restore [target], refresh agents' \
+        'Destructive maintenance' \
+        '  reset [ai|shell|mobile], kill'
       ;;
     *)
-      echo "unknown selection: $selection" >&2
-      exit 1
+      printf 'usage: tt help [all]\n' >&2
+      return 2
+      ;;
+  esac
+}
+
+run_menu() {
+  local session selection row status label_format
+  local -a options=()
+  local profile_format='#{?@tt_profile,#{@tt_profile},#{?#{&&:#{==:#{window_panes},6},#{==:#{session_windows},1}},studio,plain}}'
+
+  label_format="#{?#{==:$profile_format,studio},ai,#{?#{==:$profile_format,plain},shell,$profile_format}}"
+  while IFS= read -r row; do
+    [[ -n "$row" ]] && options+=("$row")
+  done < <("$TMUX_BIN" -N list-sessions -F "attach  [$label_format]  #{session_name}" 2>/dev/null || true)
+
+  options+=("New cockpit" "New agent studio" "New shell" "New mobile session")
+  options+=("Recovery status" "Save recovery snapshot" "Preview recovery snapshot")
+  if [[ -n "${TMUX:-}" ]]; then
+    options+=("Detach from tmux")
+  fi
+  options+=("Close menu")
+
+  selection="$(choose_option "${options[@]}")" || {
+    status=$?
+    (( status == 1 || status == 130 )) && return 0
+    return "$status"
+  }
+  case "$selection" in
+    "attach  ["*)
+      attach_or_switch "${selection#*]  }"
+      ;;
+    "New cockpit")
+      session="$(prompt_session_name "cockpit session" "cockpit")"
+      [[ -n "$session" ]] || return 0
+      create_ops "$session"
+      ;;
+    "New agent studio")
+      session="$(prompt_session_name "ai session" "studio")"
+      [[ -n "$session" ]] || return 0
+      create_studio "$session"
+      ;;
+    "New shell")
+      session="$(prompt_session_name "shell session" "shell")"
+      [[ -n "$session" ]] || return 0
+      create_plain "$session"
+      ;;
+    "New mobile session")
+      session="$(prompt_session_name "mobile session" "mobile")"
+      [[ -n "$session" ]] || return 0
+      create_mobile "$session"
+      ;;
+    "Recovery status")
+      status_report
+      ;;
+    "Save recovery snapshot")
+      write_codex_cockpit_snapshot
+      ;;
+    "Preview recovery snapshot")
+      restore_preview
+      ;;
+    "Detach from tmux")
+      detach_own_client
+      ;;
+    "Close menu"|"")
+      return 0
+      ;;
+    *)
+      printf 'unknown selection: %s\n' "$selection" >&2
+      return 1
       ;;
   esac
 }
@@ -4589,6 +4539,13 @@ run_menu() {
 case "${1:-}" in
   "")
     run_menu
+    ;;
+  help|-h|--help)
+    show_help "${2:-}"
+    ;;
+  exit|detach)
+    [[ $# -eq 1 ]] || { printf 'usage: tt exit\n' >&2; exit 2; }
+    detach_own_client
     ;;
   ai|studio)
     create_studio "${2:-studio}"
@@ -4893,7 +4850,7 @@ case "${1:-}" in
     if "$TMUX_BIN" has-session -t "$1" 2>/dev/null; then
       attach_or_switch "$1"
     else
-      echo "usage: tt [ai [session]|ops [session]|new-window [--before|--after] [--socket path] [--target pane-id|window-id]|shell [session]|mobile [session]|reset [ai|shell|mobile] [session]|window-menu-bind [socket-path]|inbox [review|handoff|list]|pane-menu-bind [socket-path]|restore [target]|restore-preview [snapshot]|recover [manifest] [attach-session]|snapshot [file] [--quiet]|codex-snapshot [file] [--quiet]|codex-snapshot-show [snapshot]|snapshot-history [codex-cockpit|agent-cockpit] [limit]|outside [snapshot]|status|doctor [--fix|--check]|popup [snapshot|restore-preview|snapshot-history|outside|status|doctor]|codex-restore [preview|all|pane <target>|window <session:window>] [snapshot] [--execute]|autosave [on|off]|refresh [agents]|sync [target|all]|note [set|clear|show|edit|prompt|sync|list]|marker [set|clear|sync|list]|title [target] <short-title>|colorfix|status-audit|titles [on|off] [target]|wsl-bridge ensure|kill|attach <session>|ls]" >&2
+      printf 'tt: unknown command %s. See tt help.\n' "$1" >&2
       exit 2
     fi
     ;;

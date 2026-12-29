@@ -108,6 +108,97 @@ class PrivateTmuxTest(unittest.TestCase):
                               capture_output=True, text=True, check=True, timeout=5).stdout
 
 
+class SnapshotRoundTripTest(PrivateTmuxTest):
+    def test_saved_window_names_titles_and_exact_resume_round_trip(self):
+        session = "roundtrip"
+        work = self.root / "work with spaces"
+        work.mkdir()
+        launcher = self.root / "source-codex" / "codex"
+        launcher.parent.mkdir()
+        subprocess.run(["cc", "-x", "c", "-o", str(launcher), "-"],
+                       input="#include <unistd.h>\nint main(void) { sleep(120); return 0; }\n",
+                       text=True, check=True, timeout=30)
+        sid = "11111111-1111-1111-1111-111111111111"
+        history = self.root / "codex/sessions/fixture.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({
+            "type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(work)},
+        }) + "\n")
+        self.addCleanup(self.run_tmux, "kill-session", "-t", "=" + session, check=False)
+        config = self.root / "source.conf"
+        config.write_text("set -g base-index 1\nset -g pane-base-index 1\nset -g remain-on-exit on\n")
+        self.run_tmux("-f", str(config), "new-session", "-d", "-s", session, "-n", "ops", "-c", str(work),
+                      "/bin/sh", "-c", 'exec 3>>"$1"; exec "$2" 120',
+                      "fixture", str(history), str(launcher))
+        for args in (
+            ("split-window", "-d", "-t", f"{session}:1", "-c", str(work)),
+            ("new-window", "-d", "-t", f"{session}:2", "-n", "l1", "-c", str(work)),
+            ("new-window", "-d", "-t", f"{session}:3", "-n", "l2", "-c", str(work)),
+        ):
+            result = self.run_tmux(*args, "sleep 120", check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        source_pane = self.run_tmux("display-message", "-p", "-t", f"{session}:1.1", "#{pane_dead}").stdout
+        self.assertEqual(source_pane.strip(), "0",
+                         self.run_tmux("capture-pane", "-p", "-t", f"{session}:1.1").stdout)
+        titles = ["operator agent", "operator shell", "first lane", "second lane"]
+        for target, title in zip(("1.1", "1.2", "2.1", "3.1"), titles):
+            self.run_tmux("set-option", "-pt", f"{session}:{target}", "@tt_base_title", title)
+
+        home_bin = Path(self.env["HOME"]) / "bin"
+        home_bin.mkdir()
+        (home_bin / "python3").symlink_to(sys.executable)
+        args_file = self.root / "resume-args"
+        args_pending = args_file.with_suffix(".pending")
+        fake = home_bin / "codex"
+        fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + shlex.quote(str(args_pending)) +
+                        "\n" + shlex.join(["mv", str(args_pending), str(args_file)]) +
+                        "\nexec /bin/sleep 120\n")
+        fake.chmod(0o700)
+        shell = home_bin / "fixture-shell"
+        shell.write_text("#!/bin/sh\nexec /bin/sleep 120\n")
+        shell.chmod(0o700)
+        env = dict(self.env, CODEX_HOME=str(history.parent.parent),
+                   PATH=f"{home_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+                   TT_LOGIN_SHELL=str(shell), TT_OPERATOR_TMUX_SCOPE="recover:" + session)
+
+        def invoke(command, *args, env=env):
+            result = subprocess.run([*command, *map(str, args)], env=env, capture_output=True,
+                                    text=True, timeout=40)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            return result.stdout
+
+        tt = ["/bin/bash", str(REPO / "bin/tt")]
+        writer = [sys.executable, str(REPO / "bin/tt-codex-snapshot-writer")]
+        snapshot = self.root / "captured.tsv"
+        formats = "#{window_index}\t#{window_name}\t#{pane_index}\t#{@tt_base_title}\t#{pane_current_path}"
+        original = self.run_tmux("list-panes", "-s", "-t", session, "-F", formats).stdout
+        invoke(tt, "codex-snapshot", snapshot, "--quiet")
+        saved = snapshot.read_bytes()
+        preview = invoke(tt, "restore-preview", snapshot)
+        self.assertIn("4 panes in 3 windows · 1 exact agent plans · 3 shells", preview)
+        for title in titles:
+            self.assertIn(title, preview)
+        self.run_tmux("kill-session", "-t", "=" + session)
+
+        target_socket = self.root / "restore.sock"
+        target_tmux = [self.tmux, "-N", "-S", str(target_socket)]
+        recover_tmux = self.root / "restore-tmux"
+        recover_tmux.write_text("#!/bin/sh\nexec " + shlex.join([self.tmux, "-S", str(target_socket)]) + ' "$@"\n')
+        recover_tmux.chmod(0o700)
+        self.addCleanup(subprocess.run, [*target_tmux, "kill-session", "-t", "=" + session],
+                        env=env, capture_output=True, timeout=10)
+        dest = dict(env, TT_TMUX_BIN=str(recover_tmux))
+        frozen = invoke(writer, "--freeze-recovery", "codex", snapshot, session, env=dest).strip()
+        invoke(writer, "--recover-cold", "codex", frozen, session, "0", env=dest)
+        try:
+            wait_for(args_file, timeout=15)
+        except RuntimeError:
+            self.fail(invoke(target_tmux, "capture-pane", "-p", "-t", f"{session}:1.1", env=dest))
+        self.assertEqual(args_file.read_text().splitlines(), ["resume", "--no-alt-screen", sid])
+        self.assertEqual(invoke(target_tmux, "list-panes", "-s", "-t", session, "-F", formats), original)
+        self.assertEqual(snapshot.read_bytes(), saved)
+
+
 class PaletteTest(PrivateTmuxTest):
     def start(self, config):
         config_path = self.root / "tmux.conf"

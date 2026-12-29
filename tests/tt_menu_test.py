@@ -101,6 +101,38 @@ class MenuTests(unittest.TestCase):
     def panes(self):
         return self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").splitlines()
 
+    def test_exit_detaches_only_the_interactive_client(self):
+        self.tmux("respawn-pane", "-k", "-t", self.pane, "/bin/sh")
+        before = self.panes()
+        command = f"/bin/bash {shlex.quote(str(ROOT / 'bin/tt'))} exit"
+        result = subprocess.run(["/bin/bash", str(ROOT / "bin/tt"), "exit"],
+                                env=dict(self.env, TMUX_PANE=self.pane),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("interactive tmux pane", result.stderr)
+
+        second_master, second_slave = pty.openpty()
+        self.fds.extend((second_master, second_slave))
+        fcntl.ioctl(second_slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+        client_env = {key: value for key, value in self.env.items() if key != "TMUX"}
+        self.children.append(subprocess.Popen(
+            [TMUX, "-N", "-S", self.socket, "attach-session", "-t", "fixture"],
+            env=client_env, stdin=second_slave, stdout=second_slave, stderr=second_slave,
+            start_new_session=True))
+        second = self.wait(lambda: next((client for client in
+                           self.tmux("list-clients", "-F", "#{client_name}").splitlines()
+                           if client != self.client), ""))
+
+        os.write(self.master, command.encode() + b"\r")
+        self.output("cannot identify one client")
+        self.assertCountEqual(self.tmux("list-clients", "-F", "#{client_name}").splitlines(),
+                              [self.client, second])
+
+        self.tmux("detach-client", "-t", second)
+        os.write(self.master, command.encode() + b"\r")
+        self.wait(lambda: not self.tmux("list-clients", "-F", "#{client_name}").strip())
+        self.assertCountEqual(self.panes(), before)
+
     def test_window_tab_drag_and_picker(self):
         self.tmux("rename-window", "-t", self.pane, "OPS")
         self.tmux("rename-window", "-t", self.other, "L01")
