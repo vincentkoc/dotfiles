@@ -1308,6 +1308,8 @@ Commands:
   gwt clone <repo> [dest] [--checkout <profile>|--full] [--history full|blobless]
   gwt new <branch> [start-point]   Create/add worktree under the selected GWT root
   gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]
+                                    Use --full for tasks that need every tracked path.
+                                    Later sparse expansion uses Git without GWT sharing.
   gwt new|add <branch> [start-point] --dependency-source <absolute-install-root>
   gwt new <branch> [start-point] --cow-from <immutable-seed>  Experimental APFS sharing
   gwt ls [--raw|--plain|--color|--no-color]
