@@ -208,6 +208,74 @@ class QuicksshTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(calls, [])
 
+    def keymaker_generation(self):
+        temporary = tempfile.TemporaryDirectory(dir=Path.home().resolve())
+        self.addCleanup(temporary.cleanup)
+        generation = Path(temporary.name) / "release candidate"
+        binary = generation / "bin/keymaker"
+        binary.parent.mkdir(parents=True)
+        config = generation / "config/profiles.toml"
+        config.parent.mkdir()
+        config.write_text("[profiles]\n")
+        binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CALL_LOG'], 'a') as log:\n"
+            "    log.write(json.dumps([os.environ['KEYMAKER_CONFIG_DIR'], *sys.argv[1:]]) + '\\n')\n"
+        )
+        binary.chmod(0o700)
+        with (self.extras / "quickssh_hosts.sh").open("a") as hosts:
+            hosts.write(f"quickssh_keymaker_generation_testbox='{generation}'\n")
+        return generation, binary
+
+    def test_keymaker_generation_selects_binary_and_config_for_one_alias(self):
+        self.keymaker_alias()
+        self.keymaker_alias("mobilebox", "automation")
+        generation, _ = self.keymaker_generation()
+        code, _, calls = self.run_quickssh("testbox", KEYMAKER_CONFIG_DIR="/ambient-config")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [[str(generation / "config"), "ssh", "example-target", "--auth", "desktop", "--"]])
+
+        self.log.unlink()
+        code, _, calls = self.run_quickssh("mobilebox")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [["keymaker", "ssh", "example-target", "--auth", "automation", "--mosh", "--"]])
+
+    def test_keymaker_generation_refuses_symlink_and_incomplete_mapping(self):
+        self.service_alias()
+        _, binary = self.keymaker_generation()
+        code, _, calls = self.run_quickssh("testbox")
+        self.assertEqual((code, calls), (2, []))
+
+        self.keymaker_alias()
+        binary.unlink()
+        binary.symlink_to(self.bin / "keymaker")
+        code, _, calls = self.run_quickssh("testbox")
+        self.assertEqual((code, calls), (2, []))
+
+    def test_keymaker_generation_refuses_writable_path_components(self):
+        self.service_alias()
+        self.keymaker_alias()
+        generation, binary = self.keymaker_generation()
+        binary.chmod(0o770)
+        code, _, calls = self.run_quickssh("testbox")
+        self.assertEqual((code, calls), (2, []))
+        binary.chmod(0o700)
+        generation.parent.chmod(0o770)
+        code, _, calls = self.run_quickssh("testbox")
+        self.assertEqual((code, calls), (2, []))
+
+    def test_keymaker_generation_refuses_a_symlinked_ancestor(self):
+        self.service_alias()
+        self.keymaker_alias()
+        generation, _ = self.keymaker_generation()
+        link = generation.parent / "linked-parent"
+        link.symlink_to(generation.parent, target_is_directory=True)
+        with (self.extras / "quickssh_hosts.sh").open("a") as hosts:
+            hosts.write(f"quickssh_keymaker_generation_testbox='{link / generation.name}'\n")
+        code, _, calls = self.run_quickssh("testbox")
+        self.assertEqual((code, calls), (2, []))
+
     def test_keymaker_preserves_named_auth_and_transport_options(self):
         self.keymaker_alias("mobilebox", "automation")
         code, _, calls = self.run_quickssh("-s", "mobilebox")

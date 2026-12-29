@@ -312,6 +312,12 @@ This dispatches to `keymaker ssh example-builder --auth desktop`. Use a
 Keymaker release that supports the configured auth and transport options.
 Quickssh reports an incomplete mapping or a failure from the selected route.
 
+To switch a single alias to a specific Keymaker binary and config together, set
+`quickssh_keymaker_generation_example_builder` to a protected, user-owned
+directory containing `bin/keymaker` and `config/profiles.toml`. Use an absolute
+path without a trailing slash. Stage and check both files before selecting that
+directory. An invalid generation stops the connection.
+
 The Linux tmux profile keeps the desktop status/tab colors, powerline separators,
 indicators, and `tt` note/pane menus without macOS clipboard helpers or GUI setup.
 On an existing server, parse it with `tmux source-file -n ~/.tmux.conf.local`,

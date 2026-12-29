@@ -164,14 +164,16 @@ service_account_target() {
 }
 
 keymaker_route() {
-  local alias_key="${1//-/_}" target_var auth_var route_target route_auth
+  local alias_key="${1//-/_}" target_var auth_var generation_var route_target route_auth generation=""
 
   [[ -n "$alias_key" && "$alias_key" != *[!a-zA-Z0-9_]* ]] || return 1
   load_legacy_hosts || return 1
   target_var="quickssh_keymaker_targets_${alias_key}"
   auth_var="quickssh_keymaker_auth_${alias_key}"
+  generation_var="quickssh_keymaker_generation_${alias_key}"
   if ! declare -p "$target_var" >/dev/null 2>&1 &&
-     ! declare -p "$auth_var" >/dev/null 2>&1; then
+     ! declare -p "$auth_var" >/dev/null 2>&1 &&
+     ! declare -p "$generation_var" >/dev/null 2>&1; then
     return 1
   fi
   route_target="${!target_var:-}"
@@ -181,7 +183,67 @@ keymaker_route() {
     printf 'quickssh: Keymaker mapping requires a target and named auth route\n' >&2
     return 2
   fi
-  printf '%s\t%s\n' "$route_target" "$route_auth"
+  if declare -p "$generation_var" >/dev/null 2>&1; then
+    generation="${!generation_var:-}"
+    if [[ "$generation" != /* || "$generation" == */ || "$generation" == *//* ||
+          "$generation" == *[[:cntrl:]]* ||
+          "$generation/" == */../* || "$generation/" == */./* ]]; then
+      printf 'quickssh: Keymaker generation requires an absolute directory\n' >&2
+      return 2
+    fi
+  fi
+  printf '%s\t%s\t%s\n' "$route_target" "$route_auth" "$generation"
+}
+
+keymaker_path_protected() {
+  local path="$1" platform="$2" metadata owner mode links acl entry
+  [[ ! -L "$path" ]] || return 1
+  if [[ "$platform" == Darwin ]]; then
+    metadata="$(/usr/bin/stat -f '%u:%Lp:%l' "$path")" || return 1
+    acl="$(LC_ALL=C /bin/ls -blde "$path")" || return 1
+    # Darwin ACLs can grant write access independently of the mode bits.
+    if [[ "$acl" == *$'\n'* ]]; then
+      while IFS= read -r entry; do
+        [[ "$entry" == *" deny "* && "$entry" != *" allow "* ]] || return 1
+      done <<< "${acl#*$'\n'}"
+    fi
+  elif [[ "$platform" == Linux ]]; then
+    metadata="$(/usr/bin/stat -c '%u:%a:%h' "$path")" || return 1
+  else
+    return 1
+  fi
+  IFS=: read -r owner mode links <<< "$metadata"
+  [[ "$owner" == 0 || "$owner" == "$EUID" ]] || return 1
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#7022) == 0 )) || return 1
+  [[ -d "$path" || ( -f "$path" && "$links" == 1 ) ]]
+}
+
+select_keymaker_generation() {
+  local generation="$1" path platform
+  platform="$(/usr/bin/uname -s)"
+  keymaker_binary="$generation/bin/keymaker"
+  keymaker_config="$generation/config"
+  if [[ ! -d "$generation" || ! -d "$generation/bin" || ! -d "$keymaker_config" ||
+        ! -f "$keymaker_binary" || ! -x "$keymaker_binary" || ! -f "$keymaker_config/profiles.toml" ]]; then
+    printf 'quickssh: Keymaker generation lacks an executable or configuration\n' >&2
+    return 2
+  fi
+  for path in "$generation/bin" "$keymaker_binary" "$keymaker_config" "$keymaker_config/profiles.toml"; do
+    if [[ ! -O "$path" ]] || ! keymaker_path_protected "$path" "$platform"; then
+      printf 'quickssh: Keymaker generation contains an unsafe file or directory\n' >&2
+      return 2
+    fi
+  done
+  path="$generation"
+  while :; do
+    if [[ ! -d "$path" ]] || ! keymaker_path_protected "$path" "$platform"; then
+      printf 'quickssh: Keymaker generation has unsafe directory ancestry\n' >&2
+      return 2
+    fi
+    [[ "$path" == / ]] && break
+    path="${path%/*}"
+    path="${path:-/}"
+  done
 }
 
 legacy_host_mosh_ports() {
@@ -379,10 +441,12 @@ port=""
 service_target=""
 keymaker_target=""
 keymaker_auth=""
+keymaker_generation=""
+keymaker_binary=keymaker
 route_status=0
 
 if route="$(keymaker_route "$input")"; then
-  IFS=$'\t' read -r keymaker_target keymaker_auth <<< "$route"
+  IFS=$'\t' read -r keymaker_target keymaker_auth keymaker_generation <<< "$route"
 else
   route_status=$?
 fi
@@ -391,6 +455,9 @@ if (( route_status > 1 )); then
 fi
 
 if [[ -n "$keymaker_target" ]]; then
+  if [[ -n "$keymaker_generation" ]]; then
+    select_keymaker_generation "$keymaker_generation" || exit $?
+  fi
   if legacy_host_prefers_mosh "$input"; then
     use_mosh=true
   fi
@@ -463,7 +530,10 @@ trap 'exit 143' TERM
 
 if [[ -n "$keymaker_target" || -n "$service_target" ]]; then
   if [[ -n "$keymaker_target" ]]; then
-    transport=(keymaker ssh "$keymaker_target" --auth "$keymaker_auth")
+    if [[ -n "$keymaker_generation" ]]; then
+      export KEYMAKER_CONFIG_DIR="$keymaker_config"
+    fi
+    transport=("$keymaker_binary" ssh "$keymaker_target" --auth "$keymaker_auth")
   else
     transport=(fleet-credentials ssh "$service_target")
   fi
