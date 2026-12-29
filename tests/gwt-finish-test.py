@@ -349,6 +349,22 @@ class LifecycleTests(unittest.TestCase):
             for path in self.state.iterdir()
         })
 
+    def test_volume_comparison_is_explicit_and_does_not_backfill_legacy_rows(self):
+        ordinary = self.call("status", "--read-only")[1][0]
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.state.iterdir()}
+        result = self.call("status", "--read-only", "--compare-volumes")[1][0]
+        self.assertEqual(result.pop("volume_comparison"),
+                         {"filesystem_uuids": "unrecorded", "device_numbers_changed": None})
+        self.assertEqual(result, ordinary)
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                                  for p in self.state.iterdir()})
+        for action in (["status"], ["status", "--all", "--read-only"],
+                       ["status", "--read-only", "--apply"], ["resume", "--read-only"]):
+            with self.subTest(action=action), self.assertRaisesRegex(FINISH.Retain, "compare-volumes"):
+                self.call(*action, "--compare-volumes")
+        with self.assertRaisesRegex(FINISH.Retain, "compare-volumes"):
+            FINISH.main(["status", "--read-only", "--compare-volumes"])
+
     def test_bulk_inventory_is_read_only_additive_and_does_not_query_git(self):
         flags = ("--all", "--read-only", "--inventory-json")
         old = self.call("status", "--all", "--read-only")
@@ -1016,7 +1032,9 @@ class WrapperTests(unittest.TestCase):
 
     def test_read_only_single_status_preserves_absent_not_enrolled_result(self):
         with tempfile.TemporaryDirectory() as temp:
-            state = Path(temp) / "state"
+            # macOS can expose the temporary root through a symlink. Exercise
+            # missing enrollment on a canonical path, then verify alias refusal.
+            state = Path(temp).resolve() / "state"
             for create_state in (False, True):
                 if create_state:
                     state.mkdir(mode=0o700)
@@ -1029,6 +1047,10 @@ class WrapperTests(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
                     self.assertIn("(not-enrolled)", result.stderr)
                 self.assertEqual(list(state.iterdir()) if state.exists() else [], [])
+            alias = state.with_name("alias")
+            alias.symlink_to(state, target_is_directory=True)
+            with self.assertRaisesRegex(FINISH.Retain, "state-directory-must-be-canonical"):
+                FINISH.main(["status", "--read-only", "--state-dir", str(alias)])
 
     def test_gwt_wrapper_creates_private_locked_entry_and_parks_only_its_shell(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -13610,6 +13632,125 @@ class MaintenanceHookTests(unittest.TestCase):
                      ["--report", "--snapshots"]):
             with self.assertRaisesRegex(FINISH.Retain, "maintenance-accepts-only"):
                 FINISH.main(["maintenance", "--state-dir", str(self.state), *args])
+
+
+class VolumeComparisonTests(unittest.TestCase):
+    setUp = LifecycleTests.setUp
+    tearDown = LifecycleTests.tearDown
+    call = LifecycleTests.call
+    proof = LifecycleTests.proof
+    locked_checkout = FailedEnrollmentLockTests.locked_checkout
+
+    def enroll(self, name="volume-test"):
+        self.wt, token = self.locked_checkout(name)
+        return self.call("enroll", "--new-token", token)[1][0]
+
+    def compare(self):
+        return self.call("status", "--read-only", "--compare-volumes")[1][0]["volume_comparison"]
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin fgetattrlist")
+    def test_native_non_root_directories(self):
+        self.enroll()
+        self.assertEqual(self.compare(), {"filesystem_uuids": "same", "device_numbers_changed": False})
+
+    def test_uuid_comparison_is_private_read_only_and_does_not_admit_device_drift(self):
+        value = b"private-uuid-123"
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(FINISH, "darwin_volume_uuid", return_value=value) as read:
+            first = self.enroll()
+            second = self.enroll("volume-second")
+            with FINISH.ledger(self.state) as db:
+                fingerprints = dict(db.execute("SELECT worktree_id, fingerprint FROM enrollment_volumes"))
+                self.assertNotEqual(fingerprints[first["id"]], fingerprints[second["id"]])
+                row = FINISH.get_row(db, self.wt)
+                snap = json.loads(row["identity"])
+                for key in ("path_id", "gitdir_id", "common_id", "owner_id"):
+                    snap[key][0] += 1
+                with db:
+                    db.execute("UPDATE worktrees SET identity=? WHERE id=?", (json.dumps(snap), row["id"]))
+            self.assertNotIn(value, (self.state / "lifecycle.sqlite").read_bytes())
+            before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.state.iterdir()}
+            with mock.patch.object(FINISH, "git", side_effect=AssertionError("unexpected git")):
+                self.assertEqual(self.compare(), {"filesystem_uuids": "same", "device_numbers_changed": True})
+                read.side_effect = [value, value, b"other-uuid-12345", value]
+                self.assertEqual(self.compare()["filesystem_uuids"], "different")
+                read.side_effect = [value, None]
+                self.assertEqual(self.compare(), {"filesystem_uuids": "unknown", "device_numbers_changed": None})
+                read.side_effect = AssertionError("unexpected probe")
+                for flags in ([], ["--all"], ["--all", "--inventory-json"]):
+                    payload = json.dumps(self.call("status", "--read-only", *flags)[1])
+                    self.assertNotIn("volume_comparison", payload)
+                    self.assertNotIn(fingerprints[second["id"]], payload)
+            self.assertEqual(before, {p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                                      for p in self.state.iterdir()})
+            with FINISH.read_only_ledger(self.state) as db:
+                with self.assertRaisesRegex(FINISH.Retain, "worktree-identity-changed"):
+                    FINISH.revalidate(FINISH.get_row(db, self.wt))
+
+    def test_missing_sample_and_failed_insert_never_backfill(self):
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(FINISH, "darwin_volume_uuid", side_effect=OSError) as read:
+            self.enroll()
+            read.side_effect = None
+            read.return_value = b"x" * 16
+            self.assertEqual(self.compare()["filesystem_uuids"], "unrecorded")
+            self.enroll("recorded")
+            with FINISH.ledger(self.state) as db:
+                db.execute("CREATE TRIGGER reject_sample BEFORE INSERT ON enrollment_volumes "
+                           "BEGIN SELECT RAISE(ABORT, 'sample-refused'); END")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "sample-refused"):
+                self.enroll("refused")
+            with FINISH.read_only_ledger(self.state) as db:
+                with self.assertRaisesRegex(FINISH.Retain, "not-enrolled"):
+                    FINISH.get_row(db, self.wt)
+                self.assertEqual(db.execute("SELECT count(*) FROM enrollment_volumes").fetchone()[0], 1)
+
+    def test_replaced_checkout_is_unknown_and_all_descriptors_close(self):
+        observed = []
+
+        def read(fd):
+            observed.append(fd)
+            if len(observed) == 4:
+                self.wt.rename(self.root / "original")
+                self.wt.symlink_to(self.root / "original", target_is_directory=True)
+            return b"x" * 16
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(FINISH, "darwin_volume_uuid", return_value=b"x" * 16) as probe:
+            self.enroll()
+            alias = self.root / "alias"
+            alias.symlink_to(self.wt, target_is_directory=True)
+            with self.assertRaisesRegex(FINISH.Retain, "compare-volumes-requires-recorded-checkout-path"):
+                FINISH.main(["status", "--read-only", "--compare-volumes",
+                             "--state-dir", str(self.state), "--worktree", str(alias)])
+            probe.side_effect = read
+            self.assertEqual(self.compare()["filesystem_uuids"], "unknown")
+            self.assertEqual(len(observed), 4)
+            for fd in observed:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+            self.assertEqual(self.compare()["filesystem_uuids"], "unknown")
+            self.wt.unlink()
+            self.wt.symlink_to(self.wt.name, target_is_directory=True)
+            self.assertEqual(self.compare()["filesystem_uuids"], "unknown")
+            self.assertEqual(len(observed), 4)
+
+
+class VolumeAttributeTests(unittest.TestCase):
+    def test_native_error_missing_attribute_truncation_and_nil_uuid(self):
+        def sample(length=40, mask=0x40000, value=b"x" * 16, rc=0):
+            def read(fd, args, data, size, flags):
+                data.raw = struct.pack("=6I16s", length, 0x80000000, mask, 0, 0, 0, value)
+                return rc
+
+            with mock.patch.object(FINISH.ctypes, "CDLL") as lib:
+                lib.return_value.fgetattrlist.side_effect = read
+                return FINISH.darwin_volume_uuid(7)
+
+        self.assertEqual(sample(), b"x" * 16)
+        for kwargs in ({"length": 39}, {"mask": 0}, {"value": bytes(16)}, {"rc": -1}):
+            with self.subTest(kwargs=kwargs):
+                self.assertIsNone(sample(**kwargs))
 
 
 if __name__ == "__main__":

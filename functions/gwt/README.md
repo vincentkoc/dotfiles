@@ -1421,6 +1421,30 @@ recorded enrollment identity. Default resume, finish, release, pin and removal
 admission keep their existing checks; a later strict identity check can still
 refuse. Automatic `gwt cd`/`gwt new` reuse never acknowledges this difference.
 
+On macOS, use `--compare-volumes` to check whether the filesystem UUIDs have
+changed since enrollment.
+
+```sh
+gwt finish-status --worktree /absolute/path/to/task --read-only --compare-volumes
+```
+
+New `--finish-managed` enrollments can record a private fingerprint of the
+filesystem UUIDs for the checkout, Git admin directory, common directory and
+repository owner. GWT binds it to that enrollment. It stores no raw UUIDs.
+Ordinary status and bulk inventory skip the live comparison.
+
+The `volume_comparison` object reports `device_numbers_changed` and one of
+four values for `filesystem_uuids`.
+
+- `same` means all four UUIDs match. A device number can still have changed.
+- `different` means at least one UUID differs. Investigate the mount before continuing.
+- `unrecorded` means there is no enrollment fingerprint. GWT never backfills one.
+- `unknown` means the directories or their filesystem attributes could not
+  be verified. The device change field is `null` for both incomplete results.
+
+A match cannot prove continuous ownership. The comparison does not
+resume, release or remove a checkout. All existing identity checks still apply.
+
 To record completed work while retaining a checkout whose device number changed:
 
 ```sh

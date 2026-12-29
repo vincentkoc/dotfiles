@@ -1350,6 +1350,8 @@ Commands:
                                            Export recorded identities and owner signoff counts
   gwt finish-status --worktree <path> --read-only --removal-receipt
                                     Inspect bounded removal facts and exact receipt hashes
+  gwt finish-status --worktree <absolute-path> --read-only --compare-volumes
+                                    Compare macOS filesystem UUIDs recorded at enrollment
   gwt recover-failed-creation --worktree <path> --worktree-id <id> --generation <n>
       --result-sha256 <hash> --creation-token <uuid> --expected-head <sha>
       --acknowledge-unrecorded-creation [--apply --recovery-sha256 <hash>]
