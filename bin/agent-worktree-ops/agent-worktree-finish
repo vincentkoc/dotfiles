@@ -49,6 +49,11 @@ FAILURE_PHASES = frozenset({
     "dispatch", "state-session", "owner-schema", "retirement-schema",
     "worktree-identity", "github-pr-proof", "github-target-proof", "completion",
 })
+ADMISSION_PHASES = ("worktree-identity", "preserved-refs", "checkout-inventory", "admin-inventory",
+                    "holder-scan", "sibling-identities", "admission")
+GIT_OPERATIONS = ("cat-file", "check-attr", "check-ref-format", "config", "for-each-ref",
+                  "init", "ls-files", "ls-tree", "merge-base", "remote", "rev-list",
+                  "rev-parse", "show", "status", "stripspace", "worktree")
 
 
 @contextlib.contextmanager
@@ -63,11 +68,11 @@ def diagnostic_phase(phase):
 
 
 @contextlib.contextmanager
-def admission_deadline_phase(phase, *, before_intent=None):
+def admission_phase(phase, *, before_intent=None):
     try:
         yield
     except Retain as error:
-        if str(error) == "admission-deadline":
+        if str(error) == "admission-deadline" or hasattr(error, "_gwt_child_diagnostic"):
             if not hasattr(error, "_gwt_admission_phase"):
                 error._gwt_admission_phase = phase
             if before_intent is not None:
@@ -75,16 +80,14 @@ def admission_deadline_phase(phase, *, before_intent=None):
         raise
 
 
-def failure_diagnostic(error):
+def failure_details(error):
     # Never render exception text, class names, paths, SQL or traceback data.
     # Optional numeric attributes also work on Python versions before 3.11.
     if isinstance(error, Retain):
         if str(error) == "admission-deadline" and getattr(error, "_gwt_pre_intent_pass", None) in ("initial", "recheck"):
             phase = getattr(error, "_gwt_admission_phase", None)
-            phases = ("worktree-identity", "preserved-refs", "checkout-inventory", "admin-inventory",
-                      "holder-scan", "sibling-identities", "admission")
-            return json.dumps({"category": "deadline", "pass": error._gwt_pre_intent_pass,
-                               "phase": phase if phase in phases else "admission"}, sort_keys=True)
+            return {"category": "deadline", "pass": error._gwt_pre_intent_pass,
+                    "phase": phase if phase in ADMISSION_PHASES else "admission"}
         source = getattr(error, "_gwt_child_diagnostic", {})
         details = {"category": "child-error"}
         codes = {"deadline", "input-limit", "output-limit", "descriptor-limit",
@@ -97,7 +100,7 @@ def failure_diagnostic(error):
         for key in ("started", "reaped", "group_absent"):
             if type(source.get(key)) is bool or source.get(key) is None:
                 details[key] = source.get(key)
-        return json.dumps(details, sort_keys=True)
+        return details
     if isinstance(error, OSError):
         category, attributes = "os-error", ("errno", "winerror")
     elif isinstance(error, sqlite3.Error):
@@ -112,7 +115,32 @@ def failure_diagnostic(error):
         value = getattr(error, attribute, None)
         if type(value) is int:
             details[attribute] = value
-    return json.dumps(details, sort_keys=True)
+    return details
+
+
+def failure_diagnostic(error):
+    return json.dumps(failure_details(error), sort_keys=True)
+
+
+def retention_diagnostic(diagnostics, stage, error):
+    if diagnostics is None or not isinstance(error, Retain):
+        return
+    # A worker may rethrow a saved baseline blocker with no new child or deadline.
+    phase = getattr(error, "_gwt_admission_phase", None)
+    attempt = getattr(error, "_gwt_pre_intent_pass", None)
+    if str(error) == "git-failed" and isinstance(getattr(error, "_gwt_child_diagnostic", None), dict):
+        details = failure_details(error)
+        verb = getattr(error, "_gwt_git_operation", None)
+        details["operation"] = verb if verb in GIT_OPERATIONS else "other"
+    elif str(error) == "admission-deadline" and (stage == "baseline_capture" or phase in ADMISSION_PHASES):
+        details = {"category": "deadline"}
+    else:
+        return
+    if phase in ADMISSION_PHASES:
+        details["phase"] = phase
+    if attempt in ("initial", "recheck"):
+        details["pass"] = attempt
+    diagnostics[stage] = details
 
 
 @functools.lru_cache(maxsize=1)
@@ -158,7 +186,7 @@ def run(command, *, cwd=None, allowed=(0,), limit=1024 * 1024, input_data=None, 
 
 def git(path, *args, input_data=None, raw=False, strict=False, deadline=None, capture_limit=None,
         stdout_sink=None, attribute_objects=None):
-    result = run([
+    command = [
         NATIVE_GIT or "git",
         "-c", "core.hooksPath=/dev/null",
         "-c", "core.fsmonitor=false",
@@ -168,11 +196,22 @@ def git(path, *args, input_data=None, raw=False, strict=False, deadline=None, ca
         "-c", "protocol.allow=never",
         "-C", str(path),
         *args,
-    ], limit=(capture_limit if capture_limit is not None else
-              32 * 1024 * 1024 if args and args[0] == "ls-tree" else
-              safety().LEAF_LIMIT if args and args[0] in ("show", "stripspace") else 1024 * 1024),
-        input_data=input_data, deadline=deadline, stdout_sink=stdout_sink,
-        attribute_objects=attribute_objects)
+    ]
+    limit = (capture_limit if capture_limit is not None else
+             32 * 1024 * 1024 if args and args[0] == "ls-tree" else
+             safety().LEAF_LIMIT if args and args[0] in ("show", "stripspace") else 1024 * 1024)
+    try:
+        result = run(command, limit=limit, input_data=input_data, deadline=deadline,
+                     stdout_sink=stdout_sink, attribute_objects=attribute_objects)
+    except Retain as error:
+        # Only skip the literal global options used by inventory, never search path or ref arguments.
+        for prefix in (("--no-replace-objects",), ("--literal-pathspecs",),
+                       ("-c", "core.attributesFile=/dev/null")):
+            if args[:len(prefix)] == prefix:
+                args = args[len(prefix):]
+        if args and args[0] in GIT_OPERATIONS:
+            error._gwt_git_operation = args[0]
+        raise
     if strict and result.stderr:
         raise Retain("git-diagnostic")
     return result.stdout if raw else result.stdout.decode(errors="surrogateescape").rstrip("\n")
@@ -1399,15 +1438,19 @@ def release_refs(snap, target, until, *, branches=(), additional_targets=()):
 
 def release_inventory(snap, target, until, discarded):
     module = safety()
-    refs, roots = release_refs(snap, target, until)
-    ignored = {name.rstrip("/") for name in git(
-        snap["path"], "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").split("\0") if name}
-    dependency = ignored == {"node_modules"} and (Path(snap["path"]) / "node_modules").is_symlink()
-    if set(discarded) != ignored and not (not discarded and dependency):
-        raise Retain("ignored-roots-require-explicit-disposal")
-    contents = module.inventory(snap, git, until, discard_ignored=discarded,
-                                compact_discarded=True, preserved_oids=roots, logical_index=True)
-    admin = module.admin_inventory(snap, git, until, preserved_oids=roots)
+    with admission_phase("preserved-refs"):
+        refs, roots = release_refs(snap, target, until)
+    with admission_phase("checkout-inventory"):
+        ignored = {name.rstrip("/") for name in git(
+            snap["path"], "ls-files", "--others", "--ignored", "--exclude-standard",
+            "--directory", "-z").split("\0") if name}
+        dependency = ignored == {"node_modules"} and (Path(snap["path"]) / "node_modules").is_symlink()
+        if set(discarded) != ignored and not (not discarded and dependency):
+            raise Retain("ignored-roots-require-explicit-disposal")
+        contents = module.inventory(snap, git, until, discard_ignored=discarded,
+                                    compact_discarded=True, preserved_oids=roots, logical_index=True)
+    with admission_phase("admin-inventory"):
+        admin = module.admin_inventory(snap, git, until, preserved_oids=roots)
     recovery = sorted({oid for value in admin.values() if len(value) == 3 for oid in value[2]})
     preserve_release_recovery(snap, recovery, roots, until)
     if preserved_refs(snap, refs, until) != refs:
@@ -1427,7 +1470,7 @@ def preserve_release_recovery(snap, recovery, roots, until):
             raise Retain("admin-recovery-not-preserved")
 
 
-def capture_release_inventory(db, row, args):
+def capture_release_inventory(db, row, args, diagnostics=None):
     item = require_open_retirement(db, row)
     # Only an authenticated releasing owner can establish the baseline. A
     # failed capture is durable too; resume/release is required to replace it.
@@ -1436,7 +1479,8 @@ def capture_release_inventory(db, row, args):
     baseline = {"schema": RELEASE_BASELINE_SCHEMA, "discard_ignored": sorted(args.discard_ignored),
                 "baseline": None, "blocker": None}
     try:
-        snap = revalidate(row)
+        with admission_phase("worktree-identity"):
+            snap = revalidate(row)
         if snap["head"] != row["finish_head"]:
             raise Retain("head-changed-repeat-finish")
         contents, admin, _, _, recovery = release_inventory(
@@ -1444,6 +1488,7 @@ def capture_release_inventory(db, row, args):
         baseline.update(baseline=semantic_inventory(contents, admin), recovery_oids=recovery)
     except (Retain, OSError, ValueError) as error:
         baseline["blocker"] = str(error) if isinstance(error, Retain) else "release-inventory-unavailable"
+        retention_diagnostic(diagnostics, "baseline_capture", error)
     with db:
         changed = db.execute("UPDATE retirement SET inventory=? WHERE worktree_id=? AND inventory IS NULL",
                              (snapshot_value(db, json.dumps(baseline, sort_keys=True)), row["id"])).rowcount
@@ -1997,7 +2042,7 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
         if any(head.get(name, (None,))[0] != 0o160000 for name in selected):
             raise Retain("disposal-selection-is-not-gitlinks")
         disposal = module.SubmoduleInventory(snap, until).inventory(selected, git)
-    with admission_deadline_phase("checkout-inventory"):
+    with admission_phase("checkout-inventory"):
         if missing:
             # Only surviving index/HEAD tuples are auditable here. Do not inspect
             # gitlink paths through the substituted owner checkout; the admin
@@ -2016,7 +2061,7 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
                     tuple(entry["identity"][:2]) for domain in ("path", "gitdir")
                     for entry in disposal[domain].values() if not stat.S_ISLNK(entry["identity"][2])})
                 contents["discarded_inodes"] = [list(inode) for inode in contents["discarded_inodes"]]
-    with admission_deadline_phase("admin-inventory"):
+    with admission_phase("admin-inventory"):
         admin = module.admin_inventory({**snap, "path": snap["owner"]} if missing else snap,
                                        git, until, preserved_oids=preserved_oids, discard_modules=bool(selected))
     if missing:
@@ -2034,9 +2079,9 @@ def finalized_admission(db, row, args, until, *, completed=False, fetch_lease=No
             reason = str(error) if isinstance(error, Retain) else "published-stack-proof-unavailable"
             raise PublishedStackProofRefused(reason) from error
     holder_options = {"sudo_holder_scan_enabled": True} if args.sudo_holder_scan else {}
-    with admission_deadline_phase("holder-scan"):
+    with admission_phase("holder-scan"):
         manual_holders(snap, contents, admin, until, **holder_options)
-    with admission_deadline_phase("preserved-refs"):
+    with admission_phase("preserved-refs"):
         manual_preserved_branches(snap, [row["local_checkpoint_custody"]["ref"]]
                                   if row.get("local_checkpoint_custody") else args.preserve_ref, until)
         refs = preserved_refs(snap, row["finalized_refs"], until)
@@ -2133,7 +2178,7 @@ def remove_finalized(db, row, args, *, completed=False):
         raise Retain("repository-rename-acknowledgement-requires-missing-checkout")
     if missing and not completed:
         source = missing_identity_source(source, args)
-    with admission_deadline_phase("worktree-identity", before_intent="initial"):
+    with admission_phase("worktree-identity", before_intent="initial"):
         snap = (missing_finalized_snapshot(source, until, json.loads(row["identity"]).get("lock_reason"))
                 if missing else revalidate(row, allow_device_renumbering=not completed and not stack,
                                            allow_branch_change=not completed and not stack))
@@ -2157,7 +2202,7 @@ def remove_finalized(db, row, args, *, completed=False):
     with coordination(codex_home), QualificationFetchLease(snap) as fetch_lease:
         # A fetched target may retain history absent from either task branch.
         # Reuse release roots so manual closeout binds that ref to the same drift checks.
-        with admission_deadline_phase("preserved-refs", before_intent="initial"):
+        with admission_phase("preserved-refs", before_intent="initial"):
             selected = manual_preserved_branches(snap, [custody["ref"]] if custody else args.preserve_ref,
                                                  until)
             row["finalized_refs"], _ = release_refs(snap, row["target"], until,
@@ -2182,7 +2227,7 @@ def remove_finalized(db, row, args, *, completed=False):
                     current, stack, snap["owner"], min(until, module.DEADLINE - 32))
             return finalized_admission(db, row, args, until, fetch_lease=fetch_lease, **options)
 
-        with admission_deadline_phase("admission", before_intent="initial"):
+        with admission_phase("admission", before_intent="initial"):
             before = admit()
         if submodules:
             return submodule_plan(before, owner_id(args), item["generation"])
@@ -3119,7 +3164,7 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
             for path in (__file__, module.__file__, native_git)):
         raise Retain("cleanup-executable-inside-deletion-domain")
     siblings = [r for r in records(snap["owner"]) if r.get("worktree") != snap["path"]]
-    with admission_deadline_phase("sibling-identities", before_intent="recheck"):
+    with admission_phase("sibling-identities", before_intent="recheck"):
         sibling_ids = sibling_identities(snap, siblings, module.DEADLINE)
     if git(snap["owner"], "rev-parse", snap["branch"]) != snap["head"]:
         raise Retain("preserved-branch-changed")
@@ -3171,7 +3216,7 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
         module.tick(module.DEADLINE)
         return proof
 
-    with admission_deadline_phase("admission", before_intent="recheck"):
+    with admission_phase("admission", before_intent="recheck"):
         check_admission()
     # Keep ownership durable before unlocking. A partial native result must
     # never become a retryable ordinary checkout, even for older consumers.
@@ -3294,7 +3339,7 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
     return outcome["reason"]
 
 
-def evaluate_release(db, row, args, *, apply):
+def evaluate_release(db, row, args, *, apply, diagnostics=None):
     try:
         item = require_open_retirement(db, row)
         all_released(db, row, item)
@@ -3309,6 +3354,7 @@ def evaluate_release(db, row, args, *, apply):
         qualification = qualified_policy(args, row)
         return remove_released(db, row, item, qualification, args)
     except (Retain, OSError, ValueError) as error:
+        retention_diagnostic(diagnostics, "evaluation", error)
         return str(error) if isinstance(error, Retain) else "removal-proof-unavailable"
 
 
@@ -5454,25 +5500,29 @@ def process_one(db, row, args):
         # Completion is useful even when the historical device binding prevents
         # release. Preserve that binding and stop before every disposal path.
         return summary(db, current)
+    diagnostics = {}
     if args.command == "release" or (args.command == "finish" and (
             args.release or retirement(db, current) is not None)):
         release(db, current, args)
         if args.policy is not None and not published_stack_dependencies(current):
-            capture_release_inventory(db, current, args)
+            capture_release_inventory(db, current, args, diagnostics)
     if args.command in ("finish", "release", "check") and retirement(db, current) is not None:
-        reason = evaluate_release(db, current, args,
+        reason = evaluate_release(db, current, args, diagnostics=diagnostics,
                                   apply=args.command in ("finish", "release") or args.apply)
         # Foreground closeout has priority and needs no automatic baseline.
         # Only a retained, still-enrolled owner release hands off to the worker.
         item = retirement(db, current)
         if (args.command in ("finish", "release") and args.policy is None
                 and item["state"] == "enrolled" and not published_stack_dependencies(current)):
-            capture_release_inventory(db, current, args)
+            capture_release_inventory(db, current, args, diagnostics)
         with db:
             db.execute("UPDATE worktrees SET reason=?, checked_at=? WHERE id=?",
                        (reason, int(time.time()), row["id"]))
         current = db.execute("SELECT * FROM worktrees WHERE id=?", (row["id"],)).fetchone()
-    return summary(db, current)
+    result = summary(db, current)
+    if diagnostics and result["checkout"] == "retained":
+        result["retention_diagnostics"] = diagnostics
+    return result
 
 
 @diagnostic_phase("dispatch")
