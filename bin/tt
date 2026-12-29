@@ -2845,7 +2845,7 @@ popup_view() {
       list_snapshot_history > "$tmp" 2>&1 || status=$?
       ;;
     status)
-      status_report > "$tmp" 2>&1 || status=$?
+      status_report --table > "$tmp" 2>&1 || status=$?
       ;;
     doctor)
       doctor_tmux --fix > "$tmp" 2>&1 || status=$?
@@ -2882,10 +2882,23 @@ status_menu_binding_present() {
 }
 
 status_report() {
+  local mode="${1:-}"
   local snapshot agent_snapshot timer="stopped" autosave="off"
   local snapshot_age agent_age history_count history_max success_age="missing" identity
   local panes codex claude omp exact unresolved shell waiting spinning exited failed launch_references
   local menu_left menu_right menu_bindings static_status mouse copy_modes mobile_mode
+  local counts saved_panes resume_plans
+
+  case "$mode" in
+    "")
+      if [[ -t 1 ]]; then mode=--table; else mode=--plain; fi
+      ;;
+    --table|--plain) ;;
+    *)
+      printf 'usage: tt status [--table|--plain]\n' >&2
+      return 2
+      ;;
+  esac
 
   snapshot="$(codex_cockpit_snapshot_file)"
   agent_snapshot="$(agent_cockpit_state_file)"
@@ -2915,20 +2928,58 @@ status_report() {
   if [[ -f "$snapshot" ]]; then
     snapshot_age="$(file_age_seconds "$snapshot" 2>/dev/null || true)"
     [[ -n "$snapshot_age" ]] && snapshot_age="$(human_age "$snapshot_age") ago" || snapshot_age="unknown"
-    panes="$(awk -F '\t' '$1 !~ /^#/ {n++} END {print n+0}' "$snapshot")"
-    codex="$(awk -F '\t' '$1 !~ /^#/ && $2 == "codex" {n++} END {print n+0}' "$snapshot")"
-    claude="$(awk -F '\t' '$1 !~ /^#/ && $2 == "claude" {n++} END {print n+0}' "$snapshot")"
-    omp="$(awk -F '\t' '$1 !~ /^#/ && $2 == "omp" {n++} END {print n+0}' "$snapshot")"
-    shell="$(awk -F '\t' '$1 !~ /^#/ && $2 == "shell" {n++} END {print n+0}' "$snapshot")"
-    exact="$(awk -F '\t' '$1 !~ /^#/ && $7 == "exact" {n++} END {print n+0}' "$snapshot")"
-    unresolved="$(awk -F '\t' '$1 !~ /^#/ && $7 == "unresolved" {n++} END {print n+0}' "$snapshot")"
-    waiting="$(awk -F '\t' '$1 == "# omp-activity" && ($3 == "waiting" || $3 == "permission") {n++} $1 !~ /^#/ && $9 != "exited" && ($2 == "codex" || $2 == "claude") && $4 !~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/ {n++} END {print n+0}' "$snapshot")"
-    spinning="$(awk -F '\t' '$1 == "# omp-activity" && $3 == "running" {n++} $1 !~ /^#/ && $9 != "exited" && ($2 == "codex" || $2 == "claude") && $4 ~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/ {n++} END {print n+0}' "$snapshot")"
-    exited="$(awk -F '\t' '$1 !~ /^#/ && $9 == "exited" {n++} END {print n+0}' "$snapshot")"
-    failed="$(awk -F '\t' '$1 !~ /^#/ && $9 == "exited" && $10 != "" && $10 != "0" {n++} END {print n+0}' "$snapshot")"
+    # Autosave can replace the file at any time. Count one saved generation.
+    counts="$(awk -F '\t' '
+      $1 == "# omp-activity" {
+        if ($3 == "waiting" || $3 == "permission") waiting++
+        if ($3 == "running") spinning++
+      }
+      /^#/ { next }
+      {
+        panes++
+        kind[$2]++
+        status[$7]++
+        if ($9 == "exited") {
+          exited++
+          if ($10 != "" && $10 != "0") failed++
+        } else if ($2 == "codex" || $2 == "claude") {
+          if ($4 ~ /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂]/) spinning++
+          else waiting++
+        }
+      }
+      END {
+        print panes+0, kind["codex"]+0, kind["claude"]+0, kind["omp"]+0, kind["shell"]+0,
+              status["exact"]+0, status["unresolved"]+0, waiting+0, spinning+0, exited+0, failed+0
+      }
+    ' "$snapshot")" || return
+    read -r panes codex claude omp shell exact unresolved waiting spinning exited failed <<< "$counts"
   else
     snapshot_age="missing"
     panes=0 codex=0 claude=0 omp=0 shell=0 exact=0 unresolved=0 waiting=0 spinning=0 exited=0 failed=0
+  fi
+
+  history_count="$(count_snapshot_history codex-cockpit)"
+  if [[ "$mode" == --table ]]; then
+    saved_panes="$panes total"
+    [[ "$codex" == 0 ]] || saved_panes+=" · $codex Codex"
+    [[ "$claude" == 0 ]] || saved_panes+=" · $claude Claude"
+    [[ "$omp" == 0 ]] || saved_panes+=" · $omp OMP"
+    [[ "$shell" == 0 ]] || saved_panes+=" · $shell shell panes"
+    resume_plans="$exact exact · $unresolved need review"
+    if [[ "$snapshot_age" == missing ]]; then
+      saved_panes="no saved snapshot"
+      resume_plans="unavailable"
+    fi
+    printf 'Cockpit recovery\n\n'
+    printf '  %-15s %s\n' \
+      'Autosave' "$autosave · last success $success_age" \
+      'Latest snapshot' "$snapshot_age · $history_count saved" \
+      'Saved panes' "$saved_panes" \
+      'Resume plans' "$resume_plans" \
+      'Saved activity' "$waiting waiting · $spinning spinning" \
+      'Agent exits' "$exited exited · $failed failed" \
+      'Inspect' 'tt restore-preview (read-only)'
+    return 0
   fi
 
   if [[ -f "$agent_snapshot" ]]; then
@@ -2938,7 +2989,6 @@ status_report() {
     agent_age="missing"
   fi
 
-  history_count="$(count_snapshot_history codex-cockpit)"
   # Some tmux versions omit mouse bindings from a single-key lookup.
   menu_bindings="$("$TMUX_BIN" list-keys -T root 2>/dev/null || true)"
   if status_menu_binding_present "$menu_bindings" MouseDown1StatusRight run-shell codex-snapshot; then
@@ -4440,7 +4490,7 @@ show_help() {
         'tt attach <session>        Reopen a running session' \
         'tt exit                    Detach your client and leave the session running' \
         'tt ls                      List running sessions' \
-        'tt status                  Check autosave and recovery coverage' \
+        'tt status                  Show autosave and saved recovery coverage' \
         'tt codex-snapshot          Save pane and agent recovery state' \
         'tt restore-preview [file]  Inspect a saved recovery plan' \
         'tt help all                Show advanced commands'
@@ -4448,18 +4498,30 @@ show_help() {
     all)
       show_help
       printf '\n'
-      printf '%s\n' 'Launch and panes' \
-        '  cockpit, ai, shell, mobile, new-window, upgrade-ops-shells' \
-        '  title, titles, sync, note, marker, inbox, mosh-attn' \
+      printf '%s\n' 'Sessions and panes' \
+        '  cockpit, ai, shell, mobile           Open a session with the chosen layout' \
+        '  new-window                           Add a window using the current profile' \
+        '  title, titles, sync                  Set or refresh pane labels' \
+        '  note, marker                         Show notes or color-code panes' \
+        '  inbox                                Track reviews and handoffs' \
         'Snapshots and recovery' \
-        '  snapshot, codex-snapshot-show, snapshot-history, outside' \
-        '  restore-preview, codex-restore [preview|all|pane|window|session]' \
-        '  recover [cockpit|agents], recovery-config, autosave [on|off]' \
+        '  status --plain                       Show paths and diagnostics for scripts' \
+        '  snapshot                             Save the legacy agent layout manifest' \
+        '  codex-snapshot-show, snapshot-history View the current map or earlier saves' \
+        '  outside                              Inspect possible sessions outside tmux' \
+        '  codex-restore                        Preview or resume an exact saved agent' \
+        '  recover [cockpit|agents]             Rebuild a missing session from a save' \
+        '  autosave [on|off]                    Turn automatic snapshots on or off' \
         'Maintenance' \
-        '  doctor [--check|--fix], colorfix, status-audit, popup, wsl-bridge' \
-        '  pane-menu-bind, window-menu-bind, restore [target], refresh agents' \
+        '  doctor --check, doctor --fix         Inspect status or repair cockpit setup' \
+        '  restore [target]                     Retile a running layout' \
+        '  refresh agents                       Respawn agents with fresh color settings' \
+        '  colorfix, status-audit               Reapply colors or inspect status formats' \
+        '  pane-menu-bind, window-menu-bind     Install tmux mouse bindings' \
+        '  upgrade-ops-shells, mosh-attn        Update cockpit shells or remote attention' \
+        '  recovery-config, popup, wsl-bridge   Show recovery config, a popup, or bridge WSL' \
         'Destructive maintenance' \
-        '  reset [ai|shell|mobile], kill'
+        '  reset [ai|shell|mobile], kill        Stop the tmux server and its panes'
       ;;
     *)
       printf 'usage: tt help [all]\n' >&2
@@ -4478,12 +4540,17 @@ run_menu() {
     [[ -n "$row" ]] && options+=("$row")
   done < <("$TMUX_BIN" -N list-sessions -F "attach  [$label_format]  #{session_name}" 2>/dev/null || true)
 
-  options+=("New cockpit" "New agent studio" "New shell" "New mobile session")
-  options+=("Recovery status" "Save recovery snapshot" "Preview recovery snapshot")
+  options+=("New cockpit  ·  Open ops and lane windows")
+  options+=("New agent studio  ·  Open a six-pane workspace")
+  options+=("New shell  ·  Open a plain tmux session")
+  options+=("New mobile session  ·  Open a shell with the status bar hidden")
+  options+=("Recovery status  ·  Check autosave and saved resume coverage")
+  options+=("Save recovery snapshot  ·  Save window names, pane titles, and resume IDs")
+  options+=("Preview recovery snapshot  ·  See what can reopen (read-only)")
   if [[ -n "${TMUX:-}" ]]; then
-    options+=("Detach from tmux")
+    options+=("Detach from tmux  ·  Leave the session and agents running")
   fi
-  options+=("Close menu")
+  options+=("Close menu  ·  Dismiss the launcher")
 
   selection="$(choose_option "${options[@]}")" || {
     status=$?
@@ -4494,39 +4561,39 @@ run_menu() {
     "attach  ["*)
       attach_or_switch "${selection#*]  }"
       ;;
-    "New cockpit")
+    "New cockpit  ·  "*)
       session="$(prompt_session_name "cockpit session" "cockpit")"
       [[ -n "$session" ]] || return 0
       create_ops "$session"
       ;;
-    "New agent studio")
+    "New agent studio  ·  "*)
       session="$(prompt_session_name "ai session" "studio")"
       [[ -n "$session" ]] || return 0
       create_studio "$session"
       ;;
-    "New shell")
+    "New shell  ·  "*)
       session="$(prompt_session_name "shell session" "shell")"
       [[ -n "$session" ]] || return 0
       create_plain "$session"
       ;;
-    "New mobile session")
+    "New mobile session  ·  "*)
       session="$(prompt_session_name "mobile session" "mobile")"
       [[ -n "$session" ]] || return 0
       create_mobile "$session"
       ;;
-    "Recovery status")
-      status_report
+    "Recovery status  ·  "*)
+      status_report --table
       ;;
-    "Save recovery snapshot")
+    "Save recovery snapshot  ·  "*)
       write_codex_cockpit_snapshot
       ;;
-    "Preview recovery snapshot")
+    "Preview recovery snapshot  ·  "*)
       restore_preview
       ;;
-    "Detach from tmux")
+    "Detach from tmux  ·  "*)
       detach_own_client
       ;;
-    "Close menu"|"")
+    "Close menu  ·  "*|"")
       return 0
       ;;
     *)
@@ -4658,7 +4725,7 @@ case "${1:-}" in
     list_snapshot_history "${2:-codex-cockpit}" "${3:-40}"
     ;;
   status)
-    status_report
+    status_report "${2:-}"
     ;;
   doctor)
     doctor_tmux "${2:---fix}"
