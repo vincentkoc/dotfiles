@@ -81,11 +81,12 @@ fail = (
 if failure and fail:
     print("injected git failure: " + failure, file=sys.stderr)
     sys.exit(4)
+os.environ["PATH"] = os.environ.pop("GWT_TEST_BACKEND_PATH")
 os.execv(os.environ["GWT_TEST_REAL_GIT"], [os.environ["GWT_TEST_REAL_GIT"], *args])
 """)
         shim.chmod(0o755)
         self.env = {
-            "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "HOME": str(self.home), "PATH": os.environ["PATH"],
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
             "GIT_NO_LAZY_FETCH": "1", "GWT_TEST_REAL_GIT": str(GIT),
@@ -113,10 +114,13 @@ os.execv(os.environ["GWT_TEST_REAL_GIT"], [os.environ["GWT_TEST_REAL_GIT"], *arg
         return result.stdout
 
     def shell(self, script, *args, source=None, env=None, ok=True):
+        command_env = dict(self.env, **(env or {}))
+        command_env["GWT_TEST_BACKEND_PATH"] = command_env["PATH"]
+        command_env["PATH"] = f"{self.bin}{os.pathsep}{command_env['PATH']}"
         result = subprocess.run(
             [str(ZSH), "-f", "-c", 'source "$1"\nshift\n' + script, "zsh",
              str(source or self.source), *map(str, args)],
-            cwd=self.repo, env=dict(self.env, **(env or {})), capture_output=True, text=True,
+            cwd=self.repo, env=command_env, capture_output=True, text=True,
             timeout=20,
         )
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
@@ -139,6 +143,14 @@ os.execv(os.environ["GWT_TEST_REAL_GIT"], [os.environ["GWT_TEST_REAL_GIT"], *arg
 
     def config(self, key, repo=None):
         return self.git("config", "--get", key, cwd=repo, check=False).decode().strip()
+
+    def test_git_observer_is_removed_from_backend_search_path(self):
+        probe = self.root / "wrapper"
+        probe.write_text("#!/bin/sh\ncommand -v git\n")
+        probe.chmod(0o755)
+        result = self.shell("git --version", env={"GWT_TEST_REAL_GIT": str(probe)})
+        self.assertEqual(result.stdout.strip(), shutil.which("git"))
+        self.assertEqual(self.operations(), [["--version"]])
 
     def test_path_probes_skip_chpwd_hooks(self):
         alias = self.root / "linked owner"

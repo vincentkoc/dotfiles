@@ -536,8 +536,9 @@ def checkout_files(args):
         raise ValueError("agent checkout requires a new linked worktree of the source")
     if any(path.name != ".git" for path in target.iterdir()) or git(target, "ls-files", "-z").stdout:
         raise ValueError("agent checkout requires an empty worktree and index")
+    profile_file = getattr(args, "profile_file", None)
     report = {"checkout_sharing": "native", "scope": scope, "cloned_files": 0, "cloned_logical_bytes": 0,
-              "skipped_files": 0, "physical_bytes_saved": None}
+              "skipped_files": 0, "sparse_omitted_files": None if profile_file else 0, "physical_bytes_saved": None}
 
     def finish(reason=None):
         if reason:
@@ -574,11 +575,12 @@ def checkout_files(args):
         if mode in (b"100644", b"100755") and kind == b"blob":
             entries.append((mode, oid, name))
     if not entries:
+        report["sparse_omitted_files"] = 0
         finish("no-shareable-files")
         return
     names = b"\0".join(entry[2] for entry in entries) + b"\0"
-    if getattr(args, "profile_file", None):
-        profile = Path(args.profile_file)
+    if profile_file:
+        profile = Path(profile_file)
         mode = "--cone" if profile.suffix == ".paths" else "--no-cone"
         membership = git(target, "sparse-checkout", "check-rules", mode,
                          "--rules-file", str(profile), "-z", input=names, check=False)
@@ -586,7 +588,9 @@ def checkout_files(args):
             finish("native-sparse-rule-query-unavailable")
             return
         included = set(membership.stdout.split(b"\0"))
+        candidates = len(entries)
         entries = [entry for entry in entries if entry[2] in included]
+        report["sparse_omitted_files"] = candidates - len(entries)
         if not entries:
             finish("no-shareable-files-in-profile")
             return
