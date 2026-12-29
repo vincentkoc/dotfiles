@@ -1397,6 +1397,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.call("check", "--apply")[1][0]["checkout"], "retained")
         self.assertTrue((self.wt / "late").exists())
 
+    def test_snapshot_writes_preserve_release_inventory_and_invalidation(self):
+        with FINISH.ledger(self.state) as db:
+            FINISH.set_snapshot_write_mode(db, "on")
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        with mock.patch.object(FINISH, "SNAPSHOT_MIN_BYTES", 1):
+            self.finish("--release")
+        with FINISH.read_only_ledger(self.state) as db:
+            row = FINISH.get_row(db, self.wt)
+            stored = FINISH.raw_cursor(db).execute("SELECT inventory FROM retirement WHERE worktree_id=?",
+                                                  (row["id"],)).fetchone()[0]
+            baseline = FINISH.retirement(db, row)["inventory"]
+            self.assertEqual(stored, FINISH.snapshot_ref(baseline))
+            self.assertIsNotNone(json.loads(baseline)["baseline"])
+        (self.wt / "late").write_text("retain")
+        self.proofs[self.url].update(merged=True, state="closed", merge="a" * 40)
+        self.assertEqual(self.call("check", "--apply")[1][0]["checkout"], "retained")
+        self.call("resume")
+        self.assertEqual(FINISH.maintenance_report(self.state)["pending"]["unreferencedBlobs"], 1)
+        self.assertEqual((self.wt / "late").read_text(), "retain")
+
     def test_legacy_full_inventory_still_rejects_pure_timestamp_change(self):
         self.proofs[self.url].update(merged=False, state="open", merge=None)
         self.finish("--release")
@@ -2448,6 +2468,20 @@ class MissingRecoveryTests(unittest.TestCase):
         self.assertLessEqual(len(observed[0].stdout), 32 * 1024 * 1024 + 65536)
         self.assertTrue(observed[0].proof["reaped"])
         self.assertTrue(observed[0].proof["group_absent"])
+
+    def test_snapshot_writes_keep_missing_recovery_compare_and_swap(self):
+        with FINISH.ledger(self.state) as db:
+            FINISH.set_snapshot_write_mode(db, "on")
+        decode = FINISH.load_snapshot
+        with mock.patch.object(FINISH, "SNAPSHOT_MIN_BYTES", 1), \
+                mock.patch.object(FINISH, "load_snapshot", wraps=decode) as read:
+            result = self.recover("--apply", "--recovery-sha256", self.plan())
+        self.assertEqual(result["checkout"], "restored")
+        self.assertTrue(read.called)
+        with FINISH.read_only_ledger(self.state) as db:
+            item = FINISH.retirement(db, FINISH.get_row(db, self.wt))
+            self.assertIsNone(item["intent"])
+            self.assertEqual(item["state"], "enrolled")
 
     def test_successive_recovery_preserves_exact_completed_receipts(self):
         first = self.recover("--apply", "--recovery-sha256", self.plan())
@@ -5107,6 +5141,44 @@ class FinalizedRemovalTests(unittest.TestCase):
                 self.remove()
         self.assertEqual(payload.read_text(), "retained")
         self.assert_enrolled_locked()
+
+    def enable_large_intent(self):
+        with FINISH.ledger(self.state) as db:
+            FINISH.set_snapshot_write_mode(db, "on")
+        for i in range(450):
+            (self.wt / f"snapshot-fixture-{i:04d}").write_text("tracked\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-m", "Large removal inventory")
+
+    def test_snapshot_writes_dispose_only_new_transient_intent_on_success(self):
+        self.enable_large_intent()
+        original = FINISH.finalized_admission
+        observed = []
+
+        def inspect(db, row, *args, **kwargs):
+            item = FINISH.retirement(db, row)
+            if item["state"] == "intent":
+                self.assertFalse(db.in_transaction)
+                stored = FINISH.raw_cursor(db).execute("SELECT intent FROM retirement WHERE worktree_id=?",
+                                                        (row["id"],)).fetchone()[0]
+                self.assertEqual(stored, FINISH.snapshot_ref(item["intent"]))
+                observed.append(len(item["intent"].encode()))
+            return original(db, row, *args, **kwargs)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=inspect):
+            self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        self.assertGreater(observed[0], FINISH.SNAPSHOT_MIN_BYTES)
+        with FINISH.read_only_ledger(self.state) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM snapshot_blobs").fetchone()[0], 0)
+
+    def test_snapshot_intent_verification_failure_rolls_back_before_unlock(self):
+        self.enable_large_intent()
+        with mock.patch.object(FINISH, "load_snapshot", return_value="changed"):
+            with self.assertRaisesRegex(FINISH.Retain, "snapshot-round-trip-mismatch"):
+                self.remove()
+        self.assert_enrolled_locked()
+        with FINISH.read_only_ledger(self.state) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM snapshot_blobs").fetchone()[0], 0)
 
     def test_new_ignored_payload_after_intent_retains_receipt_and_original_lock(self):
         (self.repo / ".git/info/exclude").write_text("late.log\n")
@@ -10929,6 +11001,21 @@ class UnstartedRemovalTests(unittest.TestCase):
     def test_new_explicit_unstarted_fact_qualifies(self):
         self.assertEqual(self.recover()[1][0]["retirement_state"], "enrolled")
 
+    def test_encoded_unstarted_receipt_moves_without_changing_its_hashes(self):
+        FINISH.migrate_snapshots(self.state, apply=True, min_bytes=1)
+        with FINISH.ledger(self.state) as db:
+            FINISH.set_snapshot_write_mode(db, "on")
+        with mock.patch.object(FINISH, "SNAPSHOT_MIN_BYTES", 1):
+            self.assertEqual(self.recover()[1][0]["retirement_state"], "enrolled")
+        with FINISH.read_only_ledger(self.state) as db:
+            raw = FINISH.raw_cursor(db).execute(
+                "SELECT intent, result, fact FROM unstarted_removal_recoveries").fetchone()
+            self.assertTrue(all(FINISH.is_snapshot_ref(value) for value in raw))
+        receipt = self.call("status", "--read-only", "--removal-receipt")[1][0]["removal_receipt"]
+        for key in ("intent", "result"):
+            self.assertEqual(receipt[key + "_sha256"], hashlib.sha256(self.original[key].encode()).hexdigest())
+        self.assertTrue(self.wt.exists())
+
     def test_tracking_ref_progress_is_observed_without_reusing_old_release_authority(self):
         head = self.advance_ref()
         with mock.patch.object(FINISH, "remove_with_intent", side_effect=AssertionError("removal")):
@@ -13444,6 +13531,121 @@ class SnapshotCodecTests(unittest.TestCase):
         self.assertEqual(report["columns"]["retirement.inventory"]["distinct"], 2)
         self.assertNotIn("removal_abort_history.fact", report["columns"])
         self.assertEqual((self.state / "lifecycle.sqlite").read_bytes(), before)
+
+    def test_write_mode_is_explicit_and_independent_of_migration(self):
+        database = self.state / "lifecycle.sqlite"
+        before = database.read_bytes()
+        self.assertEqual(self.compact("--write-mode", "on")["write_mode"], "off")
+        self.assertEqual(database.read_bytes(), before)
+        self.compact("--min-bytes", "1024", "--apply")
+        self.assertEqual(self.compact()["write_mode"], "off")
+        encoded = self.raw()
+        self.assertEqual(self.compact("--write-mode", "on", "--apply")["write_mode"], "on")
+        self.assertEqual(self.compact()["write_mode"], "on")
+        self.assertEqual(self.compact("--write-mode", "off", "--apply")["write_mode"], "off")
+        self.assertEqual(self.raw(), encoded)
+        self.assertEqual(self.decoded(FINISH.read_only_ledger), self.before)
+
+    def test_measure_utf8_bytes_for_migration(self):
+        text = json.dumps(["ü" * 600], ensure_ascii=False)
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE retirement SET inventory=? WHERE worktree_id=?", (text, self.ids["small"]))
+        report = self.compact("--min-bytes", "1024", "--apply")
+        self.assertEqual(report["rows"], 7)
+        self.assertIn(FINISH.snapshot_ref(text), self.raw().values())
+        self.assertIn(text, self.decoded(FINISH.ledger).values())
+
+    def test_maintenance_reports_unreferenced_compressed_data_without_plaintext(self):
+        self.compact("--min-bytes", "1024", "--apply")
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE retirement SET inventory=NULL WHERE worktree_id=?", (self.ids["a"],))
+        report = FINISH.maintenance_report(self.state)
+        self.assertEqual(report["pending"]["unreferencedBlobs"], 0)
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE retirement SET inventory=NULL WHERE worktree_id=?", (self.ids["b"],))
+        report = FINISH.maintenance_report(self.state)
+        self.assertEqual(report["pending"]["snapshotRows"], 0)
+        self.assertEqual(report["pending"]["unreferencedBlobs"], 1)
+        size = len(zlib.compress(self.shared.encode(), 6))
+        self.assertEqual(report["pending"]["unreferencedBytes"], size)
+        self.assertEqual(report["reclaimableBytes"], report["freePages"] * report["pageSize"] + size)
+        self.assertEqual(self.compact("--apply")["blobs_swept"], 1)
+        self.assertEqual(FINISH.maintenance_report(self.state)["pending"]["unreferencedBlobs"], 0)
+        for key, value in self.decoded(FINISH.ledger).items():
+            if key[:2] != ("retirement", "inventory"):
+                self.assertEqual(value, self.before[key])
+
+    def test_snapshot_writes_exact_threshold_shared_content_and_rollback(self):
+        text = json.dumps("ü" * 32767, ensure_ascii=False)
+        self.assertEqual(len(text.encode()), FINISH.SNAPSHOT_MIN_BYTES)
+        with FINISH.ledger(self.state) as db:
+            self.assertEqual(FINISH.snapshot_value(db, text), text)
+            FINISH.set_snapshot_write_mode(db, "on")
+            smaller = text.replace("ü", "u", 1)
+            with db:
+                self.assertEqual(FINISH.snapshot_value(db, smaller), smaller)
+                ref = FINISH.snapshot_value(db, text)
+                self.assertEqual(ref, FINISH.snapshot_ref(text))
+                self.assertEqual(FINISH.store_snapshot(db, text, FINISH.prepare_snapshot(db, text)), (ref, None))
+                self.assertEqual(FINISH.load_snapshot(db, ref), text)
+            with self.assertRaisesRegex(FINISH.Retain, "stale"):
+                with db:
+                    FINISH.snapshot_value(db, text + "\n")
+                    raise FINISH.Retain("stale")
+            self.assertEqual(db.execute("SELECT count(*) FROM snapshot_blobs").fetchone()[0], 1)
+            with db:
+                db.execute("UPDATE snapshot_blobs SET data=?", (b"broken",))
+            with self.assertRaisesRegex(FINISH.Retain, "snapshot-blob-corrupt"), db:
+                FINISH.snapshot_value(db, text)
+
+    def test_restore_never_migrated_ledger_is_repeatable_without_creating_tables(self):
+        database = self.state / "lifecycle.sqlite"
+        before = database.read_bytes()
+        for _ in range(2):
+            result = self.compact("--restore", "--apply")
+            self.assertTrue(result["complete"])
+            self.assertEqual((result["write_mode"], result["rows"], result["blobs_swept"]), ("off", 0, 0))
+            self.assertEqual(database.read_bytes(), before)
+
+    def test_restore_disables_writes_before_yield_and_stays_disabled_when_busy(self):
+        self.compact("--min-bytes", "1024", "--apply")
+        self.compact("--write-mode", "on", "--apply")
+        real, calls = FINISH.ledger, []
+
+        def busy_after_first(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:
+                with real(self.state) as other, other:
+                    value = self.shared * 5
+                    self.assertEqual(FINISH.snapshot_value(other, value), value)
+                raise FINISH.Retain("lifecycle-busy")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(FINISH, "ledger", side_effect=busy_after_first):
+            result = FINISH.migrate_snapshots(self.state, apply=True, restore=True, slice_seconds=0)
+        self.assertEqual((result["write_mode"], result["stopped"]), ("off", "lifecycle-busy"))
+        self.assertFalse(result["complete"])
+        self.assertTrue(self.compact("--restore", "--apply")["complete"])
+        self.assertEqual(self.raw(), self.before)
+        self.assertEqual(self.compact()["write_mode"], "off")
+
+    def test_restore_refuses_reenable_between_slices(self):
+        self.compact("--min-bytes", "1024", "--apply")
+        with mock.patch.object(FINISH.time, "sleep", side_effect=lambda _:
+                               self.compact("--write-mode", "on", "--apply")):
+            with self.assertRaisesRegex(FINISH.Retain, "snapshot-writes-reenabled"):
+                FINISH.migrate_snapshots(self.state, apply=True, restore=True, slice_seconds=0)
+        self.assertEqual(self.decoded(FINISH.ledger), self.before)
+        self.assertTrue(self.compact("--restore", "--apply")["complete"])
+        self.assertEqual(self.raw(), self.before)
+
+    def test_write_mode_rejects_unrelated_operations_before_opening_ledger(self):
+        with mock.patch.object(FINISH, "ledger", side_effect=AssertionError("writer")):
+            for args in (["maintenance"], ["remove", "--finalized"], ["compact"],
+                         ["compact", "--snapshots", "--min-bytes", "1"],
+                         ["compact", "--snapshots", "--restore"], ["compact", "--snapshots", "--vacuum"]):
+                with self.subTest(args=args), self.assertRaisesRegex(FINISH.Retain, "snapshot-write-mode"):
+                    FINISH.main([*args, "--write-mode", "on", "--apply", "--state-dir", str(self.state)])
 
     def test_apply_round_trips_exact_bytes_and_restore_reverses(self):
         report = self.compact("--min-bytes", "1024", "--apply", "--vacuum")

@@ -1445,8 +1445,10 @@ def capture_release_inventory(db, row, args):
     except (Retain, OSError, ValueError) as error:
         baseline["blocker"] = str(error) if isinstance(error, Retain) else "release-inventory-unavailable"
     with db:
-        db.execute("UPDATE retirement SET inventory=? WHERE worktree_id=? AND inventory IS NULL",
-                   (json.dumps(baseline, sort_keys=True), row["id"]))
+        changed = db.execute("UPDATE retirement SET inventory=? WHERE worktree_id=? AND inventory IS NULL",
+                             (snapshot_value(db, json.dumps(baseline, sort_keys=True)), row["id"])).rowcount
+        if changed != 1:
+            raise Retain("release-inventory-changed")
 
 
 def release(db, row, args):
@@ -2566,7 +2568,8 @@ def snapshot_candidates(db, *, restore, min_bytes):
             where = f"substr({column}, 1, {width}) = ?"
             params = (SNAPSHOT_PREFIX,)
         else:
-            where = f"length({column}) >= ? AND substr({column}, 1, {width}) != ?"
+            # SQLite length(TEXT) counts characters. The cutoff is in UTF-8 bytes.
+            where = f"length(CAST({column} AS BLOB)) >= ? AND substr({column}, 1, {width}) != ?"
             params = (min_bytes, SNAPSHOT_PREFIX)
         found.extend((table, column, rowid) for (rowid,) in raw_cursor(db).execute(
             f"SELECT rowid FROM {table} WHERE {column} IS NOT NULL AND {where} ORDER BY rowid", params))
@@ -2579,27 +2582,69 @@ def ensure_snapshot_schema(db):
                    "codec TEXT NOT NULL, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL)")
 
 
+def snapshot_write_mode(db):
+    # Migration and downgrade both leave the blob table behind. Only an explicit
+    # operator choice enables encoding on subsequent lifecycle operations.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_writes'").fetchone():
+        return "off"
+    return "on" if db.execute("SELECT 1 FROM snapshot_writes WHERE enabled=1").fetchone() else "off"
+
+
+def set_snapshot_write_mode(db, mode):
+    if mode == snapshot_write_mode(db):
+        return
+    if mode == "on":
+        ensure_snapshot_schema(db)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS snapshot_writes (enabled INTEGER PRIMARY KEY CHECK(enabled=1))")
+            db.execute("INSERT INTO snapshot_writes VALUES (1)")
+    else:
+        with db:
+            db.execute("DELETE FROM snapshot_writes")
+
+
+def prepare_snapshot(db, text, *, migrate=False):
+    if not migrate and snapshot_write_mode(db) != "on":
+        return None
+    data = text.encode("utf-8")
+    if not migrate and len(data) < SNAPSHOT_MIN_BYTES:
+        return None
+    packed = zlib.compress(data, 6)
+    if zlib.decompress(packed) != data:
+        raise Retain("snapshot-round-trip-mismatch")
+    return hashlib.sha256(data).hexdigest(), len(data), packed
+
+
+def store_snapshot(db, text, prepared):
+    # The caller owns the transaction. Committing the blob separately could
+    # commit a partial recovery or leave a dangling reference on rollback.
+    if prepared is None:
+        return text, None
+    digest, size, packed = prepared
+    inserted = db.execute("INSERT OR IGNORE INTO snapshot_blobs VALUES (?, 'zlib', ?, ?)",
+                          (digest, size, packed)).rowcount
+    ref = SNAPSHOT_PREFIX + digest
+    if load_snapshot(db, ref) != text:
+        raise Retain("snapshot-round-trip-mismatch")
+    return ref, digest if inserted else None
+
+
+def snapshot_value(db, text):
+    return store_snapshot(db, text, prepare_snapshot(db, text))[0]
+
+
 def encode_snapshot_row(db, table, column, rowid, min_bytes):
     current = raw_cursor(db).execute(f"SELECT {column} FROM {table} WHERE rowid=?", (rowid,)).fetchone()
     if current is None or current[0] is None or is_snapshot_ref(current[0]) \
             or len(current[0].encode("utf-8")) < min_bytes:
         return None
     text = current[0]
-    data = text.encode("utf-8")
-    digest = hashlib.sha256(data).hexdigest()
-    ref = SNAPSHOT_PREFIX + digest
-    packed = zlib.compress(data, 6)
-    if zlib.decompress(packed) != data:
-        raise Retain("snapshot-round-trip-mismatch")
+    prepared = prepare_snapshot(db, text, migrate=True)
     with db:
-        db.execute("INSERT OR IGNORE INTO snapshot_blobs VALUES (?, 'zlib', ?, ?)",
-                   (digest, len(data), packed))
-        # Read back through the same decoder every reader uses before the swap.
-        if load_snapshot(db, ref) != text:
-            raise Retain("snapshot-round-trip-mismatch")
+        ref, _ = store_snapshot(db, text, prepared)
         changed = db.execute(f"UPDATE {table} SET {column}=? WHERE rowid=? AND {column}=?",
                              (ref, rowid, text)).rowcount
-    return {"changed": changed, "bytes_before": len(data), "stored": len(packed)}
+    return {"changed": changed, "bytes_before": prepared[1], "stored": len(prepared[2])}
 
 
 def restore_snapshot_row(db, table, column, rowid):
@@ -2615,19 +2660,27 @@ def restore_snapshot_row(db, table, column, rowid):
     return {"changed": changed, "bytes_before": 0, "stored": len(text.encode("utf-8"))}
 
 
-def sweep_snapshot_blobs(db):
+def unreferenced_snapshots(db, *, restoring=False):
     present = {name for (name,) in raw_cursor(db).execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     if "snapshot_blobs" not in present:
-        return 0
+        return {}
     width = len(SNAPSHOT_PREFIX)
     referenced = set()
     for table, column in snapshot_tables(db):
         referenced.update(value[width:] for (value,) in raw_cursor(db).execute(
             f"SELECT DISTINCT {column} FROM {table} WHERE substr({column}, 1, {width}) = ?",
             (SNAPSHOT_PREFIX,)))
-    stale = [digest for (digest,) in raw_cursor(db).execute("SELECT digest FROM snapshot_blobs")
-             if digest not in referenced]
+    if restoring and referenced:
+        raise Retain("snapshot-references-remain")
+    rows = raw_cursor(db).execute("SELECT digest, length(data) FROM snapshot_blobs")
+    return {digest: size for digest, size in rows if digest not in referenced}
+
+
+def sweep_snapshot_blobs(db, *, restoring=False):
+    stale = unreferenced_snapshots(db, restoring=restoring)
+    if not stale:
+        return 0
     with db:
         db.executemany("DELETE FROM snapshot_blobs WHERE digest=?", [(digest,) for digest in stale])
     return len(stale)
@@ -2654,6 +2707,7 @@ def migrate_snapshots(state_dir, *, apply, restore=False, vacuum=False,
         with read_only_ledger(state_dir) as db:
             if db is None:
                 raise Retain("compact-needs-lifecycle-state")
+            summary_["write_mode"] = snapshot_write_mode(db)
             summary_["columns"] = snapshot_report(db, restore=restore, min_bytes=min_bytes)
         return summary_
     summary_.update({"rows": 0, "changed_elsewhere": 0, "bytes_before": 0, "stored_bytes": 0,
@@ -2668,10 +2722,17 @@ def migrate_snapshots(state_dir, *, apply, restore=False, vacuum=False,
                 if db is None:
                     raise Retain("compact-needs-lifecycle-state")
                 if pending is None:
-                    if not restore:
+                    # Disable new references before the first restore slice.
+                    # An interrupted downgrade must stay safe to resume.
+                    if restore:
+                        set_snapshot_write_mode(db, "off")
+                    else:
                         ensure_snapshot_schema(db)
                     pending = snapshot_candidates(db, restore=restore, min_bytes=min_bytes)
                     summary_["candidates"] = len(pending)
+                summary_["write_mode"] = snapshot_write_mode(db)
+                if restore and summary_["write_mode"] != "off":
+                    raise Retain("snapshot-writes-reenabled-during-restore")
                 until = time.monotonic() + slice_seconds
                 first = True
                 # Each slice advances at least one row, so a rerun always progresses.
@@ -2690,7 +2751,7 @@ def migrate_snapshots(state_dir, *, apply, restore=False, vacuum=False,
                     summary_["stored_bytes"] += outcome["stored"]
                 if pending:
                     continue
-                summary_["blobs_swept"] = sweep_snapshot_blobs(db)
+                summary_["blobs_swept"] = sweep_snapshot_blobs(db, restoring=restore)
                 summary_["complete"] = True
                 if vacuum:
                     database = Path(state_dir).expanduser() / "lifecycle.sqlite"
@@ -2746,8 +2807,10 @@ def maintenance_report(state_dir):
         journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
         receipts = compact_retirement(db, COMPACTION_KEEP_RECENT, apply=False)
         snapshots = snapshot_report(db, restore=False, min_bytes=SNAPSHOT_MIN_BYTES)
+        unreferenced = unreferenced_snapshots(db)
     snapshot_bytes = sum(column["bytes"] for column in snapshots.values())
-    reclaimable = (free_pages * page_size
+    stale_bytes = sum(unreferenced.values())
+    reclaimable = (free_pages * page_size + stale_bytes
                    + max(0, receipts["bytes_before"] - receipts["bytes_after"])
                    + int(snapshot_bytes * (1 - MAINTENANCE_SNAPSHOT_RATIO)))
     free = shutil.disk_usage(Path(identity["path"]).parent).free
@@ -2766,7 +2829,8 @@ def maintenance_report(state_dir):
         "lock": {"model": "owner-flock-nonblocking", "waits": False},
         "pending": {"receipts": receipts["compacted"],
                     "snapshotRows": sum(column["rows"] for column in snapshots.values()),
-                    "snapshotBytes": snapshot_bytes},
+                    "snapshotBytes": snapshot_bytes, "unreferencedBlobs": len(unreferenced),
+                    "unreferencedBytes": stale_bytes},
         # Name the ledger explicitly so a non-default state directory rolls back itself.
         "rollback": (command + ["compact", "--snapshots", "--restore", "--apply",
                                 "--state-dir", str(Path(state_dir).expanduser())]) if command else [],
@@ -3065,6 +3129,7 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
     # Prepare the enrollment receipt before admission so a large encoding cannot
     # hide new files until after the intent has already been committed.
     encoded = json.dumps(intent, sort_keys=True) if record_intent is None else None
+    prepared = prepare_snapshot(db, encoded) if encoded is not None else None
 
     def check_admission():
         final = recheck()
@@ -3114,9 +3179,10 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
         record_intent(intent)
     else:
         with db:
+            stored, new_blob = store_snapshot(db, encoded, prepared)
             changed = db.execute("UPDATE retirement SET state='intent', intent=? "
                                  "WHERE worktree_id=? AND generation=? AND state='enrolled'",
-                                 (encoded, row["id"], item["generation"])).rowcount
+                                 (stored, row["id"], item["generation"])).rowcount
             if changed != 1:
                 raise Retain("release-generation-changed")
     outcome = {"checkout": "unknown", "reason": "removal-incomplete", "child": None,
@@ -3220,6 +3286,11 @@ def remove_with_intent(db, row, item, before, recheck, qualification, *, restore
                 # Once manual closeout is verified, only the terminal tombstone is
                 # needed. Retain detailed admission data solely for incomplete work.
                 db.execute("UPDATE retirement SET intent=NULL, inventory=NULL WHERE worktree_id=?", (row["id"],))
+                # The exclusive lifecycle lock spans both commits. A blob first
+                # inserted for this UUID cannot have been shared by another owner.
+                # Leave pre-existing blobs to the reference-aware maintenance sweep.
+                if new_blob is not None:
+                    db.execute("DELETE FROM snapshot_blobs WHERE digest=?", (new_blob,))
     return outcome["reason"]
 
 
@@ -3528,7 +3599,8 @@ def reconcile_unstarted(db, row, args):
             if root_change is not None:
                 fact["admin_root_observation"] = root_change
             db.execute("INSERT INTO unstarted_removal_recoveries VALUES (?, ?, ?, ?, ?)",
-                       (row["id"], item["generation"], item["intent"], item["result"], json.dumps(fact, sort_keys=True)))
+                       (row["id"], item["generation"], snapshot_value(db, item["intent"]),
+                        snapshot_value(db, item["result"]), snapshot_value(db, json.dumps(fact, sort_keys=True))))
             changed = db.execute("UPDATE retirement SET state='enrolled', generation=generation+1, "
                                  "intent=NULL, result=NULL, inventory=NULL WHERE worktree_id=? "
                                  "AND generation=? AND state='incomplete' AND intent IN (?, ?) AND result=?",
@@ -3646,7 +3718,7 @@ def reconcile(db, row, args):
         db.execute("CREATE TABLE IF NOT EXISTS removal_reconciliations ("
                    "worktree_id TEXT PRIMARY KEY REFERENCES worktrees(id), fact TEXT NOT NULL)")
         db.execute("INSERT INTO removal_reconciliations VALUES (?, ?)",
-                   (row["id"], json.dumps(fact, sort_keys=True)))
+                   (row["id"], snapshot_value(db, json.dumps(fact, sort_keys=True))))
 
 
 def owner_rows(db, worktree_id):
@@ -4433,7 +4505,8 @@ def recover_missing(db, row, args):
                 changed = db.execute("UPDATE retirement SET state='recovery-pending', intent=? "
                                      "WHERE worktree_id=? AND generation=? AND state='enrolled' "
                                      "AND intent IS NULL AND result IS NULL",
-                                     (json.dumps(intent, sort_keys=True), row["id"], args.generation)).rowcount
+                                     (snapshot_value(db, json.dumps(intent, sort_keys=True)),
+                                      row["id"], args.generation)).rowcount
                 if changed != 1:
                     raise Retain("recovery-generation-cas-failed")
                 encoded = json.dumps(record, sort_keys=True)
@@ -5297,6 +5370,7 @@ def parser():
     result.add_argument("--keep-recent", type=int)
     result.add_argument("--vacuum", action="store_true")
     result.add_argument("--snapshots", action="store_true")
+    result.add_argument("--write-mode", choices=("on", "off"))
     result.add_argument("--restore", action="store_true")
     result.add_argument("--min-bytes", type=int)
     result.add_argument("--report", action="store_true")
@@ -5404,6 +5478,20 @@ def process_one(db, row, args):
 @diagnostic_phase("dispatch")
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.write_mode is not None:
+        allowed = {"command", "state_dir", "managed_root", "snapshots", "write_mode", "apply"}
+        if (args.command != "compact" or not args.snapshots or
+                any(value is not None and value is not False and value != []
+                    for name, value in vars(args).items() if name not in allowed)):
+            raise Retain("snapshot-write-mode-requires-compact-snapshots-only")
+        with (ledger(args.state_dir) if args.apply else read_only_ledger(args.state_dir)) as db:
+            if db is None:
+                raise Retain("compact-needs-lifecycle-state")
+            if args.apply:
+                set_snapshot_write_mode(db, args.write_mode)
+            print(json.dumps({"schema": SNAPSHOT_SCHEMA, "apply": args.apply,
+                              "requested": args.write_mode, "write_mode": snapshot_write_mode(db)}, sort_keys=True))
+        return 0
     if args.compare_volumes:
         allowed = {"command", "worktree", "state_dir", "managed_root", "read_only", "compare_volumes"}
         if (args.command != "status" or not args.read_only or not os.path.isabs(args.worktree or "")
