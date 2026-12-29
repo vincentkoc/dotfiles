@@ -20,6 +20,7 @@ import uuid
 PR_URL = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/([1-9][0-9]*)/?", re.ASCII)
 OBJECT_ID = re.compile(r"[a-f0-9]{40}")
 BOTS = {"clawsweeper", "openclaw-clawsweeper"}
+PANE_FIELDS = "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{window_name}\t#{E:@tt_inbox_item}\t#{E:@tt_inbox_label}"
 PR_QUERY = """
 query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) {
@@ -41,6 +42,10 @@ def run(*args, timeout=8, cwd=None):
 
 def clean(value):
     return "".join(c if c.isprintable() else " " for c in str(value)).strip()
+
+
+def pane_rows(output):
+    return [line.split("\t", 5) for line in output.split("\n") if line]
 
 
 def short(value):
@@ -141,8 +146,12 @@ class Inbox:
         if not self.socket.startswith("/") or not self.pane or not re.fullmatch(r"%\d+", self.pane):
             raise ValueError("run inside tmux or pass an exact socket and pane")
         target = args.session or self.pane
-        self.session, name = self.tmux("display-message", "-p", "-t", target,
-                                       "#{session_id}\t#{session_name}").rstrip("\n").split("\t", 1)
+        self.initial_menu = None
+        if args.action == "menu" and self.client:
+            self.session, name, self.initial_menu = self.read_menu(target)
+        else:
+            self.session, name = self.tmux("display-message", "-p", "-t", target,
+                                           "#{session_id}\t#{session_name}").rstrip("\n").split("\t", 1)
         self.scope = json.dumps([self.socket, name])
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tt" / "inbox"
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -193,9 +202,16 @@ class Inbox:
             self.tmux("set-option", "-t", self.session, "@tt_inbox_tasks", str(count))
 
     def panes(self):
-        fields = "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{window_name}\t#{E:@tt_inbox_item}\t#{E:@tt_inbox_label}"
-        return [line.split("\t", 5) for line in self.tmux(
-            "list-panes", "-s", "-t", self.session, "-F", fields).split("\n") if line]
+        return pane_rows(self.tmux("list-panes", "-s", "-t", self.session, "-F", PANE_FIELDS))
+
+    def read_menu(self, target):
+        header, _, panes = self.tmux(
+            "display-message", "-p", "-c", self.client, "-t", target,
+            "#{session_id}\t#{client_width}\t#{client_height}\t#{@tt_inbox_tasks}\t#{session_name}",
+            ";", "list-panes", "-s", "-t", target, "-F", PANE_FIELDS,
+        ).partition("\n")
+        session, width, height, badge_count, name = header.split("\t", 4)
+        return session, name, (int(width), int(height), badge_count, pane_rows(panes))
 
     def pane_identity(self):
         for pane, pid, _, lane, _, _ in self.panes():
@@ -224,10 +240,11 @@ class Inbox:
                               "--client", self.client, *args])
         return "run-shell -b " + shlex.quote(command.replace("#", "##"))
 
-    def display(self, title, rows):
+    def display(self, title, rows, *, width=None):
         if not self.client:
             raise ValueError("open Inbox from the tmux status bar")
-        width = int(self.tmux("display-message", "-p", "-c", self.client, "#{client_width}"))
+        if width is None:
+            width = int(self.tmux("display-message", "-p", "-c", self.client, "#{client_width}"))
         limit = max(1, min(118, width - 16))
         fields = []
         for text, key, action in rows:
@@ -239,17 +256,19 @@ class Inbox:
                      "-T", title[:limit].replace("#", "##"), "-x", "C", "-y", "C", "--", *fields)
 
     def menu(self, page=0):
+        if not self.client:
+            raise ValueError("open Inbox from the tmux status bar")
+        width, height, badge_count, panes = self.initial_menu or self.read_menu(self.session)[2]
         rows = []
         lanes = {}
-        for pane, pid, _, lane, attention, label in self.panes():
+        for pane, pid, _, lane, attention, label in panes:
             if (pane, pid) in lanes:
                 continue
             lanes[pane, pid] = lane
             if attention:
                 rows.append((f"{lane}  {label}", "", self.callback("jump", pane, pid)))
-        for item in self.items():
-            if item.get("done"):
-                continue
+        pending = [item for item in self.items() if not item.get("done")]
+        for item in pending:
             lane = lanes.get((item["pane"], item["pid"]), item["lane"])
             if item["kind"] == "review":
                 result = item["review"]
@@ -259,8 +278,8 @@ class Inbox:
             else:
                 label = f"{lane}  handoff   {item['title'][:44]}   ready for {item['to']}"
             rows.append((label, "", self.callback("details", item["id"])))
-        self.badge()
-        height = int(self.tmux("display-message", "-p", "-c", self.client, "#{client_height}"))
+        if badge_count != str(len(pending)):
+            self.badge()
         size = max(1, min(16, height - 6))
         page = max(0, min(page, (len(rows) - 1) // size))
         visible = rows[page * size:(page + 1) * size] or [("Inbox clear", "", "")]
@@ -268,7 +287,7 @@ class Inbox:
             visible.append(("Previous page", "p", self.callback("menu", str(page - 1))))
         if (page + 1) * size < len(rows):
             visible.append(("Next page", "n", self.callback("menu", str(page + 1))))
-        self.display("Inbox", visible)
+        self.display("Inbox", visible, width=width)
 
     def details(self, item_id):
         item = self.get(item_id)
