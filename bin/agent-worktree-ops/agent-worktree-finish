@@ -4696,6 +4696,17 @@ def inventory_identity(raw):
                 r"gwt-finish\.v2:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", lock) else None)
 
 
+def last_retention(row, *, retained, enrolled, released, blocked):
+    # Historical waits are observations, never current merge or removal proof.
+    # Both projections use the same allowlist and preserve stronger blockers.
+    reason, checked_at = row["reason"], row["checked_at"]
+    if (row["state"] != "finished" or not retained or not enrolled or not released or blocked
+            or row["dependencies"] != "[]" or reason not in ("pr-not-merged", "admission-deadline")
+            or type(checked_at) is not int or not 0 < checked_at <= 9007199254740991):
+        return None
+    return {"reason": reason, "checked_at": checked_at}
+
+
 def inventory_status(db):
     """Use a fixed number of bulk reads under read_only_ledger's shared snapshot."""
     records = []
@@ -4734,7 +4745,11 @@ def inventory_status(db):
         pending.update(r[0] for r in db.execute(
             "SELECT worktree_id FROM missing_recoveries WHERE CASE WHEN json_valid(fact) "
             "THEN json_type(fact, '$.result') IS NULL OR json_type(fact, '$.result')='null' ELSE 1 END"))
-    for row in db.execute("SELECT id, path, state, finish_head, identity FROM worktrees ORDER BY path"):
+    reconciled = set()
+    if "removal_reconciliations" in tables:
+        reconciled.update(r[0] for r in db.execute("SELECT worktree_id FROM removal_reconciliations"))
+    for row in db.execute("SELECT id, path, state, finish_head, identity, reason, checked_at, dependencies "
+                          "FROM worktrees ORDER BY path"):
         key = row["id"]
         members, released, cancelled = owners[key], releases[key], cancellations[key]
         complete = {name for name, done in members.items() if done == 1}
@@ -4766,7 +4781,7 @@ def inventory_status(db):
         checkout = "unknown" if has_intent or has_result else "retained"
         if retire_state == "removed":
             checkout = "removed"
-        records.append({
+        record = {
             "worktree": row["path"], "state": state, "checkout": checkout, "retirement_state": retire_state,
             "generation": item["generation"] if item else None,
             "finish_head": finish_head if isinstance(finish_head, str) and SHA.fullmatch(finish_head) else None,
@@ -4775,7 +4790,14 @@ def inventory_status(db):
             "owner_count": len(members), "completed_count": len(complete),
             "released_count": len(released & members.keys()), "cancelled_count": len(cancelled.keys() & members.keys()),
             "owner_signoff": signoff, "identity": identity,
-        })
+        }
+        historical = last_retention(
+            row, retained=checkout == "retained", enrolled=retire_state == "enrolled",
+            released=signoff == "released",
+            blocked=bool(pins.get(key, 0) or cancelled or has_intent or has_result or key in reconciled))
+        if historical is not None:
+            record["last_retention"] = historical
+        records.append(record)
     return report
 
 
@@ -4828,9 +4850,14 @@ def summary(db, row, reason=None):
         proof = outcome["local_checkpoint_custody"]
         result["local_checkpoint_closeout"] = {key: proof[key] for key in (
             "operator", "ref", "head", "index_sha256", "working_tree")}
+    pending_creation = False
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='failed_creations'").fetchone():
-        attempts = db.execute("SELECT creation_token, intent, result FROM failed_creations "
-                              "WHERE worktree_id=? ORDER BY rowid DESC LIMIT 8", (row["id"],))
+        attempts = list(db.execute("SELECT creation_token, intent, result, "
+                                   "EXISTS(SELECT 1 FROM failed_creations pending "
+                                   "WHERE pending.worktree_id=? AND pending.result IS NULL) AS has_pending "
+                                   "FROM failed_creations WHERE worktree_id=? ORDER BY rowid DESC LIMIT 8",
+                                   (row["id"], row["id"])))
+        pending_creation = any(attempt["has_pending"] for attempt in attempts)
         result["failed_creation_recoveries"] = [
             {"creation_token": attempt["creation_token"],
              "intent_id": json.loads(attempt["intent"])["id"],
@@ -4879,6 +4906,16 @@ def summary(db, row, reason=None):
             result["reason"] = "target-removal-reconciled-sibling-preservation-unresolved"
         result["reconciliation"] = {key: value for key, value in fact.items()
                                     if key not in ("siblings_after", "sibling_identities")}
+    historical = last_retention(
+        row, retained=result["checkout"] == "retained", enrolled=result["retirement_state"] == "enrolled",
+        released=bool(owners) and all(owner["completed"] == 1 for owner in owners)
+        and {owner["owner"] for owner in owners} == set(result["released_owners"]),
+        blocked=bool(result["pins"] or cancellations or pending_creation or fact is not None
+                     or (recovery is not None and recovery["result"] is None)
+                     or (item is not None and (item["intent"] is not None or item["result"] is not None))
+                     or result["reason"] != row["reason"]))
+    if historical is not None:
+        result["last_retention"] = historical
     return result
 
 
@@ -6007,6 +6044,17 @@ def main(argv=None):
             raise
         result = process_one(db, row, args)
         print(json.dumps([result], sort_keys=True))
+        if args.command in ("finish", "release"):
+            if result["checkout"] == "retained":
+                notice = (f"gwt {args.command} kept the checkout. Owner follow-up remains. "
+                          "Check native status and recorded blockers.")
+                if result.get("last_retention", {}).get("reason") == "pr-not-merged":
+                    notice += " Confirm checkout disposition after merge."
+                print(notice, file=sys.stderr)
+            elif result["checkout"] == "unknown":
+                print(f"gwt {args.command} left the checkout outcome unresolved. Owner follow-up remains. "
+                      "Inspect gwt finish-status --worktree <path> --read-only --removal-receipt. "
+                      "Do not retry removal.", file=sys.stderr)
         return 1 if args.command == "remove" and result["checkout"] != "removed" else 0
 
 

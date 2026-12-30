@@ -14231,5 +14231,168 @@ class VolumeAttributeTests(unittest.TestCase):
                 self.assertIsNone(sample(**kwargs))
 
 
+class RetentionFollowupTests(unittest.TestCase):
+    setUp = ReleaseTests.setUp
+    tearDown = ReleaseTests.tearDown
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+    finish = LifecycleTests.finish
+
+    def retained(self):
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code, (result,) = self.finish()
+        self.assertEqual(code, 0)
+        self.assertEqual(result["checkout"], "retained")
+        return result, stderr.getvalue()
+
+    def test_finish_and_release_notice_preserve_json_and_historical_status(self):
+        result, notice = self.retained()
+        self.assertIn("Owner follow-up remains", notice)
+        self.assertIn("after merge", notice)
+        self.assertNotIn("retry", notice)
+        with FINISH.read_only_ledger(self.state) as db:
+            row = FINISH.get_row(db, self.wt)
+            expected = {"reason": "pr-not-merged", "checked_at": row["checked_at"]}
+        self.assertEqual(result["last_retention"], expected)
+        self.assertGreater(expected["checked_at"], 0)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code, (released,) = self.call("release")
+        self.assertEqual(code, 0)
+        self.assertEqual(released["released_owners"], ["owner-1"])
+        self.assertIn("gwt release kept the checkout. Owner follow-up remains", stderr.getvalue())
+        expected = released["last_retention"]
+        self.proofs[self.url].update(merged=True, state="closed", merge="b" * 40)
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                  for p in self.state.iterdir()}
+        stderr = io.StringIO()
+        with mock.patch.object(FINISH, "pr", side_effect=AssertionError("status queried GitHub")), \
+                mock.patch.object(FINISH, "git", side_effect=AssertionError("status queried Git")), \
+                contextlib.redirect_stderr(stderr):
+            ordinary = self.call("status", "--read-only")[1][0]
+            compact = self.call("status", "--all", "--read-only", "--inventory-json")[1]
+        record = next(r for r in compact["records"] if r["worktree"] == str(self.wt))
+        self.assertEqual(ordinary["last_retention"], expected)
+        self.assertEqual(record["last_retention"], expected)
+        self.assertEqual(set(record["last_retention"]), {"reason", "checked_at"})
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                                  for p in self.state.iterdir()})
+
+    def test_history_omits_unsafe_states_in_both_projections(self):
+        self.retained()
+        with FINISH.ledger(self.state) as db:
+            key = FINISH.get_row(db, self.wt)["id"]
+            FINISH.ensure_cancellation_schema(db)
+            cases = [
+                ("UPDATE worktrees SET checked_at=? WHERE id=?", [(None, key), (0, key), (-1, key), (1.5, key), (9007199254740992, key)]),
+                ("UPDATE worktrees SET reason=? WHERE id=?", [("private arbitrary reason", key)]),
+                ("UPDATE worktrees SET state=? WHERE id=?", [("active", key)]),
+                ("INSERT INTO pins VALUES (?, ?, ?)", [(key, "owner-1", "protected")]),
+                ("UPDATE owners SET completed=0 WHERE worktree_id=?", [(key,)]),
+                ("UPDATE owner_releases SET generation=-1 WHERE worktree_id=?", [(key,)]),
+                ("UPDATE retirement SET state='removed' WHERE worktree_id=?", [(key,)]),
+                ("UPDATE retirement SET intent=? WHERE worktree_id=?", [("{}", key), ("", key)]),
+                ("UPDATE retirement SET result=? WHERE worktree_id=?", [(json.dumps({"checkout": "retained"}), key), ("", key)]),
+                ("UPDATE worktrees SET dependencies=? WHERE id=?", [(json.dumps([{"url": self.url}]), key)]),
+                ("INSERT INTO owner_cancellations VALUES (?, ?, ?, ?, ?)", [(key, "owner-1", self.head, "cancelled", 1)]),
+                ("DELETE FROM retirement WHERE worktree_id=?", [(key,)]),
+            ]
+            for sql, parameters in cases:
+                for values in parameters:
+                    with self.subTest(sql=sql, values=values):
+                        db.execute("SAVEPOINT negative")
+                        try:
+                            if sql.startswith("DELETE FROM retirement"):
+                                db.execute("DELETE FROM owner_releases WHERE worktree_id=?", (key,))
+                            db.execute(sql, values)
+                            row = FINISH.get_row(db, self.wt)
+                            self.assertNotIn("last_retention", FINISH.summary(db, row))
+                            compact = FINISH.inventory_status(db)
+                            record = next(r for r in compact["records"] if r["worktree"] == str(self.wt))
+                            self.assertNotIn("last_retention", record)
+                        finally:
+                            db.execute("ROLLBACK TO negative")
+                            db.execute("RELEASE negative")
+            db.execute("UPDATE worktrees SET reason='admission-deadline', checked_at=123 WHERE id=?", (key,))
+            expected = {"reason": "admission-deadline", "checked_at": 123}
+            self.assertEqual(FINISH.summary(db, FINISH.get_row(db, self.wt))["last_retention"], expected)
+            record = next(r for r in FINISH.inventory_status(db)["records"] if r["worktree"] == str(self.wt))
+            self.assertEqual(record["last_retention"], expected)
+            db.execute("UPDATE worktrees SET checked_at=9007199254740991 WHERE id=?", (key,))
+            expected["checked_at"] = 9007199254740991
+            self.assertEqual(FINISH.summary(db, FINISH.get_row(db, self.wt))["last_retention"], expected)
+            record = next(r for r in FINISH.inventory_status(db)["records"] if r["worktree"] == str(self.wt))
+            self.assertEqual(record["last_retention"], expected)
+
+    def test_pending_recovery_and_reconciliation_suppress_history(self):
+        self.retained()
+        with FINISH.ledger(self.state) as db:
+            key = FINISH.get_row(db, self.wt)["id"]
+            db.execute("CREATE TABLE missing_recoveries(worktree_id TEXT, fact TEXT)")
+            db.execute("CREATE TABLE removal_reconciliations(worktree_id TEXT, fact TEXT)")
+            db.execute("CREATE TABLE failed_creations(worktree_id TEXT, creation_token TEXT, intent TEXT, result TEXT)")
+            def projections():
+                queries = []
+                db.set_trace_callback(queries.append)
+                try:
+                    ordinary = FINISH.summary(db, FINISH.get_row(db, self.wt))
+                    compact = FINISH.inventory_status(db)
+                finally:
+                    db.set_trace_callback(None)
+                return ordinary, compact, len(queries)
+            query_count = projections()[2]
+            cases = [
+                ("missing_recoveries", {"id": "fixture", "digest": "fixture", "intent": {"operator": "owner-1"}, "result": None}),
+                ("removal_reconciliations", {"sibling_comparison": {"preserved": True}}),
+                ("removal_reconciliations", {}),
+                ("failed_creations", None),
+            ]
+            for table, fact in cases:
+                with self.subTest(table=table):
+                    db.execute("SAVEPOINT negative")
+                    try:
+                        if table == "failed_creations":
+                            for number in range(10):
+                                db.execute("INSERT INTO failed_creations VALUES (?, ?, ?, ?)",
+                                           (key, str(number), json.dumps({"id": str(number)}),
+                                            None if number == 0 else json.dumps({"checkout": "retained", "reason": "fixture"})))
+                        else:
+                            db.execute(f"INSERT INTO {table} VALUES (?, ?)", (key, json.dumps(fact)))
+                        ordinary, compact, observed_queries = projections()
+                        self.assertEqual(observed_queries, query_count)
+                        self.assertNotIn("last_retention", ordinary)
+                        record = next(r for r in compact["records"] if r["worktree"] == str(self.wt))
+                        self.assertNotIn("last_retention", record)
+                    finally:
+                        db.execute("ROLLBACK TO negative")
+                        db.execute("RELEASE negative")
+
+    def test_single_foreground_outcome_notice_never_changes_stdout_or_status(self):
+        for command in ("finish", "release", "status"):
+            for checkout in ("retained", "unknown", "removed"):
+                result = {"checkout": checkout, "reason": "fixture"}
+                stderr = io.StringIO()
+                with self.subTest(command=command, checkout=checkout), \
+                        mock.patch.object(FINISH, "process_one", return_value=result), \
+                        contextlib.redirect_stderr(stderr):
+                    code, output = self.call(command, *(["--pr", self.url] if command == "finish" else []))
+                self.assertEqual((code, output), (0, [result]))
+                text = stderr.getvalue()
+                if command == "status" or checkout == "removed":
+                    self.assertEqual(text, "")
+                else:
+                    self.assertTrue(text.startswith(f"gwt {command} "))
+                    self.assertIn("Owner follow-up remains", text)
+                    self.assertNotIn(";", text)
+                    self.assertNotIn("released", text)
+                    if checkout == "unknown":
+                        self.assertIn("--worktree <path>", text)
+                        self.assertIn("--removal-receipt", text)
+                        self.assertIn("Do not retry", text)
+
+
 if __name__ == "__main__":
     unittest.main()
