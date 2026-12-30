@@ -3188,15 +3188,19 @@ apply_pane_marker_style %7 violet
             self.assertIn("set-option -pt %7 @tt_marker_color " + color, result.stdout)
 
     def test_recovery_config_keeps_literal_shell_placeholders(self):
-        result = self.shell(["recovery_server_config"], "recovery_server_config\n")
+        result = subprocess.run(
+            [self.bash, str(REPO / "bin/tt"), "recovery-config"],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root), "TT_TMUX_BIN": "/usr/bin/true"},
+            capture_output=True, text=True, timeout=5,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertIn(r"set -as terminal-overrides ',xterm*:Ms=\E]52;%?%p1%l%t%p1%s%ec%;;%p2%s\007'",
                       result.stdout)
-        self.assertEqual(len(result.stdout.encode()), 3218)
+        self.assertEqual(len(result.stdout.encode()), 3544)
         # This native recovery config must retain every quote and shell placeholder.
         self.assertEqual(hashlib.sha256(result.stdout.encode()).hexdigest(),
-                         "ca0201710fae541976223e3ea04f9722c4977e0f31d261306aa4eb2e4613f990")
+                         "a9151815a73462821c1f4dc87892749ae9eebec12543668901b55aaa1ebd4033")
 
     def test_collector_preserves_large_rows_empty_fields_and_filters(self):
         title = "worker " + "x" * 4096

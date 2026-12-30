@@ -1169,6 +1169,14 @@ bind Enter copy-mode
 bind -T copy-mode-vi v send -X begin-selection
 bind -T copy-mode-vi C-v send -X rectangle-toggle
 bind -T copy-mode-vi y send -X copy-selection-and-cancel
+if-shell "uname -s | grep -qx Darwin" {
+    bind -T copy-mode-vi y send -X copy-pipe-and-cancel "$HOME/bin/tmux-yank"
+    if-shell "command -v reattach-to-user-namespace >/dev/null 2>&1" {
+        bind y run -b "tmux save-buffer - | reattach-to-user-namespace pbcopy"
+    } {
+        bind y run -b "tmux save-buffer - | pbcopy"
+    }
+}
 bind -T copy-mode-vi Escape send -X cancel
 bind -T copy-mode-vi H send -X start-of-line
 bind -T copy-mode-vi L send -X end-of-line
@@ -1177,7 +1185,7 @@ bind p paste-buffer -p
 bind P choose-buffer
 bind r source-file ~/.tmux.conf.local \; display '\''~/.tmux.conf.local sourced'\''
 bind e new-window -n "~/.tmux.conf.local" sh -c '\''${EDITOR:-vim} "$HOME/.tmux.conf.local" && tmux source-file "$HOME/.tmux.conf.local" && tmux display "~/.tmux.conf.local sourced"'\''
-bind R run-shell -b '\''python3 "$HOME/.dotfiles/bin/tmux-pane-repair" request #{pane_id} #{q:client_name}'\'''
+bind R run-shell -b '\''python3 "$HOME/bin/tmux-pane-repair" request #{pane_id} #{q:client_name}'\'''
 }
 
 apply_recovery_theme() {
