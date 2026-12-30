@@ -25,9 +25,9 @@
 - Before metric or long `/goal` iteration, pin a checkable exit predicate, a frozen real-workload harness verifying real execution and error counts, and gitignored `decision.tsv` (`id, hypothesis, before, after, delta, gate, kept|reverted`). Test one hypothesis per iteration. Keep wins and fully revert regressions or speculative tweaks.
 - A plateau is not a stop. After 3 consecutive reverts or flat iterations, stop micro-tweaks, profile the actual limiter, re-read source, and pivot structurally. Escalate as `BLOCKED` only for a genuine external dead end or exhausted real architectural pivots.
 - Once accepted scope is complete and verified, report `DONE` to the owner, even on a broad "keep going" resteer. Never invent random extra work to stay busy.
-- Freeze your task's base revision for the active slice; do not chase a fast-moving `main` or restart already-verified work when unrelated commits land. Rebase only on a real conflict or direct dependency.
+- Freeze task base. Do not chase a fast-moving `main` or redo verified work for unrelated commits. Rebase only for a conflict or direct dependency.
 - Preserve provenance across handoffs: exact repo, head SHA, PR/merge URL, remaining scope, and failing command output.
-- Handle token/API and GitHub rate limits cleanly with backoff and jitter or clean pause/resume, never tight retry loops. Check disk headroom before heavy builds/worktrees and report exact free space on shortage, never spin.
+- Handle token/API and GitHub rate limits cleanly with backoff and jitter or clean pause/resume, never tight retry loops. Check free bytes before heavy builds/worktrees. Report them on shortage and stop.
 - Keep unattended runs moving: never pause a long-running `/goal` for reversible questions. Make reversible choices, log why, and proceed. Stop only for irreversible external actions (deploys, destructive data deletion, force-push to shared branches, external messages/emails) or a proven blocker.
 - Use scoped tests for fast inner iteration, never as milestone proof. Verify the real end-to-end workload and relevant gate before declaring `DONE`.
 - Do not grade architecture on intuition alone. Run the frozen real-workload check and, for non-trivial changes, read-only diff/architecture review before landing.
@@ -46,17 +46,18 @@
 - Keep one execution owner per coding task. Use bounded read-only leaf roles only to reduce elapsed time or risk, each with one named output and stop condition. Delegates must not spawn further agent trees unless explicitly allocated. For high-risk fleet, credential, release, destructive, or recovery mutations, keep the coordinator read-only and require independent review before execution.
 - If a request produces `This content can't be shown` or a cybersecurity safety notice, stop and report the affected request. Continue independent requests and runs that do not rely on it. Do not retry, paraphrase, or switch models to bypass the notice.
 
-## Files, Artifacts & Worktrees
-- One private gitignored scratch dir in the task worktree; avoid `/tmp`, `/private/tmp`, `~/.codex/artifacts/`. Platform temp: scoped `mktemp` + `trap`/`finally` cleanup. No global `TMPDIR` changes or glob/age sweeps.
-- Trees/guests >5 GB: `df` first, no APFS `du`; below 50 GB stop after cleaning only own finished roots. Budget authorized local dependency copies/builds/exports: peak growth per output volume incl. owner `.artifacts`; if configured, use `task-runtime admit`. Stop on refusal. Retain all agent session history/transcripts/indexes/databases/tmux recovery; never delete/truncate/compress/migrate them.
-- New personal tasks: `gwt new <branch> --finish-managed` from canonical `~/GIT` owners for qualified managed closeout. Verify returned `worktree`, `owners`, `retirement_state=enrolled`. Optional creation-only enrollment; never retrofit. Keep ordinary non-force, explicit-donor and repo-native lifecycles. No raw clones or `pnpm install` in `~/.codex/worktrees`. Clean scratch before signoff; native closeout: `functions/gwt/README.md`. Never run `agent-worktree-maintain` automatically; require explicit current-turn host/scope approval. Disk, age or missing panes never prove ownership.
-- `gwt root --explain`: stop on a failed or empty root. Measure owner packs/PR installs/scratch per volume. All files: budget `gwt new --full`; sparse expansion skips GWT sharing.
-- Partial creation: check path, registration, lock and `gwt finish-status --worktree <path> --read-only`. Busy ledger: enrollment unknown. Only the creator may recover a creation lock.
-- Shortlist checkouts older than 48 hours by creation time. Match registrations to `gwt finish-status --all --read-only --inventory-json` + available AgentRinse `data.summary.gwtPathCoverage` / `data.summary.unreportedGwtLocks`. Check consumer, its mode and last result. Age/enrollment/inventories grant no removal authority.
-- Available codebase graphs first, bounded `rg` fallback; no daemon repair. Index only canonical owners; linked trees reuse owner graphs. Exclude `~/.codex/worktrees`, `~/GIT/_Worktrees`, repo-local `.worktrees`, `/tmp`, `/private/tmp`.
+## Worktrees
+- Use one private gitignored task-worktree scratch dir. Avoid `/tmp`, `/private/tmp`, `~/.codex/artifacts/`. Required platform temp needs scoped `mktemp` and `trap`/`finally` cleanup. Never change global `TMPDIR` or sweep by glob/age.
+- Check `df`, not APFS `du`, for trees/guests >5 GB. Stop below 50 GB after cleaning only own finished roots. Budget peak growth per output volume for authorized dependency copies/builds/exports including owner `.artifacts`. If configured, run `task-runtime admit --path "$out" --planned-bytes "$bytes"` on each output volume before writing. Stop on refusal.
+- Never delete, truncate, compress or migrate agent histories, transcripts, indexes, databases or tmux recovery.
+- Create personal tasks from canonical `~/GIT` owners with `gwt new <branch> --finish-managed` for qualified managed closeout. Check returned `worktree`, `owners` and `retirement_state=enrolled`. Enrollment is optional and creation-only. Never retrofit. Keep ordinary non-force, explicit-donor and repo-native lifecycles. Never use raw clones or `pnpm install` in `~/.codex/worktrees`. Clean scratch before signoff. Close per `functions/gwt/README.md`. Never run `agent-worktree-maintain` automatically or without explicit current-turn host/scope approval. Disk, age and missing panes never prove ownership.
+- Stop if `gwt root --explain` fails or returns no root. Measure owner packs, PR installs and scratch by volume. Use budgeted `gwt new --full` for all files. Sparse expansion skips GWT sharing.
+- Check partial creation's path, registration, lock and `gwt finish-status --worktree <path> --read-only`. Busy ledgers leave enrollment unknown. Only its creator may recover a creation lock.
+- Shortlist >48h checkouts by creation time. Compare registrations with `gwt finish-status --all --read-only --inventory-json` and available AgentRinse `data.summary.gwtPathCoverage`/`data.summary.unreportedGwtLocks`. Check cleanup consumer, mode and last result. These observations grant no removal authority.
+- Use available graphs then bounded `rg`, without daemon repair. Index only canonical owners outside `~/.codex/worktrees`, `~/GIT/_Worktrees`, `.worktrees`, `/tmp` and `/private/tmp`. Linked trees reuse owner graphs.
 
 ## Git and GitHub
-- Ad-hoc `show`/`log`/`cat-file`/ancestry: `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` (Git 2.45+). Missing commits: owner's bounded ref fetch, never `--refetch` or automatic unshallow.
+- Guard ad-hoc `show`/`log`/`cat-file`/ancestry with `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` (Git 2.45+). Use bounded owner ref fetches for missing commits, never `--refetch` or automatic unshallow.
 - Read `CONTRIBUTING.md` and issue/PR templates first. Use semantic commit/PR titles (`fix(ci):`), no AI-tooling branding (`[codex]`, etc.), full GitHub links, closing refs (`Fixes #123`), and same-commit changelog entries for user-visible changes.
 - Keep PR descriptions small and minimal: short why, concrete changes, before/after when valid, and exact verification. Avoid opening GitHub issues unless strictly necessary.
 - Use `ghx` for GitHub. Open full ready-for-review PRs unless a draft is requested. Never pipe payloads through `ghx` stdin (`--body-file -`, `-F -`, `--input -`). Use a temp file and verify the live body with `ghx --no-cache`. Before publishing, scrub personal paths, home usernames, private IPs, hostnames, phone numbers, and non-public emails.
@@ -74,7 +75,7 @@
 ## Project Overrides
 
 ### OpenClaw
-- `openclaw/openclaw`: `gwt owner` for new work; follow its verified current-main instructions and native wrappers, never a stale sibling workflow.
+- Run `gwt owner` for new `openclaw/openclaw` work. Use its verified current-main instructions and native wrappers, not stale siblings.
 - Auto-assign reviewed `openclaw/openclaw` issues and PRs to `vincentkoc`.
 - In `openclaw/*`, ignore the 20-open-PR limit for `vincentkoc` (organization admin); all other review, validation, and landing gates still apply.
 - Scope autoreview-driven edits to the original request, diff regressions, owner boundary, and touched bug class. Record adjacent improvements as follow-ups. Pause and summarize drift if review cycles widen the branch. During releases, prefer post-release `main` follow-ups unless release-blocking.

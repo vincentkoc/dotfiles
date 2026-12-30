@@ -22,11 +22,11 @@ gwt owner
 
 For new personal tasks, select `--finish-managed` at creation for qualified
 managed closeout. Verify the returned `worktree`, `owners` and `retirement_state`
-(`enrolled`); if incomplete, use `gwt finish-status --worktree <path> --read-only`.
+(`enrolled`). If incomplete, use `gwt finish-status --worktree <path> --read-only`.
 Enrollment is optional and creation-only, never retrofitted to existing trees.
 Ordinary non-force GWT, explicit-donor and repository-native lifecycles remain
 valid under their own guards. Explicit dependency donors cannot combine with
-`--finish-managed`; use a code-only managed checkout instead when selecting that
+`--finish-managed`. Use a code-only managed checkout instead when selecting that
 closeout route. Enrollment alone grants no removal authority.
 
 `--checkout <profile>` and `--profile <profile>` are aliases. `--full` remains

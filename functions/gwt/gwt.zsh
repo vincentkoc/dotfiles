@@ -1331,9 +1331,9 @@ Commands:
   gwt clone <repo> [dest] [--checkout <profile>|--full] [--history full|blobless]
   gwt new <branch> [start-point] [--finish-managed]  Create/add under the selected GWT root
   gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]
-                                    Personal tasks: select --finish-managed for qualified managed closeout.
+                                    Select --finish-managed for new personal tasks and qualified managed closeout.
                                     Verify returned worktree, owners and retirement_state=enrolled.
-                                    Enrollment is optional and creation-only; never retrofit existing trees.
+                                    Enrollment is optional and creation-only. Never retrofit existing trees.
                                     Use --full for tasks that need every tracked path.
                                     Later sparse expansion uses Git without GWT sharing.
   gwt new|add <branch> [start-point] --dependency-source <absolute-install-root>
