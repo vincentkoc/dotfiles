@@ -16,9 +16,18 @@ an explicit browsing or proof task, but cannot own new GWT worktrees.
 ```sh
 gwt clone https://github.com/example/project.git ~/GIT/_Perso/project --history full
 gwt clone https://github.com/example/archive.git ~/GIT/_Perso/archive --history blobless
-gwt new fix/example <verified-commit> --checkout full
+gwt new fix/example <verified-commit> --checkout full --finish-managed
 gwt owner
 ```
+
+For new personal tasks, select `--finish-managed` at creation for qualified
+managed closeout. Verify the returned `worktree`, `owners` and `retirement_state`
+(`enrolled`); if incomplete, use `gwt finish-status --worktree <path> --read-only`.
+Enrollment is optional and creation-only, never retrofitted to existing trees.
+Ordinary non-force GWT, explicit-donor and repository-native lifecycles remain
+valid under their own guards. Explicit dependency donors cannot combine with
+`--finish-managed`; use a code-only managed checkout instead when selecting that
+closeout route. Enrollment alone grants no removal authority.
 
 `--checkout <profile>` and `--profile <profile>` are aliases. `--full` remains
 the full-checkout alias. `--history full` disables the configured clone filter.

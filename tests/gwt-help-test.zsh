@@ -10,6 +10,7 @@ repo="$temporary/repo"
 fixture="$temporary/gwt-fixture"
 gwt_source="$fixture/functions/gwt/gwt.zsh"
 maintainer="$fixture/bin/agent-worktree-ops/agent-worktree-maintain"
+storage_guard="$fixture/bin/agent-worktree-ops/worktree-storage-guard"
 fake_bin="$temporary/bin"
 mkdir -p "$home" "$repo" "${gwt_source:h}" "${maintainer:h}" "$fake_bin"
 cp "$root/functions/gwt/gwt.zsh" "$gwt_source"
@@ -25,6 +26,7 @@ export TEST_REAL_GIT="$real_git"
 export TEST_GIT_PATH="$PATH"
 export TEST_GIT_LOG="$temporary/git.log"
 export TEST_MAINTAIN_LOG="$temporary/maintain.log"
+export TEST_STORAGE_LOG="$temporary/storage.log"
 export TEST_TT_LOG="$temporary/tt.log"
 cat >"$fake_bin/git" <<'EOF'
 #!/bin/sh
@@ -38,6 +40,11 @@ cat >"$fake_bin/tt" <<'EOF'
 printf '%s\n' "$*" >>"$TEST_TT_LOG"
 EOF
 chmod +x "$fake_bin/git" "$fake_bin/tt"
+cat >"$storage_guard" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$TEST_STORAGE_LOG"
+EOF
+chmod +x "$storage_guard"
 
 git init -b main "$repo" >/dev/null
 git -C "$repo" config user.name "GWT Help Test"
@@ -99,6 +106,8 @@ cases=(
   'clean|clean -h'
   'new|new help-branch --help'
   'add-alias|add help-branch -h'
+  'new-managed|new help-branch --finish-managed --help'
+  'add-managed|add help-branch --finish-managed -h'
   'new-selector|new help-branch --dependency-source /fixture/install --help'
   'add-selector|add help-branch --dependency-source /fixture/install -h'
   'missing-selector|new help-branch --dependency-source --help'
@@ -146,6 +155,11 @@ for test_case in "${cases[@]}"; do
 
   grep -Fq 'Usage: gwt <command> [args]' "$output"
   grep -Fq 'gwt root [--explain]' "$output"
+  grep -Fq 'gwt new <branch> [start-point] [--finish-managed]  Create/add' "$output"
+  grep -Fq 'gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]' "$output"
+  grep -Fq 'Personal tasks: select --finish-managed for qualified managed closeout.' "$output"
+  grep -Fq 'Verify returned worktree, owners and retirement_state=enrolled.' "$output"
+  grep -Fq 'Enrollment is optional and creation-only; never retrofit existing trees.' "$output"
   grep -Fq -- '--dependency-source <absolute-install-root>' "$output"
   grep -Fq 'gwt pack-audit [--pack <name>] [--json]' "$output"
   grep -Fq -- 'gwt prune --orphan-locks [--apply]' "$output"
@@ -161,6 +175,7 @@ for test_case in "${cases[@]}"; do
   [[ "$home_before" == "$(tree_snapshot "$home")" ]]
   [[ ! -e "$TEST_GIT_LOG" ]]
   [[ ! -e "$TEST_MAINTAIN_LOG" ]]
+  [[ ! -e "$TEST_STORAGE_LOG" ]]
   [[ ! -e "$TEST_TT_LOG" ]]
 done
 
@@ -188,5 +203,36 @@ grep -Fxq 'rev-parse --is-inside-work-tree' "$TEST_GIT_LOG"
 [[ "$home_before" == "$(tree_snapshot "$home")" ]]
 [[ ! -e "$TEST_MAINTAIN_LOG" ]]
 [[ ! -e "$TEST_TT_LOG" ]]
+
+typeset -a invalid_new_cases
+invalid_new_cases=(
+  'new-missing-branch|new'
+  'new-extra-positional|new help-branch main extra'
+  'add-managed-missing-branch|add --finish-managed'
+  'add-managed-extra-positional|add help-branch main extra --finish-managed'
+)
+for test_case in "${invalid_new_cases[@]}"; do
+  label="${test_case%%|*}"
+  invocation="${test_case#*|}"
+  output="$temporary/$label.out"
+  PATH="$fake_bin:$PATH" HOME="$home" TMUX=test \
+    zsh -f -c '
+      source "$1"
+      cd "$2"
+      before="$PWD"
+      gwt ${(z)3}
+      gwt_status=$?
+      [[ "$gwt_status" -eq 1 && "$PWD" == "$before" ]]
+    ' zsh "$gwt_source" "$repo" "$invocation" >"$output" 2>"$output.err"
+  [[ "$(cat "$output")" == 'Usage: gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]' ]]
+  [[ ! -s "$output.err" ]]
+  [[ "$repo_before" == "$(tree_snapshot "$repo")" ]]
+  [[ "$home_before" == "$(tree_snapshot "$home")" ]]
+  [[ ! -e "$TEST_MAINTAIN_LOG" ]]
+  [[ ! -e "$TEST_TT_LOG" ]]
+done
+[[ "$(wc -l <"$TEST_STORAGE_LOG")" -eq 4 ]]
+[[ "$(wc -l <"$TEST_GIT_LOG")" -eq 5 ]]
+[[ "$(grep -Fxc 'rev-parse --is-inside-work-tree' "$TEST_GIT_LOG")" -eq 5 ]]
 
 print 'gwt help tests passed'

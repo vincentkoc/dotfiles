@@ -1329,8 +1329,11 @@ Usage: gwt <command> [args]
 
 Commands:
   gwt clone <repo> [dest] [--checkout <profile>|--full] [--history full|blobless]
-  gwt new <branch> [start-point]   Create/add worktree under the selected GWT root
+  gwt new <branch> [start-point] [--finish-managed]  Create/add under the selected GWT root
   gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]
+                                    Personal tasks: select --finish-managed for qualified managed closeout.
+                                    Verify returned worktree, owners and retirement_state=enrolled.
+                                    Enrollment is optional and creation-only; never retrofit existing trees.
                                     Use --full for tasks that need every tracked path.
                                     Later sparse expansion uses Git without GWT sharing.
   gwt new|add <branch> [start-point] --dependency-source <absolute-install-root>
@@ -1761,7 +1764,7 @@ gwt() {
                         elif [[ -z "$start_point" ]]; then
                             start_point="$1"
                         else
-                            echo "Usage: gwt new <branch> [start-point] [--profile <name>|--full]"
+                            echo "Usage: gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]"
                             return 1
                         fi
                         shift
@@ -1770,7 +1773,7 @@ gwt() {
             done
 
             if [[ -z "$branch" ]]; then
-                echo "Usage: gwt new <branch> [start-point] [--profile <name>|--full]"
+                echo "Usage: gwt new <branch> [start-point] [--profile <name>|--full] [--finish-managed]"
                 return 1
             fi
 

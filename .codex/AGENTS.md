@@ -47,17 +47,16 @@
 - If a request produces `This content can't be shown` or a cybersecurity safety notice, stop and report the affected request. Continue independent requests and runs that do not rely on it. Do not retry, paraphrase, or switch models to bypass the notice.
 
 ## Files, Artifacts & Worktrees
-- Silently use one private gitignored scratch dir in the task worktree. Avoid `/tmp`, `/private/tmp` and `~/.codex/artifacts/`. If platform temp is required, use scoped `mktemp` with `trap`/`finally` cleanup. Never redirect global `TMPDIR` or sweep by glob/age.
-- For trees/guests >5 GB check `df` first (avoid `du` on APFS). Stop below 50 GB after cleaning your own finished roots. Before authorized local dependency copies, large builds or exports, budget peak growth per output volume including owner `.artifacts`. If configured, run `task-runtime admit --path "$out" --planned-bytes "$bytes"` per volume. Stop on refusal. Retain all agent session history, transcripts, indexes, databases and tmux recovery history. Never delete, truncate, compress or migrate them.
-- Run `gwt new <branch>` from a canonical `~/GIT` owner. No raw clones or `pnpm install` in `~/.codex/worktrees`. Clean your scratch before signoff. Finalize via `gwt finish` / `gwt rm` per `functions/gwt/README.md`. Never run `agent-worktree-maintain` automatically. Require explicit current-turn host/scope approval. Low disk, age and missing panes never prove ownership.
-- Check `gwt root --explain` and stop on a failed or empty root. Measure owner packs, PR installs and scratch separately per volume.
-- If you need every file, budget for and use `gwt new --full`. Sparse expansion skips GWT sharing.
-- After partial creation, check the path, registration, lock and `gwt finish-status --worktree <path> --read-only`. A busy ledger leaves enrollment unknown. Only the creator may recover a creation lock.
-- For checkouts older than 48 hours, use checkout creation time for the shortlist. Compare Git registrations with `gwt finish-status --all --read-only --inventory-json` and AgentRinse's `data.summary.gwtPathCoverage` and `data.summary.unreportedGwtLocks` when available. Verify the cleanup consumer, its mode and last result. Age, enrollment and inventories grant no removal authority.
-- Use available codebase graph queries first, with bounded `rg` fallback. Never require daemon repair. Index only canonical owning checkouts (linked branch worktrees reuse the owner graph; never index `~/.codex/worktrees`, `~/GIT/_Worktrees`, repo-local `.worktrees`, `/tmp`, or `/private/tmp`).
+- One private gitignored scratch dir in the task worktree; avoid `/tmp`, `/private/tmp`, `~/.codex/artifacts/`. Platform temp: scoped `mktemp` + `trap`/`finally` cleanup. No global `TMPDIR` changes or glob/age sweeps.
+- Trees/guests >5 GB: `df` first, no APFS `du`; below 50 GB stop after cleaning only own finished roots. Budget authorized local dependency copies/builds/exports: peak growth per output volume incl. owner `.artifacts`; if configured, use `task-runtime admit`. Stop on refusal. Retain all agent session history/transcripts/indexes/databases/tmux recovery; never delete/truncate/compress/migrate them.
+- New personal tasks: `gwt new <branch> --finish-managed` from canonical `~/GIT` owners for qualified managed closeout. Verify returned `worktree`, `owners`, `retirement_state=enrolled`. Optional creation-only enrollment; never retrofit. Keep ordinary non-force, explicit-donor and repo-native lifecycles. No raw clones or `pnpm install` in `~/.codex/worktrees`. Clean scratch before signoff; native closeout: `functions/gwt/README.md`. Never run `agent-worktree-maintain` automatically; require explicit current-turn host/scope approval. Disk, age or missing panes never prove ownership.
+- `gwt root --explain`: stop on a failed or empty root. Measure owner packs/PR installs/scratch per volume. All files: budget `gwt new --full`; sparse expansion skips GWT sharing.
+- Partial creation: check path, registration, lock and `gwt finish-status --worktree <path> --read-only`. Busy ledger: enrollment unknown. Only the creator may recover a creation lock.
+- Shortlist checkouts older than 48 hours by creation time. Match registrations to `gwt finish-status --all --read-only --inventory-json` + available AgentRinse `data.summary.gwtPathCoverage` / `data.summary.unreportedGwtLocks`. Check consumer, its mode and last result. Age/enrollment/inventories grant no removal authority.
+- Available codebase graphs first, bounded `rg` fallback; no daemon repair. Index only canonical owners; linked trees reuse owner graphs. Exclude `~/.codex/worktrees`, `~/GIT/_Worktrees`, repo-local `.worktrees`, `/tmp`, `/private/tmp`.
 
 ## Git and GitHub
-- Use `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` (Git 2.45+) for ad-hoc `show`/`log`/`cat-file`/ancestry checks; acquire needed commits through the owner's bounded ref fetch rather than `--refetch` or automatic unshallow.
+- Ad-hoc `show`/`log`/`cat-file`/ancestry: `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` (Git 2.45+). Missing commits: owner's bounded ref fetch, never `--refetch` or automatic unshallow.
 - Read `CONTRIBUTING.md` and issue/PR templates first. Use semantic commit/PR titles (`fix(ci):`), no AI-tooling branding (`[codex]`, etc.), full GitHub links, closing refs (`Fixes #123`), and same-commit changelog entries for user-visible changes.
 - Keep PR descriptions small and minimal: short why, concrete changes, before/after when valid, and exact verification. Avoid opening GitHub issues unless strictly necessary.
 - Use `ghx` for GitHub. Open full ready-for-review PRs unless a draft is requested. Never pipe payloads through `ghx` stdin (`--body-file -`, `-F -`, `--input -`). Use a temp file and verify the live body with `ghx --no-cache`. Before publishing, scrub personal paths, home usernames, private IPs, hostnames, phone numbers, and non-public emails.
@@ -75,7 +74,7 @@
 ## Project Overrides
 
 ### OpenClaw
-- In `openclaw/openclaw`, resolve the configured owner with `gwt owner` for new work and freeze that revision for the task; use its verified current-main maintainer instructions and native wrappers, not an old sibling checkout.
+- `openclaw/openclaw`: `gwt owner` for new work; follow its verified current-main instructions and native wrappers, never a stale sibling workflow.
 - Auto-assign reviewed `openclaw/openclaw` issues and PRs to `vincentkoc`.
 - In `openclaw/*`, ignore the 20-open-PR limit for `vincentkoc` (organization admin); all other review, validation, and landing gates still apply.
 - Scope autoreview-driven edits to the original request, diff regressions, owner boundary, and touched bug class. Record adjacent improvements as follow-ups. Pause and summarize drift if review cycles widen the branch. During releases, prefer post-release `main` follow-ups unless release-blocking.

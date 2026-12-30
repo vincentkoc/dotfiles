@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = ROOT / ".codex" / "AGENTS.md"
 OVERLAYS = ROOT / ".codex" / "overlays"
+GWT_README = ROOT / "functions" / "gwt" / "README.md"
 
 
 policy = AGENTS.read_text(encoding="utf-8")
@@ -58,14 +59,19 @@ for required in (
     "owner `.artifacts`",
     "stop on refusal",
     "retain all agent session history",
+    "new personal tasks: `gwt new <branch> --finish-managed`",
+    "qualified managed closeout",
+    "verify returned `worktree`, `owners`, `retirement_state=enrolled`",
+    "optional creation-only enrollment; never retrofit",
+    "ordinary non-force, explicit-donor and repo-native lifecycles",
     "never run `agent-worktree-maintain` automatically",
     "gwt root --explain",
     "stop on a failed or empty root",
     "gwt finish-status --worktree <path> --read-only",
-    "a busy ledger leaves enrollment unknown",
+    "busy ledger: enrollment unknown",
     "only the creator may recover a creation lock",
     "older than 48 hours",
-    "use checkout creation time for the shortlist",
+    "shortlist checkouts older than 48 hours by creation time",
     "gwt finish-status --all --read-only --inventory-json",
     "consumer, its mode and last result",
     "grant no removal authority",
@@ -80,6 +86,24 @@ for required in (
 for field in ("data.summary.gwtPathCoverage", "data.summary.unreportedGwtLocks"):
     if f"`{field}`" not in policy:
         raise SystemExit(f"missing AgentRinse field: {field}")
+
+readme = GWT_README.read_text(encoding="utf-8")
+primary_example = readme.split("```sh\n", 1)[1].split("```", 1)[0]
+if "gwt new fix/example <verified-commit> --checkout full --finish-managed" not in primary_example:
+    raise SystemExit("primary personal GWT example must select managed finish")
+
+for required in (
+    "For new personal tasks, select `--finish-managed` at creation",
+    "Verify the returned `worktree`, `owners` and `retirement_state`",
+    "(`enrolled`)",
+    "gwt finish-status --worktree <path> --read-only",
+    "Enrollment is optional and creation-only, never retrofitted to existing trees",
+    "Ordinary non-force GWT, explicit-donor and repository-native lifecycles",
+    "Explicit dependency donors cannot combine with `--finish-managed`",
+    "Enrollment alone grants no removal authority",
+):
+    if required not in " ".join(readme.split()):
+        raise SystemExit(f"missing GWT creation guidance: {required}")
 
 for overlay in ("gpt-6.x.md", "claude.md"):
     path = OVERLAYS / overlay
