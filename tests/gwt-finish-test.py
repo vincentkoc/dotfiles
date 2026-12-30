@@ -2500,6 +2500,94 @@ class ForegroundCompletionTests(unittest.TestCase):
         self.assertEqual((donor / "keep").read_text(), "shared dependency\n")
 
 
+class InitialSignoffContentionTests(unittest.TestCase):
+    def setUp(self):
+        ForegroundCompletionTests.setUp(self)
+        self.proofs[self.url].update(merged=False, state="open")
+
+    tearDown = ForegroundCompletionTests.tearDown
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+    finish = LifecycleTests.finish
+
+    def cli(self, command, *options):
+        output, errors = io.StringIO(), io.StringIO()
+        args = [command, "--worktree", str(self.wt), "--state-dir", str(self.state),
+                "--managed-root", str(self.root), *options]
+        if command == "finish":
+            args += ["--pr", self.url]
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = FINISH.cli(args)
+        return code, output.getvalue(), errors.getvalue()
+
+    def state_bytes(self):
+        return {p.name: (p.stat().st_ino, p.stat().st_mode, p.stat().st_mtime_ns,
+                         p.stat().st_ctime_ns, p.read_bytes()) for p in self.state.iterdir()}
+
+    def test_real_initial_contention_records_nothing_then_normal_signoff_succeeds(self):
+        for command in ("finish", "release"):
+            before = self.state_bytes()
+            with self.subTest(command=command), (self.state / "lifecycle.lock").open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with mock.patch.object(FINISH.sqlite3, "connect") as connect, \
+                        mock.patch.object(FINISH, "get_row") as get_row, \
+                        mock.patch.object(FINISH, "process_one") as process, \
+                        mock.patch.object(FINISH, "git") as native, \
+                        mock.patch.object(FINISH.time, "sleep") as sleep, \
+                        mock.patch.object(FINISH.fcntl, "flock", wraps=fcntl.flock) as acquire:
+                    code, output, errors = self.cli(command)
+                self.assertEqual((code, output), (1, ""))
+                self.assertTrue(errors.startswith(f"gwt {command} stopped before entering the lifecycle ledger"))
+                self.assertIn("(lifecycle-busy)", errors)
+                self.assertIn("This attempt recorded no completion or release and started no removal.", errors)
+                self.assertIn("Let the current holder finish.", errors)
+                self.assertIn("Inspect fresh read-only status and revalidate ownership and intent", errors)
+                self.assertNotIn("retry", errors.lower())
+                self.assertNotIn(str(self.base), errors)
+                for unused in (connect, get_row, process, native, sleep):
+                    unused.assert_not_called()
+                acquire.assert_called_once()
+                self.assertEqual(acquire.call_args.args[1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(self.state_bytes(), before)
+            code, output, _ = self.cli(command)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output)[0]["owners"], [{"owner": "owner-1", "completed": 1}])
+            self.assertEqual(json.loads(output)[0]["released_owners"], ["owner-1"])
+
+    def test_other_commands_and_policy_keep_the_original_busy_diagnostic(self):
+        cases = [("status", ()), ("status", ("--read-only",)), ("resume", ()),
+                 ("guard", ()), ("cancel", ("--reason", "fixture")),
+                 ("finish", ("--policy", str(self.base / "policy.json"))),
+                 ("release", ("--policy", str(self.base / "policy.json")))]
+        with (self.state / "lifecycle.lock").open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = self.state_bytes()
+            for command, options in cases:
+                with self.subTest(command=command, options=options):
+                    self.assertEqual(self.cli(command, *options),
+                                     (1, "", "gwt finish: stopped; inspect finish-status for checkout outcome (lifecycle-busy)\n"))
+            self.assertEqual(self.state_bytes(), before)
+
+    def test_post_entry_busy_is_not_initial_signoff_contention(self):
+        for command in ("finish", "release"):
+            with self.subTest(command=command), \
+                    mock.patch.object(FINISH.sqlite3, "connect", wraps=sqlite3.connect) as connect, \
+                    mock.patch.object(FINISH, "process_one", side_effect=FINISH.Retain("lifecycle-busy")):
+                self.assertEqual(self.cli(command),
+                                 (1, "", "gwt finish: stopped; inspect finish-status for checkout outcome (lifecycle-busy)\n"))
+            connect.assert_called_once()
+
+    def test_noncontention_lock_error_keeps_generic_failure(self):
+        with mock.patch.object(FINISH.fcntl, "flock", side_effect=OSError(errno.EIO, "private fixture")), \
+                mock.patch.object(FINISH.sqlite3, "connect") as connect:
+            code, output, errors = self.cli("finish")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("state-or-proof-unavailable", errors)
+        self.assertNotIn("recorded no completion", errors)
+        self.assertNotIn("private fixture", errors)
+        connect.assert_not_called()
+
+
 class MissingRecoveryTests(unittest.TestCase):
     proof = LifecycleTests.proof
     call = LifecycleTests.call

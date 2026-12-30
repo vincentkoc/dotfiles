@@ -1388,6 +1388,15 @@ status. Exit zero alone does not prove signoff, release or removal. A retained
 checkout still needs owner follow-up and confirmation after merge. For unresolved
 outcomes, inspect `gwt finish-status --worktree <path> --read-only --removal-receipt`
 before further action. Do not retry an uncertain removal.
+
+If the initial exclusive lifecycle lock is busy, foreground `finish` and
+`release` stop before entering SQLite. Their diagnostic confirms only that this
+attempt recorded no completion or release and started no removal. Let the current
+holder finish, inspect fresh `gwt finish-status --worktree <path> --read-only`
+output and revalidate ownership and intent before a new native command. It does
+not describe another attempt or the checkout's current state. Later failures keep
+their existing outcome diagnostics.
+
 Use a recovery pin while the checkout is still needed. Generic Codex Stop is
 turn-scoped attention state and never creates completion or release.
 

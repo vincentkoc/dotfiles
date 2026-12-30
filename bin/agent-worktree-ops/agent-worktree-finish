@@ -40,6 +40,12 @@ class Retain(RuntimeError):
     pass
 
 
+class InitialSignoffBusy(Retain):
+    def __init__(self, command):
+        super().__init__("lifecycle-busy")
+        self.command = command
+
+
 class PublishedStackProofRefused(Retain):
     pass
 
@@ -492,7 +498,7 @@ def policy_allows(row, allowed):
 
 
 @contextlib.contextmanager
-def ledger(state_dir, *, create=False, wait_seconds=0, operation_deadline=None):
+def ledger(state_dir, *, create=False, wait_seconds=0, operation_deadline=None, signoff_command=None):
     root = Path(state_dir).expanduser()
     if not os.path.lexists(root):
         if not create:
@@ -527,6 +533,9 @@ def ledger(state_dir, *, create=False, wait_seconds=0, operation_deadline=None):
             except BlockingIOError as error:
                 remaining = deadline - time.monotonic() if wait_seconds and deadline is not None else 0
                 if remaining <= 0:
+                    # Only this initial acquisition can prove signoff never entered SQLite.
+                    if signoff_command is not None:
+                        raise InitialSignoffBusy(signoff_command) from error
                     raise Retain("lifecycle-busy") from error
                 time.sleep(min(0.1, remaining))
         if deadline is not None and time.monotonic() >= deadline:
@@ -6015,7 +6024,8 @@ def main(argv=None):
         # original operation budget. Its row and admission are read afterwards.
         wait_options = {"wait_seconds": 30, "operation_deadline": safety().DEADLINE}
     with diagnostic_phase("state-session"), ledger(
-        args.state_dir, create=args.command == "enroll", **wait_options
+        args.state_dir, create=args.command == "enroll", **wait_options,
+        signoff_command=args.command if args.command in ("finish", "release") and args.policy is None else None
     ) as db:
         if args.command == "enroll":
             storage_guard()
@@ -6086,6 +6096,12 @@ def cli(argv=None):
     try:
         return main(argv)
     except (Retain, OSError, sqlite3.Error, ValueError) as error:
+        if isinstance(error, InitialSignoffBusy):
+            print(f"gwt {error.command} stopped before entering the lifecycle ledger (lifecycle-busy). "
+                  "This attempt recorded no completion or release and started no removal. "
+                  "Let the current holder finish. Inspect fresh read-only status and revalidate "
+                  "ownership and intent before a new native command.", file=sys.stderr)
+            return 1
         reason = str(error) if isinstance(error, Retain) else "state-or-proof-unavailable"
         if reason == "admission-deadline" and getattr(error, "_gwt_pre_intent_pass", None) in ("initial", "recheck"):
             print(f"gwt finish: stopped; this attempt recorded no removal intent ({reason}) {failure_diagnostic(error)}",
