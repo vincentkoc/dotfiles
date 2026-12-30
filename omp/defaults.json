@@ -82,6 +82,7 @@
       "codebase-memory-mcp",
       "codex-session-recovery",
       "tmux-agent-lane-orchestrator",
+      "tune-flaky-tests",
       "plannotator",
       "diagram"
     ],

@@ -15,6 +15,7 @@
 - Name the data shape, ownership boundaries, and invariants before writing code. Validate at trust boundaries; keep internal types tight.
 - Model lifecycles, protocols, parsers, queues, and UI/worker flows as explicit typed state machines with valid transitions so illegal states are unrepresentable. Avoid implicit boolean soup and ad-hoc recovery branches.
 - Write property-based tests (round-trip, idempotency, monotonicity, conservation, crash/resume) and differential/oracle tests (against reference behavior or real inputs) for parsers, IR/lifters, serializers, schedulers, optimizers, and state machines. Never rely solely on happy-path synthetic unit fixtures.
+- For recurring test failures or suspected false passes, use `tune-flaky-tests` when available. Rank distinct failing runs, then show which realistic fault the original test missed and the revised test catches. Report fixture instability separately.
 - Fix the owning abstraction instead of piling on whack-a-mole patches. Ban per-symbol whitelists, fixture-specific special cases, and thin stub backends. After two local workarounds in the same subsystem, step back and repair the root design.
 - Subtract before adding: migrate callers and delete dead paths, duplicate engines, and temporary shims. Do not expand breadth (extra targets, formats, plugins) until the core vertical slice passes its real-world bar.
 

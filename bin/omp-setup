@@ -25,7 +25,7 @@ AGENT = HOME / ".omp/agent"
 BRIDGE = LIB / "tt-omp-session"
 SHARED = HOME / "bin/tt-omp-session"
 EXTRA_SKILLS = ("operations-worktree", "codebase-memory-mcp", "codex-session-recovery",
-                "tmux-agent-lane-orchestrator")
+                "tmux-agent-lane-orchestrator", "tune-flaky-tests")
 VERSION = "19.8.14"
 APPROVAL_MODES = ("always-ask-cached", "yolo")
 BINARIES = {
@@ -209,7 +209,7 @@ def mapping(data):
         raise Refuse("unreadable or ambiguous YAML, requires Ruby with Psych") from None
 
 
-def merge(data, defaults, *, change_approval=False):
+def merge(data, defaults, *, change_approval=False, previous_skills=None):
     # Preserve comments, ordering, unknown keys and explicit appearance choices.
     text = data.decode()
     expected = mapping(data)
@@ -238,6 +238,13 @@ def merge(data, defaults, *, change_approval=False):
                 text, count = re.subn(pattern, lambda m: m[1] + want, text)
                 if count != 1:
                     raise Refuse("ambiguous tools.approvalMode")
+                old[subkey] = want
+            elif ((key, subkey) == ("skills", "includeSkills") and old[subkey] != want
+                  and old == previous_skills and isinstance(old[subkey], list)):
+                prior_list = json.dumps(old[subkey], ensure_ascii=False)
+                if text.count(prior_list) != 1:
+                    raise Refuse("review the existing skills.includeSkills list")
+                text = text.replace(prior_list, json.dumps(want, ensure_ascii=False), 1)
                 old[subkey] = want
             elif key in ("tools", "mcp", "retry", "gc", "skills") and old[subkey] != want:
                 raise Refuse(f"conflicting policy for {key}.{subkey}")
@@ -278,6 +285,7 @@ def plan(overlay=None, extra_files=None, *, approval_mode=None):
             managed[label(path)] = digest(data)
         if before != (data, mode):
             changes[path] = (before, (data, mode))
+        return before
 
     shared = (ROOT / ".codex/AGENTS.md").read_bytes().rstrip()
     instructions = shared + b"\n\n" + (BASE / "instructions.md").read_bytes()
@@ -309,7 +317,8 @@ def plan(overlay=None, extra_files=None, *, approval_mode=None):
         raise Refuse("unsupported tools.approvalMode")
     settings["tools"]["approvalMode"] = selected
     policy = {key: settings[key] for key in ("tools", "retry", "mcp", "skills", "gc")}
-    add(LIB / "policy.yml", json.dumps(policy, indent=2).encode() + b"\n")
+    previous = add(LIB / "policy.yml", json.dumps(policy, indent=2).encode() + b"\n")
+    previous_skills = json.loads(previous[0]).get("skills") if previous else None
     completion = native(["completions", "zsh"])
     if not completion.startswith(b"#compdef omp\n"):
         raise Refuse("unexpected native completion output")
@@ -343,7 +352,8 @@ def plan(overlay=None, extra_files=None, *, approval_mode=None):
             raise Refuse("resolve competing configuration " + label(agent / conflict))
     config = agent / "config.yml"
     data = (current(config) or (b"",))[0]
-    add(config, merge(data, settings, change_approval=approval_mode is not None), merged=True)
+    add(config, merge(data, settings, change_approval=approval_mode is not None,
+                      previous_skills=previous_skills), merged=True)
     add(agent / "AGENTS.md", instructions)
     add(agent / "extensions/tt.ts", (BASE / "tt.ts").read_bytes())
 
@@ -372,6 +382,26 @@ def apply(changes):
         for path, before, after in reversed(done):
             put(path, after, before)
         raise
+
+
+def skill_status(settings, name):
+    if not isinstance(settings, dict):
+        return "unverified"
+    if settings.get("enabled", True) is not True or settings.get("enableSkillCommands", True) is not True:
+        return "disabled"
+    included = settings.get("includeSkills", [])
+    custom = settings.get("customDirectories", [])
+    if not isinstance(included, list) or not isinstance(custom, list) or settings.get("ignoredSkills"):
+        return "unverified"
+    if not included or not all(isinstance(item, str) and re.fullmatch(r"[\w-]+", item) for item in included):
+        return "unverified"
+    if name not in included:
+        return "excluded"
+    if settings.get("enableAgentsUser") is True and (HOME / ".agents/skills" / name / "SKILL.md").is_file():
+        return "ready"
+    if str(SKILLS) in custom and (SKILLS / name / "SKILL.md").is_file():
+        return "ready"
+    return "missing"
 
 
 def audit():
@@ -431,10 +461,7 @@ def audit():
     for name in ("AGENTS.md", "extensions/tt.ts"):
         status(prefix + name, managed(agent / name, 0o600))
     for name in EXTRA_SKILLS:
-        present = (HOME / ".agents/skills" / name / "SKILL.md").is_file() or any(
-            Path(p) == SKILLS and (SKILLS / name / "SKILL.md").is_file()
-            for p in conf.get("skills", {}).get("customDirectories", []))
-        status(prefix + "skill." + name, "ready" if present else "missing", False)
+        status(prefix + "skill." + name, skill_status(conf.get("skills", {}), name), False)
     locked = (conf.get("mcp", {}).get("allowedServers") == ["omp-disabled"]
               and conf.get("mcp", {}).get("enableProjectConfig") is False)
     status(prefix + "mcp", "disabled" if locked else "unverified", False)
