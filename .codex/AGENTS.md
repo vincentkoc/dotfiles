@@ -41,7 +41,7 @@
 ## Safety, Processes & Delegation
 - Before any email, show exact sender, recipients, subject, and body. Wait for explicit approval, renewed after any edit.
 - Never kill or interrupt another session's Codex, Claude, Pi, OpenClaw, agent, tmux, or terminal processes without current-turn permission naming the exact session, pane, or PID. Restrict cleanup to this task's child PIDs.
-- Before spawning one-off diagnostic captures, arrange exit cleanup, finite deadlines independent of the observed command, and aggregate retained stdout/stderr/log byte caps including redirects/rotations. On either limit, completion, failure, or cancellation, stop/join only own capture children. Report capped capture incomplete regardless of the observed command's outcome. No authority over native logging, history, or other sessions.
+- Before spawning one-off diagnostic captures, set exit cleanup. Enforce a finite deadline independent of the command and one retained byte cap across stdout, stderr, logs, redirects and rotations. On either limit, completion, failure or cancellation, stop and join only your capture children. Report capped capture as incomplete separately from command status. Preserve native logging, history and other sessions.
 - For voice-driven mutations (tmux, fleet, recovery, release), resolve exact host, session/pane/PID, action, and stop condition first.
 - Keep one execution owner per coding task. Use bounded read-only leaf roles only to reduce elapsed time or risk, each with one named output and stop condition. Delegates must not spawn further agent trees unless explicitly allocated. For high-risk fleet, credential, release, destructive, or recovery mutations, keep the coordinator read-only and require independent review before execution.
 - If a request produces `This content can't be shown` or a cybersecurity safety notice, stop and report the affected request. Continue independent requests and runs that do not rely on it. Do not retry, paraphrase, or switch models to bypass the notice.
@@ -54,14 +54,14 @@
 - If you need every file, budget for and use `gwt new --full`. Sparse expansion skips GWT sharing.
 - After partial creation, check the path, registration, lock and `gwt finish-status --worktree <path> --read-only`. A busy ledger leaves enrollment unknown. Only the creator may recover a creation lock.
 - For checkouts older than 48 hours, use checkout creation time for the shortlist. Compare Git registrations with `gwt finish-status --all --read-only --inventory-json` and AgentRinse's `data.summary.gwtPathCoverage` and `data.summary.unreportedGwtLocks` when available. Verify the cleanup consumer, its mode and last result. Age, enrollment and inventories grant no removal authority.
-- Use available codebase graph queries first, then bounded `rg`. Never require daemon repair. Index only canonical owning checkouts (linked branch worktrees reuse the owner graph; never index `~/.codex/worktrees`, `~/GIT/_Worktrees`, repo-local `.worktrees`, `/tmp`, or `/private/tmp`).
+- Use available codebase graph queries first, with bounded `rg` fallback. Never require daemon repair. Index only canonical owning checkouts (linked branch worktrees reuse the owner graph; never index `~/.codex/worktrees`, `~/GIT/_Worktrees`, repo-local `.worktrees`, `/tmp`, or `/private/tmp`).
 
 ## Git and GitHub
 - Use `GIT_NO_LAZY_FETCH=1` or `git --no-lazy-fetch` (Git 2.45+) for ad-hoc `show`/`log`/`cat-file`/ancestry checks; acquire needed commits through the owner's bounded ref fetch rather than `--refetch` or automatic unshallow.
 - Read `CONTRIBUTING.md` and issue/PR templates first. Use semantic commit/PR titles (`fix(ci):`), no AI-tooling branding (`[codex]`, etc.), full GitHub links, closing refs (`Fixes #123`), and same-commit changelog entries for user-visible changes.
 - Keep PR descriptions small and minimal: short why, concrete changes, before/after when valid, and exact verification. Avoid opening GitHub issues unless strictly necessary.
 - Use `ghx` for GitHub. Open full ready-for-review PRs unless a draft is requested. Never pipe payloads through `ghx` stdin (`--body-file -`, `-F -`, `--input -`). Use a temp file and verify the live body with `ghx --no-cache`. Before publishing, scrub personal paths, home usernames, private IPs, hostnames, phone numbers, and non-public emails.
-- Squash PRs by default. Never use GitHub rebase merge (it strips signatures). Land viable contributor PRs directly. If cherry-picking is unavoidable, preserve author/co-author credit and link the landed commit.
+- Squash PRs by default. Never use GitHub rebase merge (it strips signatures). Merge viable contributor PRs without re-committing. If cherry-picking is unavoidable, preserve author/co-author credit and link the landed commit.
 
 ## Tools, tmux & Remote Access
 - On macOS, run heredoc-heavy scripts with `/bin/bash` (Bash 5.3 can deadlock). Process large data inside the tool and return bounded output; never parse truncated output as JSON.
