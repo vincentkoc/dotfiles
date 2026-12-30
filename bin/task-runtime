@@ -52,10 +52,24 @@ def emit(payload: dict[str, object]) -> None:
 
 def available_bytes(path: pathlib.Path) -> int:
     probe = path
-    while not probe.exists():
-        if probe == probe.parent:
-            raise FileNotFoundError(path)
-        probe = probe.parent
+    while True:
+        try:
+            metadata = probe.stat()
+            if probe != path and not stat.S_ISDIR(metadata.st_mode):
+                raise NotADirectoryError(
+                    f"output path ancestor is not a directory: {probe}"
+                )
+            break
+        except FileNotFoundError:
+            try:
+                # A dangling link is not a missing directory on its parent's volume.
+                probe.lstat()
+            except FileNotFoundError:
+                if probe.name == ".." or probe == probe.parent:
+                    raise
+                probe = probe.parent
+                continue
+            raise
     filesystem = os.statvfs(probe)
     return filesystem.f_bavail * filesystem.f_frsize
 
