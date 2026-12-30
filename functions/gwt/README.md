@@ -1596,6 +1596,13 @@ current retirement generation. Cancellations use the native proof-invalidated
 owner records and their agreed HEAD. Owner identifiers, pin reasons and
 retirement payloads stay private.
 
+Each row also includes `automatic_removal_supported`, matching ordinary status.
+It reports whether enrollment recorded the current bounded holder contract.
+Missing or unrecognized enrollment evidence yields `false`. It does not establish
+fresh admission, live holder absence or scheduling. An older producer that
+omits the field leaves it unknown. Authorized manual foreground routes remain
+separate and retain their own checks.
+
 The projection describes recorded state. Inventory consumers must match the
 current Git registration, physical directory identities, lock and HEAD before
 classifying a checkout for native closeout review. Missing identity evidence
