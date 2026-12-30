@@ -9,6 +9,9 @@ OVERLAYS = ROOT / ".codex" / "overlays"
 
 policy = AGENTS.read_text(encoding="utf-8")
 
+if "codex-daybreak" in policy.lower():
+    raise SystemExit("obsolete automatic Daybreak hook remains in active policy")
+
 for obsolete in (
     "If disk is low, worktree count is high, or local state looks stale, run "
     "`agent-worktree-maintain --force` before continuing.",
@@ -37,7 +40,18 @@ for required in (
     "a plateau is not a stop",
     "keep unattended runs moving",
     "codex, claude, pi, openclaw",
-    "codex-daybreak",
+    "this content can't be shown",
+    "cybersecurity safety notice",
+    "stop and report the affected request",
+    "continue independent requests and runs that do not rely on it",
+    "do not retry, paraphrase, or switch models to bypass the notice",
+    "before spawning one-off diagnostic captures, arrange exit cleanup",
+    "finite deadlines independent of the observed command",
+    "aggregate retained stdout/stderr/log byte caps including redirects/rotations",
+    "on either limit, completion, failure, or cancellation",
+    "stop/join only own capture children",
+    "report capped capture incomplete regardless of the observed command's outcome",
+    "no authority over native logging, history, or other sessions",
     "task-runtime admit",
     "dependency copies",
     "peak growth per output volume",
