@@ -32,6 +32,20 @@ does not promise preservation of all ignored files.
 
 ## OpenClaw Repositories
 
+For focused `scripts/pr` or `scripts/pr-lib` work, opt in to `maintainer-tools`.
+From the verified owner, set `base_commit` to the reviewed local commit first:
+
+```sh
+gwt new fix/pr-tooling "$base_commit" --profile maintainer-tools --finish-managed
+```
+
+This profile keeps scripts, script tests, agent guides and the
+`contributing/reference/scripts/` contracts required by `CONTRIBUTING.md` and
+`scripts/AGENTS.md` at OpenClaw `76f84a004b05f9a8adb544a59c31135139b19ae8`.
+It uses non-cone mode without a sparse index. `core` remains the default and
+existing checkouts stay unchanged. Source selection does not qualify builds or
+shared dependencies.
+
 The September 8, 2026 source audit pinned these contracts:
 
 - `openclaw/openclaw` at `d38aa7968c7c8a6b28374ad1f3985e7de0c4af33`:

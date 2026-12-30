@@ -228,6 +228,41 @@ os.execv(os.environ["GWT_TEST_REAL_GIT"], [os.environ["GWT_TEST_REAL_GIT"], *arg
         self.assertEqual([op for op in self.operations() if op[0] == "sparse-checkout"],
                          [["sparse-checkout", "set", "--no-cone", "--no-sparse-index", "--stdin"]])
 
+    def test_maintainer_tools_keeps_script_guides_and_focused_inputs(self):
+        references = tuple(f"contributing/reference/scripts/{name}.md" for name in (
+            "github-transport", "merge-admission", "merge-recovery", "pr-orphan-refs",
+            "pr-preparation", "pr-tooling", "prior-ci", "remote-gates",
+        ))
+        inputs = (
+            "CONTRIBUTING.md", "scripts/AGENTS.md", "scripts/pr",
+            "scripts/pr-lib/materialize-dependencies.mjs",
+            "scripts/pr-lib/dependency-inputs.json", "test/AGENTS.md",
+            "test/scripts/pr-dependency-key.node.mjs", *references,
+        )
+        siblings = ("contributing/reference/unrelated.md", "contributing/other.md")
+        for name in (*inputs, *siblings):
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{name}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "maintainer fixture")
+
+        self.sparse("set", "maintainer-tools")
+        for name in (*inputs, "AGENTS.md", "package.json",
+                     ".agents/skills/review/SKILL.md", ".github/workflows/test.yml"):
+            self.assertTrue((self.repo / name).is_file(), name)
+            self.assertEqual((self.repo / name).read_text(), f"{name}\n")
+        for name in (*siblings, "docs/zh-CN/guide.md", "test/index.test.ts",
+                     "apps/ios/Sources/Other.swift", "src/index.ts"):
+            self.assertFalse((self.repo / name).exists(), name)
+        self.assertEqual(self.config("core.sparseCheckoutCone"), "false")
+        self.assertEqual(self.config("index.sparse"), "false")
+        self.assertEqual(self.config("dotfiles.sparseProfile"), "maintainer-tools")
+        self.assertEqual(self.config("dotfiles.sparseProfileFile"),
+                         str(self.profiles / "maintainer-tools.patterns"))
+        self.assertEqual([op for op in self.operations() if op[0] == "sparse-checkout"],
+                         [["sparse-checkout", "set", "--no-cone", "--no-sparse-index", "--stdin"]])
+
     def test_clawhub_profile_keeps_agent_guides_excludes_archive(self):
         self.git("remote", "set-url", "origin", "https://github.com/openclaw/clawhub.git")
         self.sparse("set", "core")
