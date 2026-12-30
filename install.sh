@@ -100,24 +100,24 @@ install_linux_dependencies() {
     if command -v apt-get &>/dev/null; then
         info "Installing Linux packages via apt..."
         run_privileged apt-get update
-        run_privileged apt-get install -y zsh git curl locales ca-certificates gh unzip sqlite3 python3
+        run_privileged apt-get install -y zsh git curl locales ca-certificates gh unzip sqlite3 python3 podman
     elif command -v dnf &>/dev/null; then
         info "Installing Linux packages via dnf..."
-        run_privileged dnf install -y zsh git curl glibc-langpack-en ca-certificates python3
+        run_privileged dnf install -y zsh git curl glibc-langpack-en ca-certificates python3 podman
     elif command -v yum &>/dev/null; then
         info "Installing Linux packages via yum..."
-        run_privileged yum install -y zsh git curl glibc-langpack-en ca-certificates python3
+        run_privileged yum install -y zsh git curl glibc-langpack-en ca-certificates python3 podman
     elif command -v pacman &>/dev/null; then
         info "Installing Linux packages via pacman..."
-        run_privileged pacman -Sy --noconfirm zsh git curl ca-certificates python
+        run_privileged pacman -Sy --noconfirm zsh git curl ca-certificates python podman
     elif command -v zypper &>/dev/null; then
         info "Installing Linux packages via zypper..."
-        run_privileged zypper --non-interactive install zsh git curl glibc-locale ca-certificates python3
+        run_privileged zypper --non-interactive install zsh git curl glibc-locale ca-certificates python3 podman
     elif command -v apk &>/dev/null; then
         info "Installing Linux packages via apk..."
-        run_privileged apk add --no-cache zsh git curl ca-certificates musl-locales python3
+        run_privileged apk add --no-cache zsh git curl ca-certificates musl-locales python3 podman
     else
-        warn "No supported package manager found. Ensure zsh, git, curl, and python3 are installed."
+        warn "No supported package manager found. Ensure zsh, git, curl, python3, and podman are installed."
     fi
 }
 
@@ -169,7 +169,7 @@ install_debian_brew_equivalent_tools() {
         git-lfs tig lazygit diff-so-fancy wget jq jc fzf bat eza fd-find ripgrep ack tree htop btop \
         zoxide tealdeer zsh-completions zsh-syntax-highlighting direnv vim neovim tmux tree-sitter \
         gnupg pinentry-curses openssh-client keychain nmap shellcheck ffmpeg imagemagick poppler-utils \
-        p7zip-full yt-dlp hexyl mosh httpie speedtest-cli inetutils-telnet lynx croc podman awscli \
+        p7zip-full yt-dlp hexyl mosh httpie speedtest-cli inetutils-telnet lynx croc awscli \
         nodejs npm pyenv pipenv rbenv make cmake pre-commit yamllint icdiff bats sqlite3 mackup
 }
 
