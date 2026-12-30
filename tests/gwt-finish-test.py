@@ -11153,7 +11153,7 @@ class UnstartedRemovalTests(unittest.TestCase):
 
     def setUp(self):
         ReleaseTests.setUp(self)
-        self.create_manual_receipt()
+        UnstartedRemovalTests.create_manual_receipt(self)
 
     def create_manual_receipt(self):
         git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
