@@ -3,5 +3,6 @@
 /.agents/
 /.github/
 /scripts/
+/contributing/reference/scripts/
 /test/AGENTS.md
 /test/scripts/
