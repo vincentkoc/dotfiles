@@ -189,7 +189,26 @@ def commit(repo, ref):
     return value(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
 
 
-def select(args):
+def branch_tip(repo, branch):
+    ref = "refs/heads/" + branch
+    found = git(repo, "show-ref", "--exists", ref, check=False)
+    if found.returncode == 2:
+        return None
+    if found.returncode:
+        raise ValueError("cannot determine existing branch presence")
+    tip = value(repo, "show-ref", "--verify", "--hash", ref)
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip):
+        raise ValueError("cannot determine existing branch tip")
+    return tip
+
+
+def common_binding(repo):
+    path = common(repo)
+    info = path.stat()
+    return [str(path), info.st_dev, info.st_ino]
+
+
+def selection(args):
     data = policy()
     current = Path(value(args.repo, "rev-parse", "--show-toplevel")).resolve()
     source_owner = common(current).parent
@@ -200,24 +219,56 @@ def select(args):
         key = ""
     selected = healthy_owner(data["owners"].get(key, str(source_owner)), data)
     start = args.start
+    route = None
     if selected != source_owner:
         if identity(value(selected, "config", "--get", "remote.origin.url")) != key:
             raise ValueError("preferred owner origin does not match the source repository")
-        branch_ref = "refs/heads/" + args.branch
-        existing = git(current, "show-ref", "--verify", "--hash", branch_ref, check=False)
-        if existing.returncode == 0:
-            target = git(selected, "show-ref", "--verify", "--hash", branch_ref, check=False)
-            if target.returncode or target.stdout != existing.stdout:
-                raise ValueError("existing branch differs or is absent in preferred owner; resume its current owner")
+        tip = branch_tip(current, args.branch) if args.branch else None
+        if args.branch and branch_tip(selected, args.branch) != tip:
+            raise ValueError("existing branch differs or is absent in preferred owner or source; resume its current owner")
+        route = {"source": str(current), "owner": str(selected), "branch": args.branch, "tip": tip,
+                 "source_common": common_binding(current), "owner_common": common_binding(selected)}
         if start:
             remote = start.split("/", 1)[0]
             remotes = value(current, "remote").splitlines()
             if remote not in remotes and not start.startswith("refs/remotes/"):
                 start = commit(current, start)
                 commit(selected, start)  # Do not move or fetch local-only history.
+    return selected, start, route
+
+
+def select(args):
+    selected, start, route = selection(args)
+    if route:
         print(f"gwt: new work uses preferred owner {selected}", file=sys.stderr)
     print(selected)
     print(start)
+    if args.command == "route":
+        print(json.dumps(route, separators=(",", ":")))
+
+
+def check_route(args):
+    route = json.loads(args.record)
+    if not isinstance(route, dict) or set(route) != {"source", "owner", "branch", "tip", "source_common", "owner_common"}:
+        raise ValueError("invalid routed creation record")
+    tip = route["tip"]
+    if (any(not isinstance(route[key], str) or not route[key] for key in ("source", "owner", "branch"))
+            or (tip is not None and (not isinstance(tip, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip)))):
+        raise ValueError("invalid routed creation record")
+    if route["owner"] != args.repo or route["branch"] != args.branch:
+        raise ValueError("routed owner or branch changed")
+    _, _, current = selection(argparse.Namespace(repo=route["source"], branch="", start=""))
+    expected = {**route, "branch": "", "tip": None}
+    if current != expected:
+        raise ValueError("routed owner binding changed")
+    target_tip = route["tip"]
+    if args.created_head:
+        if target_tip is not None and target_tip != args.created_head:
+            raise ValueError("routed expected branch tip changed")
+        target_tip = args.created_head
+    if branch_tip(route["source"], args.branch) != route["tip"] or branch_tip(args.repo, args.branch) != target_tip:
+        raise ValueError("routed existing branch state changed")
+    print(route["tip"] or "absent")
 
 
 def transfer_tree(source, target, tree):
@@ -926,10 +977,16 @@ def dependencies(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    owner = commands.add_parser("owner", help="validate and select an owner for new work")
-    owner.add_argument("--repo", default=".")
-    owner.add_argument("--branch", default="")
-    owner.add_argument("--start", default="")
+    for name in ("owner", "route"):
+        owner = commands.add_parser(name, help="validate and select an owner for new work" if name == "owner" else "internal to gwt new")
+        owner.add_argument("--repo", default=".")
+        owner.add_argument("--branch", default="")
+        owner.add_argument("--start", default="")
+    route = commands.add_parser("check-route", help="internal to gwt new")
+    route.add_argument("--record", required=True)
+    route.add_argument("--repo", required=True)
+    route.add_argument("--branch", required=True)
+    route.add_argument("--created-head")
     admission = commands.add_parser("admit", help="internal to gwt new")
     admission.add_argument("--repo", required=True)
     admission.add_argument("--target", required=True)
@@ -968,7 +1025,8 @@ def main():
             raise ValueError("unset repository-routing Git environment variables before using gwt-storage")
         if args.command == "admit":
             return admit(args)
-        {"owner": select, "pack-audit": pack_audit, "snapshot": snapshot, "cow": cow, "agent-checkout": checkout_files,
+        {"owner": select, "route": select, "check-route": check_route,
+         "pack-audit": pack_audit, "snapshot": snapshot, "cow": cow, "agent-checkout": checkout_files,
          "checkout": checkout_files,
          "dependencies": dependencies}[args.command](args)
     except (ValueError, OSError, json.JSONDecodeError, subprocess.SubprocessError) as error:
