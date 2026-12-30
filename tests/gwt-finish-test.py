@@ -1502,8 +1502,8 @@ class ReleaseTests(unittest.TestCase):
     def test_crash_after_unlock_holds_old_sql_and_updated_manual_consumers(self):
         original = FINISH.git
 
-        def unlock_then_fail(path, *args):
-            result = original(path, *args)
+        def unlock_then_fail(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
             if args[:2] == ("worktree", "unlock"):
                 raise FINISH.Retain("injected-after-unlock")
             return result
@@ -1565,8 +1565,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_after_unlock_all_updated_consumers_honor_durable_intent(self):
         original = FINISH.git
-        def unlock_then_fail(path, *args):
-            result = original(path, *args)
+        def unlock_then_fail(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
             if args[:2] == ("worktree", "unlock"):
                 raise FINISH.Retain("injected-after-unlock")
             return result
@@ -11315,6 +11315,8 @@ class UnstartedRemovalTests(unittest.TestCase):
 
     def failed_unlock(self, *, after):
         self.recover()
+        with mock.patch.object(FINISH, "evaluate_release", return_value="fixture-retained"):
+            self.assertEqual(self.finish("--release")[1][0]["released_owners"], ["owner-1"])
         native = FINISH.git
 
         def expire(*args, **kwargs):
@@ -12405,6 +12407,8 @@ class UnstartedAdminTimestampTests(unittest.TestCase):
 
     def test_actual_removal_keeps_exact_admin_root_comparison(self):
         self.recover()
+        with mock.patch.object(FINISH, "evaluate_release", return_value="fixture-retained"):
+            self.assertEqual(self.finish("--release")[1][0]["released_owners"], ["owner-1"])
         native = FINISH.finalized_admission
         calls = 0
 
