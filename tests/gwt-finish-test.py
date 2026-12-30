@@ -200,6 +200,7 @@ class LedgerWaitTests(unittest.TestCase):
                  (["status", "--read-only"], 0))
         for args, seconds in cases:
             with self.subTest(args=args), mock.patch.object(FINISH.time, "monotonic", return_value=100), \
+                    mock.patch.object(FINISH.safety(), "DEADLINE", create=True), \
                     mock.patch.object(FINISH, "ledger", side_effect=ReachedLedger) as writable, \
                     mock.patch.object(FINISH, "read_only_ledger", side_effect=ReachedLedger) as readonly:
                 with self.assertRaises(ReachedLedger):
