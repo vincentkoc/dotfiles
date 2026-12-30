@@ -1373,6 +1373,12 @@ activation retain their stronger admission requirements below.
 for native managed enrollments, then attempts native foreground closeout. This
 operator-invoked route does not require an unattended host policy. `--release`
 remains accepted for existing callers.
+Successful single foreground `finish` and `release` commands report retained or
+unresolved checkout outcomes on stderr while preserving stdout JSON and exit
+status. Exit zero alone does not prove signoff, release or removal. A retained
+checkout still needs owner follow-up and confirmation after merge. For unresolved
+outcomes, inspect `gwt finish-status --worktree <path> --read-only --removal-receipt`
+before further action. Do not retry an uncertain removal.
 Use a recovery pin while the checkout is still needed. Generic Codex Stop is
 turn-scoped attention state and never creates completion or release.
 
@@ -1586,6 +1592,15 @@ current Git registration, physical directory identities, lock and HEAD before
 classifying a checkout for native closeout review. Missing identity evidence
 leaves that classification unknown. The ordinary status JSON array remains
 available for existing callers.
+
+Ordinary status and compact inventory may include `last_retention` with only
+`reason` (`pr-not-merged` or `admission-deadline`) and the recorded `checked_at`
+Unix timestamp as a positive JSON-safe integer. This is a historical observation.
+It does not query GitHub or attest the current merge state, an installed worker
+or a scheduled retry. The field requires a known positive timestamp and completed
+current-generation signoff. Stronger lifecycle blockers and recovery evidence
+suppress it.
+Read-only status remains silent on stderr and leaves the ledger unchanged.
 
 `finish-status --read-only` uses the existing shared lifecycle lock and opens
 SQLite without creating files or performing recovery. It refuses a busy or
