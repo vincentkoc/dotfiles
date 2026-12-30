@@ -21,6 +21,14 @@ or `~/GIT/_Perso/dotskills`, `install.sh` delegates to it via
 `setup_vstack_delegation`. Scoped credential and ephemeral SSH brokering is
 handled by [`vincentkoc/keymaker`](https://github.com/vincentkoc/keymaker).
 
+Install [`tune-flaky-tests`](https://github.com/vincentkoc/vstack/tree/main/skills/tune-flaky-tests)
+separately from the harness settings. It ranks recurring failures and checks
+which regressions the existing tests let through.
+
+```bash
+npx skills add vincentkoc/vstack --skill tune-flaky-tests --agent codex claude-code cursor openclaw --global -y
+```
+
 Codex and Claude Code share the global instructions in [`.codex/AGENTS.md`](.codex/AGENTS.md).
 Model overlays live in [`.codex/overlays/`](.codex/overlays/README.md)
 (linked to `$CODEX_HOME/overlays`):
@@ -119,6 +127,11 @@ Fresh installs use `always-ask-cached`. The default profile and its `tt` restore
 retain a previously selected approval mode on refresh. Check
 `omp.default.approvalMode` in `omp-audit`. Older named profiles keep cached
 approvals during recovery.
+OMP discovers `tune-flaky-tests` in `~/.agents/skills`. For a Codex-only
+install, the OMP setup plan links the existing skill from `~/.codex/skills`.
+After updating the profile, check `omp.default.skill.tune-flaky-tests=ready`
+in `omp-audit` and invoke `/skill:tune-flaky-tests`. Setup refreshes the
+previous managed skill list only when the installed settings still match.
 Operational skills are manual. MCP discovery stays restricted. Run
 `omp-audit` or `bin/dotfiles-audit --agent omp` for a redacted readiness report.
 An installed database does not prove a working login. See

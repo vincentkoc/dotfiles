@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the isolated installer, with a synthetic CLI and no credentials."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -48,10 +49,21 @@ esac
     def setup(self, *args, **kwargs):
         return self.cli("/bin/bash", ROOT / "install.sh", "--omp", *args, **kwargs)
 
-    def test_native_only_no_auth_and_idempotent(self):
-        source = self.home / ".codex/skills/operations-worktree"
+    def install_skill(self, root, name):
+        source = self.home / root / "skills" / name
         source.mkdir(parents=True)
-        (source / "SKILL.md").write_text("---\nname: operations-worktree\n---\n")
+        (source / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+        return source
+
+    def skill_settings(self):
+        output = self.cli("ruby", "-ryaml", "-rjson", "-e",
+                          'puts JSON.generate(YAML.safe_load(File.read(ARGV.first)).fetch("skills"))',
+                          self.conf)
+        return json.loads(output)
+
+    def test_native_only_no_auth_and_idempotent(self):
+        fallback = [self.install_skill(".codex", name)
+                    for name in ("operations-worktree", "tune-flaky-tests")]
         preview = self.setup("plan")
         self.assertEqual(self.conf.read_text(), self.config)
         self.assertFalse(self.other.exists())
@@ -74,11 +86,20 @@ esac
             self.assertFalse((self.exes / name).exists())
         for name in ("tt", "tt-codex-snapshot-writer"):
             self.assertFalse((self.home / ".local/lib/omp-dotfiles" / name).exists())
-        self.assertTrue((self.home / ".local/share/omp-dotfiles/skills" / source.name).samefile(source))
+        discovered = self.home / ".local/share/omp-dotfiles/skills"
+        settings = self.skill_settings()
+        self.assertIn(str(discovered), settings["customDirectories"])
+        self.assertEqual(settings["manualSkills"], ["**"])
+        for source in fallback:
+            self.assertIn(source.name, settings["includeSkills"])
+            self.assertTrue((discovered / source.name).is_symlink(), source.name)
+            self.assertTrue((discovered / source.name).samefile(source), source.name)
         self.assertFalse((self.home / ".tmux.conf").exists())
         self.assertFalse((self.home / ".codex/AGENTS.override.md").exists())
         self.assertFalse((self.home / ".config/tokscale").exists())
         report = self.cli(ROOT / "bin/dotfiles-audit", "--agent", "omp")
+        for source in fallback:
+            self.assertIn(f"omp.default.skill.{source.name}=ready", report.splitlines())
         self.assertIn("omp.default.approval=ready", report)
         self.assertIn("omp.default.approvalMode=always-ask-cached", report)
         self.assertIn("omp.tokscale.filter=disabled", report)
@@ -88,6 +109,16 @@ esac
         self.assertIn("omp.tt.hook=ready", report)
         self.assertNotIn("ultra2", report)
         self.assertNotIn("tt.manual", report)
+        before = self.conf.read_text()
+        selected = settings["includeSkills"]
+        custom = [name for name in selected if name != "tune-flaky-tests"]
+        edited = before.replace(json.dumps(selected), json.dumps(custom))
+        self.conf.write_text(edited)
+        self.assertIn("omp.default.skill.tune-flaky-tests=excluded",
+                      self.cli(self.exes / "omp-audit").splitlines())
+        self.setup("apply", good=False)
+        self.assertEqual(self.conf.read_text(), edited)
+        self.conf.write_text(before)
         (self.own / "AGENTS.md").write_text("unexpected")
         changed = self.cli(self.exes / "omp-audit", good=False)
         self.assertIn("omp.default.AGENTS.md=drift", changed)
@@ -125,7 +156,13 @@ esac
 
     def test_shared_hook_fresh_install_and_unmanaged_bridge_refusal(self):
         shared = self.provision_tt()
+        skill = self.install_skill(".agents", "tune-flaky-tests")
+        self.install_skill(".codex", skill.name)
         self.setup("apply")
+        fallback = self.home / ".local/share/omp-dotfiles/skills" / skill.name
+        self.assertFalse(os.path.lexists(fallback), fallback)
+        self.assertTrue(self.skill_settings()["enableAgentsUser"])
+        self.assertIn(f"omp.default.skill.{skill.name}=ready", self.cli(self.exes / "omp-audit").splitlines())
         bridge = self.home / ".local/lib/omp-dotfiles/tt-omp-session"
         self.assertTrue(bridge.is_symlink())
         self.assertTrue(shared.samefile(bridge))
@@ -166,7 +203,26 @@ esac
     def test_private_overlay_must_remain_explicit(self):
         overlay = self.home / "extra.md"
         overlay.write_text("personal guard\n")
-        self.setup("apply", "--overlay", overlay)
+        previous = self.home / "previous"
+        (previous / "bin").mkdir(parents=True)
+        shutil.copy2(ROOT / "bin/omp-setup", previous / "bin/omp-setup")
+        for rel in (".codex", "bin/tt-omp-session", "bin/agent-attn-set"):
+            (previous / rel).symlink_to(ROOT / rel)
+        shutil.copytree(ROOT / "omp", previous / "omp")
+        defaults = previous / "omp/defaults.json"
+        prior = json.loads(defaults.read_text())
+        prior["skills"]["includeSkills"].remove("tune-flaky-tests")
+        defaults.write_text(json.dumps(prior))
+        self.cli(previous / "bin/omp-setup", "apply", "--overlay", overlay)
+        old = self.conf.read_text()
+        self.assertNotIn("tune-flaky-tests", self.skill_settings()["includeSkills"])
+        self.setup("apply", good=False)
+        self.assertEqual(self.conf.read_text(), old)
+        plan = self.setup("plan", "--overlay", overlay)
+        self.assertEqual(self.conf.read_text(), old)
+        self.setup("apply", "--overlay", overlay, "--expect", plan.split("plan=")[1].strip())
+        self.assertIn("tune-flaky-tests", self.skill_settings()["includeSkills"])
+        self.assertIn("# keep this comment", self.conf.read_text())
         self.assertIn("personal guard", (self.own / "AGENTS.md").read_text())
         self.setup("apply", good=False)
         self.assertIn("changes=0", self.setup("apply", "--overlay", overlay))
