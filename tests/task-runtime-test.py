@@ -199,6 +199,39 @@ class TaskRuntimeTest(unittest.TestCase):
                                 self.assertIs(raised.exception, error)
                                 capacity.assert_not_called()
 
+    def test_admission_refuses_parent_replaced_after_missing_child(self):
+        runtime = load_runtime_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary).resolve()
+            existing_file = root / "file"
+            existing_file.touch()
+            original = pathlib.Path.lstat
+            for replacement in ("file", "link"):
+                parent = root / f"parent-{replacement}"
+                parent.mkdir()
+                target = parent / "output"
+
+                def lookup(path, *args, **kwargs):
+                    try:
+                        return original(path, *args, **kwargs)
+                    except FileNotFoundError:
+                        if path == target:
+                            parent.rmdir()
+                            if replacement == "file":
+                                parent.touch()
+                            else:
+                                parent.symlink_to(existing_file)
+                        raise
+
+                with (
+                    self.subTest(replacement=replacement),
+                    mock.patch.object(pathlib.Path, "lstat", lookup),
+                    mock.patch.object(runtime.os, "statvfs") as capacity,
+                ):
+                    with self.assertRaisesRegex(NotADirectoryError, "ancestor"):
+                        runtime.available_bytes(target)
+                    capacity.assert_not_called()
+
     def test_phase_receipt_is_single_bounded_state_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             receipt = pathlib.Path(temporary).resolve() / "artifact"

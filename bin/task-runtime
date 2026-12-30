@@ -54,7 +54,11 @@ def available_bytes(path: pathlib.Path) -> int:
     probe = path
     while True:
         try:
-            probe.stat()
+            metadata = probe.stat()
+            if probe != path and not stat.S_ISDIR(metadata.st_mode):
+                raise NotADirectoryError(
+                    f"output path ancestor is not a directory: {probe}"
+                )
             break
         except FileNotFoundError:
             try:

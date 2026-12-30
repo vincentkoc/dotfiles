@@ -300,9 +300,9 @@ Only genuinely missing suffixes ascend. Dangling or looping links, invalid
 ancestors, lookup errors and unresolved `..` in a missing suffix refuse admission.
 It neither validates a mount nor authorizes storage, reserves capacity or monitors
 later writes. Recheck when destinations or estimates change. A refusal stops the
-new write without bypass or silent
-fallback. Existing thresholds, native temporary-file exceptions, cleanup and
-protected-state rules still apply. Do not redirect global `TMPDIR`.
+new write without bypass or silent fallback. Existing thresholds, native
+temporary-file exceptions, cleanup and protected-state rules still apply. Do not
+redirect global `TMPDIR`.
 
 The launcher optionally delegates model workflows to the executable
 `${CODEX_HOME:-$HOME/.codex}/model-catalogs/render-cli-catalog`. Installing that
