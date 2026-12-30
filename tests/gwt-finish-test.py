@@ -5091,6 +5091,30 @@ class FinalizedRemovalTests(unittest.TestCase):
             snap, FINISH.git, time.monotonic() + 120 if until is None else until,
             discard_ignored=roots, compact_discarded=compact, allow_empty_gitlinks=allow_empty_gitlinks)
 
+    def test_inventory_keeps_exact_relative_paths_and_fresh_file_identities(self):
+        paths = ["src/lib/shared/file", "src/lib/sibling", "src/lib-two/shared/file",
+                 "src/[literal]/line\nbreak", "src/lib/shared/link"]
+        for name in paths[:-1]:
+            path = self.wt / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        (self.wt / paths[-1]).symlink_to("file")
+        git(self.wt, "add", "src")
+        git(self.wt, "commit", "-m", "literal nested paths")
+        (self.wt / "src/empty/deeper").mkdir(parents=True)
+        (self.wt / "ignored/sub").mkdir(parents=True)
+        (self.wt / "ignored/sub/file").write_text("disposable")
+        proof = self.inventory("ignored")
+        expected = {str(p.relative_to(self.wt)) for p in self.wt.rglob("*")
+                    if "ignored" not in p.relative_to(self.wt).parts[:-1]}
+        self.assertEqual(set(proof["entries"]), expected | {""})
+        for name, value in proof["entries"].items():
+            self.assertEqual(value[:-1], list(FINISH.safety().file_identity((self.wt / name).lstat())))
+        self.assertEqual(proof["discarded_roots"]["ignored"]["count"], 3)
+        (self.wt / paths[0]).write_text("changed")
+        with self.assertRaisesRegex(FINISH.Retain, "working-bytes-changed-or-limit"):
+            self.inventory("ignored")
+
     def test_empty_gitlinks_are_manual_only_and_existing_directories_have_holder_proof(self):
         self.gitlinks()
         self.head = git(self.wt, "rev-parse", "HEAD")
@@ -6720,6 +6744,65 @@ class FinalizedRemovalTests(unittest.TestCase):
         body = path.read_bytes()[:-20] + b"REUC" + struct.pack(">I", len(payload)) + payload
         path.write_bytes(body + hashlib.sha1(body).digest())
 
+    def test_resolve_undo_recent_history_proves_many_paths_in_one_walk(self):
+        names = ["[literal]\nname", "-leading", ":(glob)special"] + [f"path-{n}" for n in range(9)]
+        stages = {name: [] for name in names}
+        for stage in range(1, 4):
+            for name in names:
+                (self.wt / name).write_text(f"{stage}:{name}\n")
+            git(self.wt, "add", "-A")
+            git(self.wt, "commit", "-m", f"stage {stage}")
+            for name in names:
+                stages[name].append([stage, 0o100644, git(self.wt, "rev-parse", "HEAD:" + name)])
+        root = git(self.wt, "rev-parse", "HEAD")
+        query = mock.Mock(wraps=FINISH.git)
+        FINISH.safety().preserved_resolve_undo({"path": self.wt}, query, time.monotonic() + 10, stages, {root})
+        walks = [call for call in query.call_args_list if "rev-list" in call.args]
+        self.assertEqual(len(walks), 1)
+        self.assertEqual(list(walks[0].args[walks[0].args.index("--") + 1:]), names)
+
+    def test_resolve_undo_shared_blobs_need_independent_literal_path_proof(self):
+        (self.wt / "copy").write_bytes((self.wt / "file").read_bytes())
+        git(self.wt, "add", "copy")
+        git(self.wt, "commit", "-m", "same object under two paths")
+        root = git(self.wt, "rev-parse", "HEAD")
+        blob = git(self.wt, "rev-parse", "HEAD:file")
+        stages = {"file": [[1, 0o100644, blob]], "copy": [[2, 0o100644, blob]]}
+        prove = FINISH.safety().preserved_resolve_undo
+        prove({"path": self.wt}, FINISH.git, time.monotonic() + 10, stages, {root})
+        stages["missing"] = stages.pop("copy")
+        with self.assertRaisesRegex(FINISH.Retain, "resolve-undo-recovery-required"):
+            prove({"path": self.wt}, FINISH.git, time.monotonic() + 10, stages, {root})
+
+    def test_resolve_undo_batches_are_bounded_and_reject_partial_history(self):
+        names = [f"record-{n}" for n in range(65)]
+        for name in names:
+            (self.wt / name).write_text(name)
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-m", "two path batches")
+        root = git(self.wt, "rev-parse", "HEAD")
+        tree = FINISH.safety().tree_entries(git(self.wt, "ls-tree", "-rz", "HEAD"))
+        stages = {name: [[1, *tree[name]]] for name in names}
+        walks = []
+
+        def query(path, *args, **kwargs):
+            raw = FINISH.git(path, *args, **kwargs)
+            if "rev-list" in args:
+                walks.append(args[args.index("--") + 1:])
+                if truncate:
+                    return raw[:-1]
+            return raw
+
+        prove = FINISH.safety().preserved_resolve_undo
+        truncate = False
+        prove({"path": self.wt}, query, time.monotonic() + 10, stages, {root})
+        self.assertEqual(walks, [tuple(names[:64]), tuple(names[64:])])
+        walks.clear()
+        truncate = True
+        with self.assertRaisesRegex(FINISH.Retain, "resolve-undo-reachability-invalid"):
+            prove({"path": self.wt}, query, time.monotonic() + 10, stages, {root})
+        self.assertEqual(walks, [tuple(names[:64])])
+
     def test_resolve_undo_proves_a_blob_through_deep_tree_history(self):
         branch = "refs/heads/recovery-history"
         name = "directory/" * 48 + "file"
@@ -6731,7 +6814,9 @@ class FinalizedRemovalTests(unittest.TestCase):
                            f"data 0\nM 100644 inline {name}\ndata {len(content)}\n{content}\n\n")
         FINISH.git(self.repo, "fast-import", "--quiet", input_data="".join(commits).encode())
         blob = git(self.repo, "rev-parse", f"{branch}~95:{name}")
-        self.write_resolve_undo({name: [[2, 0o100644, blob]]})
+        # Include a recent path so the old stage must survive the batched search window.
+        current = git(self.wt, "rev-parse", "HEAD:file")
+        self.write_resolve_undo({name: [[2, 0o100644, blob]], "file": [[1, 0o100644, current]]})
         with mock.patch.object(FINISH, "manual_holders"):
             code, rows = self.call("remove", "--finalized", "--preserve-ref", branch)
         self.assertEqual(code, 0, rows)
@@ -11068,6 +11153,9 @@ class UnstartedRemovalTests(unittest.TestCase):
 
     def setUp(self):
         ReleaseTests.setUp(self)
+        self.create_manual_receipt()
+
+    def create_manual_receipt(self):
         git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
         with mock.patch.object(FINISH, "evaluate_release", return_value="fixture-retained"):
             self.finish("--release")
@@ -11187,6 +11275,14 @@ class UnstartedRemovalTests(unittest.TestCase):
 
     def test_new_explicit_unstarted_fact_qualifies(self):
         self.assertEqual(self.recover()[1][0]["retirement_state"], "enrolled")
+
+    def test_manual_git_failure_without_resolve_undo_keeps_the_lock(self):
+        outcome = json.loads(self.original["result"])
+        self.assertNotIn("resolve_undo", outcome)
+        self.rewrite_result({**outcome, "reason": "git-failed"})
+        result = self.recover("--pr", self.url)[1][0]
+        self.assertEqual((result["checkout"], result["released_owners"]), ("retained", []))
+        self.assertEqual((self.admin / "locked").read_text().strip(), "gwt-finish.v2:" + self.token)
 
     def test_encoded_unstarted_receipt_moves_without_changing_its_hashes(self):
         FINISH.migrate_snapshots(self.state, apply=True, min_bytes=1)
@@ -11421,6 +11517,190 @@ class UnstartedRemovalTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(FINISH.Retain):
                 self.call(*args)
         self.assertEqual(self.receipt(), self.original)
+
+
+class DelegatedUnstartedRemovalTests(unittest.TestCase):
+    proof = LifecycleTests.proof
+    call = LifecycleTests.call
+    finish = ReleaseTests.finish
+    remove = FinalizedRemovalTests.remove
+    tearDown = ReleaseTests.tearDown
+    receipt = UnstartedRemovalTests.receipt
+    arguments = UnstartedRemovalTests.arguments
+    recover = UnstartedRemovalTests.recover
+    rewrite_result = UnstartedRemovalTests.rewrite_result
+
+    def setUp(self):
+        ReleaseTests.setUp(self)
+        stages = FinalizedRemovalTests.resolve_undo_fixture(self)
+        UnstartedRemovalTests.create_manual_receipt(self)
+        outcome = json.loads(self.original["result"])
+        self.assertEqual(outcome["reason"], "git-failed")
+        self.assertEqual(outcome["resolve_undo"], stages)
+
+    def historical_operator(self):
+        # Earlier helpers allowed a different operator to run manual closeout.
+        # Only the actor changes on this real pre-unlock receipt in the fixture.
+        intent = json.loads(self.original["intent"])
+        intent["qualification"]["operator"] = "operator"
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("UPDATE retirement SET intent=? WHERE worktree_id=?",
+                       (json.dumps(intent), self.original["worktree_id"]))
+        self.original = self.receipt()
+
+    @contextlib.contextmanager
+    def expire_after_intent(self):
+        native = FINISH.finalized_admission
+
+        def fail_query(db, row, *args, **kwargs):
+            if FINISH.retirement(db, row)["state"] == "intent":
+                FINISH.git(self.wt, "rev-parse", "--verify", "refs/heads/missing-fixture")
+            return native(db, row, *args, **kwargs)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=fail_query):
+            yield
+
+    def test_current_owner_can_archive_only_bound_manual_git_failures(self):
+        failed = json.loads(self.original["result"])
+        mistyped = json.loads(self.original["result"])
+        mistyped["resolve_undo"]["file"][0][0] = True
+        for bad in ({k: v for k, v in failed.items() if k != "resolve_undo"},
+                    {**failed, "resolve_undo": {}}, {**failed, "path_absent": False},
+                    {**failed, "native_attempted": True}, {**failed, "native_lock_preserved": False},
+                    mistyped):
+            with self.subTest(outcome=bad):
+                self.rewrite_result(bad)
+                before = self.receipt()
+                with self.assertRaisesRegex(FINISH.Retain, "not-proven-unstarted"):
+                    self.recover("--pr", self.url)
+                self.assertEqual(self.receipt(), before)
+        self.rewrite_result(failed)
+        proof = self.proofs[self.url].copy()
+        self.proofs[self.url].update(merged=False, state="open", merge=None, ready_for_review=True)
+        with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+            self.recover("--pr", self.url)
+        self.proofs[self.url] = proof
+        self.assertEqual(self.recover()[1][0]["released_owners"], [])
+        self.assertTrue(self.wt.exists())
+
+    def test_original_operator_can_only_archive_the_unstarted_attempt(self):
+        self.historical_operator()
+        self.assertEqual(json.loads(self.original["intent"])["qualification"]["operator"], "operator")
+        original_args = self.arguments()
+        before = self.call("status", "--read-only")[1][0]
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="operator"), \
+                mock.patch.object(FINISH, "remove_with_intent", side_effect=AssertionError("removal")), \
+                mock.patch.object(FINISH, "git", wraps=FINISH.git) as observed:
+            result = self.recover("--pr", self.url)[1][0]
+            with self.assertRaisesRegex(FINISH.Retain, "complete-current-owner-before-release"):
+                self.call("release")
+            with self.assertRaisesRegex(FINISH.Retain, "pr-closeout-requires-recorded-owner"):
+                self.remove()
+            with self.assertRaisesRegex(FINISH.Retain, "exact-incomplete-intent"):
+                self.call("reconcile", *original_args, "--pr", self.url)
+        self.assertFalse(any("unlock" in call.args or "remove" in call.args for call in observed.call_args_list))
+        self.assertEqual((result["checkout"], result["retirement_state"]), ("retained", "enrolled"))
+        self.assertEqual(result["generation"], self.original["generation"] + 1)
+        self.assertEqual(result["owners"], before["owners"])
+        self.assertEqual(result["released_owners"], [])
+        self.assertEqual((self.admin / "locked").read_text().strip(), "gwt-finish.v2:" + self.token)
+        with FINISH.ledger(self.state) as db:
+            archive = db.execute("SELECT * FROM unstarted_removal_recoveries").fetchone()
+            self.assertEqual(json.loads(archive["fact"])["operator"], "operator")
+            self.assertEqual((archive["intent"], archive["result"]),
+                             (self.original["intent"], self.original["result"]))
+        # Only a fresh signoff by the completed owner can resume normal closeout.
+        with mock.patch.object(FINISH, "manual_holders"):
+            self.assertEqual(self.call("release")[1][0]["checkout"], "removed")
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.admin.exists())
+
+    def test_delegation_requires_original_operator_and_one_matching_merged_pr(self):
+        self.historical_operator()
+        for who, extra in (("owner-1", ("--pr", self.url)), ("other", ("--pr", self.url)),
+                           ("operator", ()), ("operator", ("--pr", self.url + "2"))):
+            with self.subTest(who=who, extra=extra), mock.patch.dict(os.environ, CODEX_THREAD_ID=who):
+                with self.assertRaises(FINISH.Retain):
+                    self.recover(*extra)
+                self.assertEqual(self.receipt(), self.original)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="operator"):
+            with self.assertRaisesRegex(FINISH.Retain, "requires-recorded-owner"):
+                self.call("reconcile", *self.arguments()[1:])
+            self.proofs[self.url].update(merged=False, state="open", merge=None, ready_for_review=True)
+            with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+                self.recover("--pr", self.url)
+            self.assertEqual(self.receipt(), self.original)
+
+    def test_delegation_cannot_reuse_legacy_or_ambiguous_proof(self):
+        self.historical_operator()
+        deadline = {**json.loads(self.original["result"]), "reason": "admission-deadline"}
+        variants = [{k: v for k, v in deadline.items() if k != key}
+                    for key in ("child", "native_attempted", "native_lock_preserved")]
+        variants += [{**deadline, "native_lock_preserved": False}, {**deadline, "native_attempted": True},
+                     {**deadline, "child": {}}, {**deadline, "path_absent": False}]
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="operator"):
+            for outcome in variants:
+                with self.subTest(outcome=outcome):
+                    self.rewrite_result(outcome)
+                    before = self.receipt()
+                    with self.assertRaises(FINISH.Retain):
+                        self.recover("--pr", self.url)
+                    self.assertEqual(self.receipt(), before)
+            self.rewrite_result(deadline)
+            self.proofs[self.url].update(merged=False, state="open", merge=None, ready_for_review=True)
+            with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+                self.recover("--pr", self.url)
+
+    def test_delegation_requires_live_custody_and_every_owner_release(self):
+        self.historical_operator()
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="operator"):
+            with mock.patch.object(FINISH, "manual_holders", side_effect=FINISH.Retain("live-holder")):
+                with self.assertRaisesRegex(FINISH.Retain, "live-holder"):
+                    self.call("reconcile", *self.arguments(), "--pr", self.url)
+            with FINISH.ledger(self.state) as db, db:
+                db.execute("DELETE FROM owner_releases WHERE worktree_id=?", (self.original["worktree_id"],))
+            with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner-release"):
+                self.recover("--pr", self.url)
+            self.assertEqual(self.receipt(), self.original)
+
+    def test_delegation_never_extends_to_missing_cancelled_or_dependent_work(self):
+        self.historical_operator()
+        key = self.original["worktree_id"]
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="operator"):
+            # Model inconsistent historical records in the isolated fixture.
+            # Normal lifecycle commands cannot change owners during an intent.
+            for statement, reason in (
+                    ("UPDATE worktrees SET dependencies='[{}]' WHERE id=?", "requires-recorded-owner"),
+                    ("INSERT INTO pins VALUES (?, 'owner-1', 'needed')", "recovery-pin-present"),
+                    ("INSERT INTO owners VALUES (?, 'owner-2', 0)", "awaiting-owner-completion")):
+                with self.subTest(reason=reason):
+                    with FINISH.ledger(self.state) as db, db:
+                        db.execute("UPDATE retirement SET state='enrolled' WHERE worktree_id=?", (key,))
+                        db.execute(statement, (key,))
+                        db.execute("UPDATE retirement SET state='incomplete', generation=? WHERE worktree_id=?",
+                                   (self.original["generation"], key))
+                    with self.assertRaisesRegex(FINISH.Retain, reason):
+                        self.recover("--pr", self.url)
+                    with FINISH.ledger(self.state) as db, db:
+                        db.execute("UPDATE retirement SET state='enrolled' WHERE worktree_id=?", (key,))
+                        db.execute("UPDATE worktrees SET dependencies='[]' WHERE id=?", (key,))
+                        db.execute("DELETE FROM pins WHERE worktree_id=?", (key,))
+                        db.execute("DELETE FROM owners WHERE worktree_id=? AND owner='owner-2'", (key,))
+                        db.execute("UPDATE retirement SET state='incomplete', generation=? WHERE worktree_id=?",
+                                   (self.original["generation"], key))
+            with FINISH.ledger(self.state) as db, db:
+                FINISH.ensure_cancellation_schema(db)
+                db.execute("INSERT INTO owner_cancellations VALUES (?, 'owner-1', ?, 'stopped', 1)",
+                           (key, self.head))
+            with self.assertRaisesRegex(FINISH.Retain, "not-proven-unstarted"):
+                self.recover("--pr", self.url)
+            intent = json.loads(self.original["intent"])
+            intent["before"]["contents"]["missing_worktree"] = True
+            with FINISH.ledger(self.state) as db, db:
+                db.execute("DELETE FROM owner_cancellations WHERE worktree_id=?", (key,))
+                db.execute("UPDATE retirement SET intent=? WHERE worktree_id=?", (json.dumps(intent), key))
+            with self.assertRaisesRegex(FINISH.Retain, "not-proven-unstarted"):
+                self.recover("--pr", self.url)
 
 
 class LsofUnstartedRemovalTests(unittest.TestCase):

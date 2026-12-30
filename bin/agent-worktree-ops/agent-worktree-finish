@@ -3491,9 +3491,6 @@ def incomplete_removal(db, row, args):
     intent, outcome = json.loads(item["intent"]), json.loads(item["result"])
     if intent["id"] != args.intent_id or intent["generation"] != args.generation:
         raise Retain("reconciliation-intent-or-generation-mismatch")
-    if not db.execute("SELECT 1 FROM owners WHERE worktree_id=? AND owner=?",
-                      (row["id"], owner_id(args))).fetchone():
-        raise Retain("reconciliation-requires-recorded-owner")
     return item, intent, outcome, hashes
 
 
@@ -3581,26 +3578,45 @@ def reconcile_unstarted(db, row, args):
     # Only its modern pre-unlock proof permits fresh metadata reconciliation.
     completed_lsof_failure = (pre_unlock_with_lock and mode == "completed-finalized-task"
                               and outcome.get("reason") == "lsof-failed")
+    # A Git query can fail during the final admission after intent but before
+    # unlock. The same error after dispatch must remain an incomplete removal.
+    manual_git_failure = (pre_unlock_with_lock and mode == "explicit-finalized-task"
+                          and outcome.get("reason") == "git-failed")
     stack_proof_refusal = (pre_unlock_with_lock and mode == "explicit-published-stack"
                            and outcome.get("published_stack_proof_refused") is True)
     if stack_proof_refusal:
         expected.add("published_stack_proof_refused")
+    # Plain Python equality would accept a JSON boolean in place of stage 1.
+    if ("resolve_undo" in outcome and json.dumps(outcome["resolve_undo"], sort_keys=True)
+            != json.dumps(before["contents"].get("resolve_undo"), sort_keys=True)):
+        raise Retain("reconciliation-removal-was-not-proven-unstarted")
     # Only the deadline producer had a known pre-dispatch legacy receipt shape.
     if (outcome.get("checkout") != "unknown"
             or (outcome.get("reason") != "admission-deadline"
-                and not (pre_unlock_ref_change or stack_proof_refusal or completed_lsof_failure))
+                and not (pre_unlock_ref_change or stack_proof_refusal or completed_lsof_failure
+                         or manual_git_failure))
             or "child" not in outcome or outcome["child"] is not None
             or not set(outcome) <= expected
             or ("native_attempted" in outcome and outcome["native_attempted"] is not False)
             or ("native_lock_preserved" in outcome and type(outcome["native_lock_preserved"]) is not bool)
-            or ("resolve_undo" in outcome and outcome["resolve_undo"] != before["contents"].get("resolve_undo"))
             or mode not in ("explicit-finalized-task", "completed-finalized-task", "explicit-published-stack")
             or qualification.get("operator") != owner_id(args)
             or before["contents"].get("missing_worktree")):
         raise Retain("reconciliation-removal-was-not-proven-unstarted")
     cancelled_head = terminal_cancellation_head(db, row)
+    if manual_git_failure and cancelled_head is not None:
+        raise Retain("reconciliation-removal-was-not-proven-unstarted")
     explicit_pr = args.pr is not None
-    if explicit_pr:
+    # Older manual closeouts could record an operator outside the owner set.
+    # Only that operator may archive its own pre-unlock attempt for one merged
+    # PR. This clears releases and never grants ownership or removal authority.
+    owners = owner_rows(db, row["id"])
+    delegated = not any(owner["owner"] == qualification["operator"] for owner in owners)
+    if delegated and not (owners and explicit_pr and mode == "explicit-finalized-task"
+                          and pre_unlock_with_lock and cancelled_head is None
+                          and row["dependencies"] and json.loads(row["dependencies"]) == []):
+        raise Retain("reconciliation-requires-recorded-owner")
+    if explicit_pr or manual_git_failure:
         # Historical receipts used the manual mode for both producers. An exact
         # current PR can reauthorize metadata recovery with proven pre-unlock facts.
         if (mode not in ("explicit-finalized-task", "explicit-published-stack") or cancelled_head is not None
@@ -3609,12 +3625,14 @@ def reconcile_unstarted(db, row, args):
             raise Retain("reconciliation-pr-needs-proven-unstarted-manual-removal")
         completed_owners(db, row)
         all_released(db, row, item)
-        if args.pr != row["primary_pr"]:
+        if not row["primary_pr"] or (explicit_pr and args.pr != row["primary_pr"]):
             raise Retain("reconciliation-pr-must-match-recorded-primary")
         if (row["finish_head"] != intent["head"] or row["finish_head"] != before["snapshot"]["head"]
                 or intent["branch"] != before["snapshot"]["branch"]):
             raise Retain("reconciliation-pr-head-or-branch-changed")
-        if mode != "explicit-published-stack":
+        if delegated or manual_git_failure:
+            merged_checks(row)
+        elif mode != "explicit-published-stack":
             explicit_pr_checks(row)
     elif cancelled_head is not None:
         if mode != "explicit-finalized-task":
@@ -3704,6 +3722,9 @@ def reconcile_unstarted(db, row, args):
 def reconcile(db, row, args):
     """Append current preservation evidence; never retry removal or rewrite history."""
     item, intent, outcome, hashes = incomplete_removal(db, row, args)
+    if not db.execute("SELECT 1 FROM owners WHERE worktree_id=? AND owner=?",
+                      (row["id"], owner_id(args))).fetchone():
+        raise Retain("reconciliation-requires-recorded-owner")
     child = outcome.get("child") or {}
     required = ("path_absent", "admin_absent", "registration_absent", "branch_preserved",
                 "branch_reflog_preserved", "dependency_preserved", "discarded_link_targets_preserved")
