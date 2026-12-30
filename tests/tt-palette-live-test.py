@@ -241,6 +241,20 @@ class PaletteTest(PrivateTmuxTest):
         self.assert_color_environment()
         self.assert_palette(self.replies())
 
+    def test_cold_recovery_pane_repair_and_clipboard_keys(self):
+        self.start(self.recovery_config())
+        repair = self.run_tmux("list-keys", "-T", "prefix", "R").stdout
+        self.assertIn("$HOME/bin/tmux-pane-repair", repair)
+        yank = self.run_tmux("list-keys", "-T", "copy-mode-vi", "y").stdout
+        if sys.platform == "darwin":
+            self.assertIn("copy-pipe-and-cancel", yank)
+            self.assertIn(str(Path(self.env["HOME"]) / "bin/tmux-yank"), yank)
+            copy = self.run_tmux("list-keys", "-T", "prefix", "y").stdout
+            clipboard = "reattach-to-user-namespace pbcopy" if shutil.which("reattach-to-user-namespace") else "pbcopy"
+            self.assertIn("tmux save-buffer - | " + clipboard, copy)
+        else:
+            self.assertIn("copy-selection-and-cancel", yank)
+
     def test_public_snapshot_and_live_marker_repair_preserve_process(self):
         self.start(self.recovery_config())
         env = dict(self.env, CODEX_HOME=str(self.root / "codex"))

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import select
 import shlex
 import shutil
 import signal
@@ -17,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import time
 import unittest
@@ -2212,6 +2214,33 @@ class SnapshotTests(Fixture):
         self.assertNotIn("unsafe", row[7])
         self.assertEqual(row[2], str(self.cwd))
 
+    def test_recovery_menu_table_keeps_rows_aligned_on_inherited_tty(self):
+        picker = self.root / "fzf"
+        picker.write_text("#!/bin/sh\nawk '/^Recovery status/{print}'\n")
+        picker.chmod(0o700)
+        env = dict(self.env, PATH=f"{self.root}:{self.env['PATH']}")
+        command = ["/bin/bash", str(REPO / "bin/tt")]
+        piped = subprocess.check_output(command, env=env, stdin=subprocess.DEVNULL, timeout=5)
+        self.assertTrue(piped.startswith(b"Cockpit recovery\n\n  Autosave"))
+        self.assertNotIn(b"\r", piped)
+
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for disabled in (0, termios.OPOST, termios.ONLCR):
+            with self.subTest(disabled=disabled):
+                attrs = termios.tcgetattr(slave)
+                attrs[1] = (attrs[1] | termios.OPOST | termios.ONLCR) & ~disabled
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                before = termios.tcgetattr(slave)
+                subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=slave,
+                               check=True, timeout=5)
+                output = bytearray()
+                while select.select([master], [], [], 0)[0]:
+                    output.extend(os.read(master, 4096))
+                self.assertEqual(output, piped.replace(b"\n", b"\r\n"))
+                self.assertEqual(termios.tcgetattr(slave), before)
+
     def test_status_reports_exits_separately_from_live_work(self):
         rows = [
             self.row() + ["exited", "137"],
@@ -3159,15 +3188,19 @@ apply_pane_marker_style %7 violet
             self.assertIn("set-option -pt %7 @tt_marker_color " + color, result.stdout)
 
     def test_recovery_config_keeps_literal_shell_placeholders(self):
-        result = self.shell(["recovery_server_config"], "recovery_server_config\n")
+        result = subprocess.run(
+            [self.bash, str(REPO / "bin/tt"), "recovery-config"],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root), "TT_TMUX_BIN": "/usr/bin/true"},
+            capture_output=True, text=True, timeout=5,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertIn(r"set -as terminal-overrides ',xterm*:Ms=\E]52;%?%p1%l%t%p1%s%ec%;;%p2%s\007'",
                       result.stdout)
-        self.assertEqual(len(result.stdout.encode()), 3218)
+        self.assertEqual(len(result.stdout.encode()), 3544)
         # This native recovery config must retain every quote and shell placeholder.
         self.assertEqual(hashlib.sha256(result.stdout.encode()).hexdigest(),
-                         "ca0201710fae541976223e3ea04f9722c4977e0f31d261306aa4eb2e4613f990")
+                         "a9151815a73462821c1f4dc87892749ae9eebec12543668901b55aaa1ebd4033")
 
     def test_collector_preserves_large_rows_empty_fields_and_filters(self):
         title = "worker " + "x" * 4096

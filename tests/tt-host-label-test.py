@@ -124,8 +124,8 @@ class HostLabelTest(unittest.TestCase):
             self.assert_display('workstation')
 
     def test_cold_recovery_then_theme(self):
-        config = subprocess.run(['/bin/bash', '-c', function('recovery_server_config') +
-                                 '\nrecovery_server_config'], env=self.env, check=True,
+        config = subprocess.run(['/bin/bash', str(REPO / 'bin/tt'), 'recovery-config'],
+                                env=dict(self.env, TT_TMUX_BIN=self.tmux), check=True,
                                 capture_output=True, text=True, timeout=5).stdout
         self.source(config)
         self.label()
