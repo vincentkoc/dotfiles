@@ -1159,6 +1159,19 @@ in-progress Git operations, unrelated locks and live file/CWD holders. Symlink
 targets are never traversed or removed. This is routine task closeout, with no
 evidence archive or additional permission step.
 
+For a present checkout with a recorded primary PR, a recorded owner must invoke
+closeout after every owner completes and releases the current generation.
+The checkout must still be on its enrolled branch at the recorded finish HEAD.
+Each admission checks the exact PR head, repository and target. A merged PR
+qualifies with a valid merge commit. An open PR qualifies only when explicitly
+ready for review and its published branch still points to that head. Every
+`--wait-for` dependency must have merged at its recorded head. Published stacks
+have the separate `--stack-parent` requirements below.
+
+Terminal cancellation takes precedence over retained PR evidence when every
+owner has completed or cancelled and the checkout matches the cancelled head.
+This command never completes or releases an owner.
+
 For a tracked regular file with committed `text eol=crlf`, foreground closeout
 can verify the exact CRLF checkout bytes against the preserved LF blob. Mixed
 line endings, other changes, and unsupported conversions retain the checkout.
@@ -1208,8 +1221,9 @@ and sibling preservation are checked as usual. The result records that working
 files were already absent and could not be audited. No checkout is recreated.
 An appeared directory or symlink refuses closeout.
 
-An explicit finalized closeout can admit a different named local branch from
-the one recorded at enrollment. Checkout, owner, Git administration and native
+For a task without a recorded PR or with terminal cancellation, explicit
+finalized closeout can admit a different named local branch from the one
+recorded at enrollment. Checkout, owner, Git administration and native
 enrollment-marker identities must still match. Admission pins the current
 branch and HEAD for that attempt; later drift blocks removal. Both the enrolled
 and current refs must remain present and unchanged, with unchanged reflog

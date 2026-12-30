@@ -286,7 +286,7 @@ class LifecycleTests(unittest.TestCase):
         self.url = "https://github.com/example/repo/pull/1"
         self.proofs = {self.url: self.proof(self.url)}
         self.proof_patch = mock.patch.object(
-            FINISH, "pr", side_effect=lambda url: dict(self.proofs[url])
+            FINISH, "pr", side_effect=lambda url, *, deadline=None: dict(self.proofs[url])
         )
         self.proof_patch.start()
         self.target_patch = mock.patch.object(
@@ -799,7 +799,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(FINISH.pr(self.url)["merged"])
             run.assert_called_once_with([
                 "ghx", "--no-cache", "api", "repos/example/repo/pulls/1"
-            ])
+            ], deadline=None)
         with self.assertRaises(FINISH.Retain):
             FINISH.pr(self.url + ";touch bad")
         self.proof_patch.start()
@@ -1502,8 +1502,8 @@ class ReleaseTests(unittest.TestCase):
     def test_crash_after_unlock_holds_old_sql_and_updated_manual_consumers(self):
         original = FINISH.git
 
-        def unlock_then_fail(path, *args):
-            result = original(path, *args)
+        def unlock_then_fail(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
             if args[:2] == ("worktree", "unlock"):
                 raise FINISH.Retain("injected-after-unlock")
             return result
@@ -1565,8 +1565,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_after_unlock_all_updated_consumers_honor_durable_intent(self):
         original = FINISH.git
-        def unlock_then_fail(path, *args):
-            result = original(path, *args)
+        def unlock_then_fail(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
             if args[:2] == ("worktree", "unlock"):
                 raise FINISH.Retain("injected-after-unlock")
             return result
@@ -2214,12 +2214,17 @@ class ForegroundCompletionTests(unittest.TestCase):
         (self.wt / "file").write_text("published change\n")
         git(self.wt, "commit", "-am", "published change")
         head = git(self.wt, "rev-parse", "HEAD")
-        self.proofs[self.url].update(head=head, merged=False, state="open", merge=None)
+        self.proofs[self.url].update(head=head, merged=False, state="open", merge=None,
+                                     ready_for_review=True, head_repo="example/repo", head_ref="published")
         result = self.finish()[1][0]
         self.assertEqual(result["reason"], "pr-not-merged", result)
         self.assertEqual(result["released_owners"], ["owner-1"])
-        with mock.patch.object(FINISH, "manual_holders"):
+        with mock.patch.object(FINISH, "manual_holders"), \
+                mock.patch.object(FINISH, "verify_published_ref") as verify:
             result = self.call("remove", "--finalized")[1][0]
+        self.assertEqual(verify.call_count, 3)
+        self.assertTrue(all(call.args[1:4] == ("example/repo", "published", head)
+                            for call in verify.call_args_list))
         self.assertEqual(result["checkout"], "removed", result)
         self.assertFalse(self.wt.exists())
         self.assertFalse(self.admin.exists())
@@ -6061,7 +6066,106 @@ class FinalizedRemovalTests(unittest.TestCase):
         self.assertEqual(status["state"], "cancelled")
         self.assertEqual(status["cancelled_owners"], cancelled["cancelled_owners"])
 
-    def test_finalized_branch_transition_preserves_both_refs_and_enrollment(self):
+    def test_finalized_pr_requires_recorded_owner_and_all_current_releases_before_inventory(self):
+        self.call("resume", "--owner", "owner-2")
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        self.finish()
+        with mock.patch.object(FINISH, "storage_guard", side_effect=AssertionError("unexpected admission")):
+            with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner"):
+                self.remove()
+        self.finish("--owner", "owner-2")
+        with mock.patch.object(FINISH, "storage_guard", side_effect=AssertionError("unexpected admission")):
+            with self.assertRaisesRegex(FINISH.Retain, "requires-recorded-owner"):
+                self.call("remove", "--finalized", "--owner", "stranger")
+            for change in ("UPDATE owner_releases SET generation=generation-1", "DELETE FROM owner_releases"):
+                with FINISH.ledger(self.state) as db, db:
+                    db.execute(change + " WHERE worktree_id=? AND owner='owner-2'",
+                               (FINISH.get_row(db, self.wt)["id"],))
+                with self.assertRaisesRegex(FINISH.Retain, "awaiting-owner-release"):
+                    self.remove()
+        self.assertTrue((self.admin / "locked").is_file())
+
+    def test_finalized_pr_refuses_changed_head_before_admission(self):
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        self.finish()
+        git(self.wt, "commit", "--allow-empty", "-m", "unpublished work")
+        current = git(self.wt, "rev-parse", "HEAD")
+        self.proofs[self.url] = self.proof(self.url, head=current)
+        with self.assertRaisesRegex(FINISH.Retain, "head-changed"):
+            self.remove()
+        self.assertEqual(self.row()["finish_head"], self.head)
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertEqual(git(self.wt, "rev-parse", "HEAD"), current)
+
+    def test_finalized_pr_terminal_cancellation_keeps_prior_proof(self):
+        self.call("resume", "--owner", "owner-2")
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        self.finish()
+        self.call("cancel", "--owner", "owner-2", "--reason", "fixture concluded")
+        with mock.patch.object(FINISH, "pr", side_effect=AssertionError("unexpected PR check")):
+            self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        self.assertEqual(self.row()["primary_pr"], self.url)
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def test_finalized_pr_allows_only_device_rebinding_after_release(self):
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        self.finish()
+        self.proofs[self.url] = self.proof(self.url)
+        prior = self.row()
+        recorded = json.loads(prior["identity"])
+        for key in ("path_id", "gitdir_id", "common_id", "owner_id"):
+            recorded[key][0] += 1
+        get_row = FINISH.get_row
+
+        def before_remount(db, path):
+            return {**get_row(db, path), "identity": json.dumps(recorded, sort_keys=True)}
+
+        with mock.patch.object(FINISH, "get_row", side_effect=before_remount):
+            self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        self.assertEqual(self.row()["identity"], prior["identity"])
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.head)
+
+    def test_finalized_pr_rechecks_generation_and_proof_during_inventory(self):
+        admission = FINISH.finalized_admission
+
+        def drift(db, row, *args, **kwargs):
+            with db:
+                db.execute(statement, (row["id"],))
+            return admission(db, row, *args, **kwargs)
+
+        for statement, reason in (
+                ("UPDATE retirement SET generation=generation+1 WHERE worktree_id=?", "release-generation-changed"),
+                ("UPDATE worktrees SET target='other' WHERE id=?", "completion-proof-changed")):
+            self.proofs[self.url].update(merged=False, state="open", merge=None)
+            self.finish()
+            self.proofs[self.url] = self.proof(self.url)
+            with self.subTest(reason=reason), mock.patch.object(FINISH, "finalized_admission", side_effect=drift), \
+                    self.assertRaisesRegex(FINISH.Retain, reason):
+                self.remove()
+        self.assertTrue((self.admin / "locked").is_file())
+
+    def test_finalized_pr_lost_release_after_intent_never_unlocks(self):
+        self.proofs[self.url].update(merged=False, state="open", merge=None)
+        self.finish()
+        self.proofs[self.url] = self.proof(self.url)
+        admission = FINISH.finalized_admission
+
+        def revoke(db, row, *args, **kwargs):
+            if FINISH.retirement(db, row)["state"] == "intent":
+                with db:
+                    db.execute("DELETE FROM owner_releases WHERE worktree_id=?", (row["id"],))
+            return admission(db, row, *args, **kwargs)
+
+        with mock.patch.object(FINISH, "finalized_admission", side_effect=revoke):
+            result = self.remove()[1][0]
+        self.assertEqual((result["reason"], result["retirement_state"]), ("awaiting-owner-release", "incomplete"))
+        with FINISH.ledger(self.state) as db:
+            outcome = json.loads(FINISH.retirement(db, FINISH.get_row(db, self.wt))["result"])
+        self.assertIs(outcome["native_attempted"], False)
+        self.assertIs(outcome["native_lock_preserved"], True)
+        self.assertIsNone(outcome["child"])
+
+    def test_finalized_pr_branch_transition_retains_both_refs_and_enrollment(self):
         # Keep the checkout available until its PR merges before manual closeout.
         self.proofs[self.url].update(merged=False, state="open", merge=None)
         self.finish()
@@ -6077,17 +6181,12 @@ class FinalizedRemovalTests(unittest.TestCase):
         with self.assertRaisesRegex(FINISH.Retain, "worktree-identity-changed"):
             self.call("resume")
         self.artifacts()
-        with mock.patch.object(FINISH.safety(), "supervise", wraps=FINISH.safety().supervise) as children:
-            code, rows = self.remove(".crabbox")
-        self.assertEqual(code, 0, rows)
-        self.assertEqual(rows[0]["checkout"], "removed")
-        self.assertFalse(self.wt.exists())
-        self.assertFalse(self.admin.exists())
+        with self.assertRaisesRegex(FINISH.Retain, "worktree-identity-changed"):
+            self.remove(".crabbox")
+        self.assertTrue(self.wt.is_dir())
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertTrue((self.wt / ".crabbox/proof.json").is_file())
         self.assertTrue(self.legacy.exists())
-        removals = [call.args[0] for call in children.call_args_list
-                    if "worktree" in call.args[0] and "remove" in call.args[0]]
-        self.assertEqual(len(removals), 1)
-        self.assertFalse({"--force", "-f"} & set(removals[0]))
         for branch, head in branches.items():
             self.assertEqual(git(self.repo, "rev-parse", branch), head)
             self.assertEqual(reflogs[branch].read_bytes(), before[branch])
@@ -6095,12 +6194,7 @@ class FinalizedRemovalTests(unittest.TestCase):
             row = FINISH.get_row(db, self.wt)
             for key in ("identity", "finish_head", "primary_pr", "target", "dependencies"):
                 self.assertEqual(row[key], enrolled[key])
-            result = json.loads(FINISH.retirement(db, row)["result"])
-            self.assertEqual(result["child"]["returncode"], 0)
-            self.assertTrue(result["branch_preserved"])
-            self.assertTrue(result["branch_reflog_preserved"])
-            self.assertEqual({branch: proof["head"] for branch, proof in result["preserved_refs_after"].items()},
-                             {"refs/heads/" + branch: head for branch, head in branches.items()})
+            self.assertIsNone(FINISH.retirement(db, row)["intent"])
 
     def test_fetch_head_removal_preserves_current_and_enrolled_recovery(self):
         heads, old_tips = {}, []
@@ -6141,6 +6235,7 @@ class FinalizedRemovalTests(unittest.TestCase):
         if recorded:
             self.proofs[self.url].update(merged=False, state="open", merge=None)
             self.assertEqual(self.finish()[1][0]["reason"], "pr-not-merged")
+            self.proofs[self.url] = self.proof(self.url)
         else:
             self.call("cancel", "--reason", "superseded upstream")
         target = git(self.repo, "commit-tree", "HEAD^{tree}", "-p", self.head, "-m", "target advances")
@@ -6150,7 +6245,7 @@ class FinalizedRemovalTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-list", target, "--not", "released-feature"), target)
         return target
 
-    def test_finalized_fetch_head_preserves_recorded_target_and_both_task_branches(self):
+    def test_finalized_pr_fetch_head_branch_change_retains_recorded_target_and_both_task_branches(self):
         target = self.fetched_target()
         successor = git(self.repo, "commit-tree", "HEAD^{tree}", "-p", target, "-m", "next target")
         git(self.repo, "update-ref", "refs/remotes/origin/main", successor, target)
@@ -6158,11 +6253,11 @@ class FinalizedRemovalTests(unittest.TestCase):
         branches = ("refs/heads/released-feature", "refs/heads/reviewed-current", "refs/remotes/origin/main")
         before = {branch: (git(self.repo, "rev-parse", branch),
                            (self.repo / ".git/logs" / branch).read_bytes()) for branch in branches}
-        code, rows = self.remove()
-        self.assertEqual(code, 0, rows)
-        self.assertEqual(rows[0]["checkout"], "removed")
-        self.assertFalse(self.wt.exists())
-        self.assertFalse(self.admin.exists())
+        with self.assertRaisesRegex(FINISH.Retain, "worktree-identity-changed"):
+            self.remove()
+        self.assertTrue(self.wt.is_dir())
+        self.assertTrue((self.admin / "locked").is_file())
+        self.assertIn(target, (self.admin / "FETCH_HEAD").read_text())
         self.assertTrue(self.legacy.exists())
         for branch, (head, reflog) in before.items():
             self.assertEqual(git(self.repo, "rev-parse", branch), head)
@@ -6205,6 +6300,7 @@ class FinalizedRemovalTests(unittest.TestCase):
         squash = self.squash_merged_target()
         self.proofs[self.url].update(merged=False, state="open", merge=None)
         self.assertEqual(self.finish()[1][0]["reason"], "pr-not-merged")
+        self.proofs[self.url] = self.proof(self.url, merge=squash)
         result = self.remove()[1][0]
         self.assertEqual(result["checkout"], "removed", result)
         self.assertFalse(self.wt.exists())
@@ -6220,9 +6316,10 @@ class FinalizedRemovalTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "refs/remotes/origin/main"), squash)
 
     def test_finalized_squash_fetch_head_unreachable_oid_retains(self):
-        self.squash_merged_target()
+        squash = self.squash_merged_target()
         self.proofs[self.url].update(merged=False, state="open", merge=None)
         self.assertEqual(self.finish()[1][0]["reason"], "pr-not-merged")
+        self.proofs[self.url] = self.proof(self.url, merge=squash)
         stray = git(self.repo, "commit-tree", "HEAD^{tree}", "-m", "fetched elsewhere")
         path = self.admin / "FETCH_HEAD"
         path.write_text(stray + "\t\tunreachable fetch\n")
@@ -11218,6 +11315,8 @@ class UnstartedRemovalTests(unittest.TestCase):
 
     def failed_unlock(self, *, after):
         self.recover()
+        with mock.patch.object(FINISH, "evaluate_release", return_value="fixture-retained"):
+            self.assertEqual(self.finish("--release")[1][0]["released_owners"], ["owner-1"])
         native = FINISH.git
 
         def expire(*args, **kwargs):
@@ -11460,7 +11559,11 @@ class ReadyUnstartedRemovalTests(unittest.TestCase):
         git(self.wt, "commit", "-am", "published unmerged change")
         self.head = git(self.wt, "rev-parse", "HEAD")
         self.proofs[self.url] = self.proof(self.url, state="open", merged=False, merge=None,
-                                          ready_for_review=True)
+                                          ready_for_review=True, head_repo="example/repo",
+                                          head_ref="released-feature")
+        ref = mock.patch.object(FINISH, "verify_published_ref")
+        ref.start()
+        self.addCleanup(ref.stop)
 
     def create_manual_receipt(self, *args):
         finished = self.finish(*args)[1][0]
@@ -11510,7 +11613,7 @@ class ReadyUnstartedRemovalTests(unittest.TestCase):
             self.recover("--pr", "https://github.com/example/repo/pull/2")
         proof = self.proofs[self.url].copy()
         cases = [({"ready_for_review": False}, "pr-not-merged"),
-                 ({"repo": "other/repo"}, "primary-pr-proof-changed"),
+                 ({"repo": "other/repo", "head_repo": None}, "primary-pr-proof-changed"),
                  ({"target": "retargeted"}, "primary-pr-proof-changed"),
                  ({"head": "b" * 40}, "primary-pr-proof-changed"),
                  ({"state": "closed", "ready_for_review": False}, "pr-closed-unmerged")]
@@ -11538,9 +11641,10 @@ class ReadyUnstartedRemovalTests(unittest.TestCase):
 
     def test_explicit_pr_keeps_stack_merge_and_release_gates(self):
         stack_url = "https://github.com/example/repo/pull/2"
+        self.proofs[stack_url] = self.proof(stack_url)
+        self.create_manual_receipt("--wait-for", stack_url)
         self.proofs[stack_url] = self.proof(stack_url, state="open", merged=False, merge=None,
                                           ready_for_review=True)
-        self.create_manual_receipt("--wait-for", stack_url)
         with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
             self.recover("--pr", self.url)
         self.proofs[stack_url] = self.proof(stack_url)
@@ -11594,9 +11698,7 @@ class CancelledUnstartedRemovalTests(unittest.TestCase):
 
     def setUp(self):
         ReleaseTests.setUp(self)
-        no_pr = mock.patch.object(FINISH, "pr", side_effect=AssertionError("cancelled task requested PR proof"))
-        no_pr.start()
-        self.addCleanup(no_pr.stop)
+        FINISH.pr.side_effect = AssertionError("cancelled task requested PR proof")
         git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
         self.call("cancel", "--reason", "superseded without a PR")
         with self.expire_after_intent():
@@ -11923,6 +12025,67 @@ class PublishedStackTests(unittest.TestCase):
         self.assertEqual(self.call("status")[1][0]["state"], "active")
         self.assertTrue((self.admin / "locked").is_file())
 
+    def test_single_pr_requires_ready_publication_and_merged_dependencies(self):
+        child = self.pr_data(1, self.child_ref, self.child_head, "main", self.head)
+        self.responses["pulls/1"] = child
+        self.set_responses()
+        self.call("finish", "--pr", self.url, "--target", "main", "--wait-for", self.parent)
+        with self.assertRaisesRegex(FINISH.Retain, "pr-not-merged"):
+            self.remove()
+        self.responses["pulls/2"].update(state="closed", merged=True, merged_at="2026-01-01",
+                                         merge_commit_sha=self.parent_head)
+        for update, reason in (
+                ({"draft": True}, "pr-not-merged"),
+                ({"draft": None}, "pr-not-merged"),
+                ({"state": "closed"}, "pr-closed-unmerged"),
+                ({"state": "closed", "merged": True, "merged_at": "2026-01-01",
+                  "merge_commit_sha": None}, "pr-closed-unmerged"),
+                ({"base": {**child["base"], "ref": "other"}}, "primary-pr-proof-changed"),
+                ({"head": {**child["head"], "sha": self.head}}, "primary-pr-proof-changed"),
+                ({"head": {**child["head"], "repo": None}}, "primary-pr-head-ref-changed")):
+            self.set_responses(**{"pulls/1": {**child, **update}})
+            with self.subTest(update=update), self.assertRaisesRegex(FINISH.Retain, reason):
+                self.remove()
+            self.assertTrue((self.admin / "locked").is_file())
+            self.assertIsNone(self.receipt()["intent"])
+        self.set_responses()
+        with mock.patch.object(FINISH, "run", wraps=FINISH.run) as reads:
+            self.assertEqual(self.remove()[1][0]["checkout"], "removed")
+        github = [call for call in reads.call_args_list if call.args[0][0] == "ghx"]
+        self.assertEqual(len(github), 9)
+        self.assertTrue(all(call.kwargs["deadline"] is not None for call in github))
+        self.assertEqual(git(self.repo, "rev-parse", "released-feature"), self.child_head)
+
+    def test_single_pr_rechecks_branch_tip_before_and_after_intent(self):
+        self.responses["pulls/1"] = self.pr_data(1, self.child_ref, self.child_head, "main", self.head)
+        self.set_responses()
+        self.call("finish", "--pr", self.url, "--target", "main")
+        for after in (1, 2):
+            self.set_responses()
+            calls = []
+
+            def advance(*args):
+                calls.append(True)
+                if len(calls) == after:
+                    self.set_responses(**{"git/ref/heads/" + self.child_ref:
+                                         self.ref_data(self.child_ref, self.head)})
+
+            with mock.patch.object(FINISH, "manual_holders", side_effect=advance):
+                if after == 1:
+                    with self.assertRaisesRegex(FINISH.Retain, "primary-pr-head-ref-changed"):
+                        self.call("remove", "--finalized")
+                    self.assertIsNone(self.receipt()["intent"])
+                else:
+                    result = self.call("remove", "--finalized")[1][0]
+                    self.assertEqual(result["retirement_state"], "incomplete")
+                    self.assertEqual(result["reason"], "primary-pr-head-ref-changed")
+                    outcome = json.loads(self.receipt()["result"])
+                    self.assertIs(outcome["native_attempted"], False)
+                    self.assertIs(outcome["native_lock_preserved"], True)
+                    self.assertIsNone(outcome["child"])
+            self.assertEqual(len(calls), after)
+            self.assertTrue((self.admin / "locked").is_file())
+
     def test_present_stack_proof_stays_out_of_automatic_and_missing_routes(self):
         result = self.finish()
         self.assertEqual(result["automatic_handoff"]["blocker"], "published-stack-requires-foreground-closeout")
@@ -12244,6 +12407,8 @@ class UnstartedAdminTimestampTests(unittest.TestCase):
 
     def test_actual_removal_keeps_exact_admin_root_comparison(self):
         self.recover()
+        with mock.patch.object(FINISH, "evaluate_release", return_value="fixture-retained"):
+            self.assertEqual(self.finish("--release")[1][0]["released_owners"], ["owner-1"])
         native = FINISH.finalized_admission
         calls = 0
 
