@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import errno
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -24,11 +25,12 @@ def load_runtime_module():
 
 
 class TaskRuntimeTest(unittest.TestCase):
-    def run_command(self, *args: object, expected: int = 0):
+    def run_command(self, *args: object, expected: int = 0, cwd=None):
         result = subprocess.run(
             [str(COMMAND), *(str(arg) for arg in args)],
             capture_output=True,
             text=True,
+            cwd=cwd,
         )
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         return json.loads(result.stdout)
@@ -94,6 +96,108 @@ class TaskRuntimeTest(unittest.TestCase):
                 self.assertEqual(phase.returncode, 2)
                 self.assertIn("must be finite and non-negative", phase.stderr)
                 self.assertFalse(receipt.exists())
+
+    def test_admission_uses_existing_path_or_missing_suffix_parent(self):
+        runtime = load_runtime_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary).resolve()
+            directory = root / "destination"
+            directory.mkdir()
+            existing_file = directory / "file"
+            existing_file.touch()
+            link = root / "link"
+            link.symlink_to(directory, target_is_directory=True)
+            file_link = root / "file-link"
+            file_link.symlink_to(existing_file)
+            for path, probe in (
+                (root, root),
+                (existing_file, existing_file),
+                (file_link, file_link),
+                (root / "missing" / "output", root),
+                (link, link),
+                (link / "file", link / "file"),
+                (link / "missing" / "output", link),
+                (directory / ".." / "missing", directory / ".."),
+            ):
+                with self.subTest(path=path), mock.patch.object(
+                    runtime.os,
+                    "statvfs",
+                    return_value=mock.Mock(f_bavail=7, f_frsize=512),
+                ) as capacity:
+                    self.assertEqual(runtime.available_bytes(path), 3584)
+                    capacity.assert_called_once_with(probe)
+            payload = self.run_command(
+                "admit",
+                "--path",
+                "link/missing/output",
+                "--reserve-gib",
+                "0",
+                cwd=root,
+            )
+            self.assertEqual(payload["status"], "admitted")
+            self.assertFalse((directory / "missing").exists())
+
+    def test_admission_refuses_unresolved_paths_before_capacity_lookup(self):
+        runtime = load_runtime_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary).resolve()
+            (root / "dangling").symlink_to("absent")
+            (root / "loop").symlink_to("loop")
+            (root / "file").touch()
+            for path in (
+                root / "dangling",
+                root / "dangling" / "output",
+                root / "loop",
+                root / "loop" / "output",
+                root / "file" / "output",
+                root / "missing" / "..",
+                root / "missing" / ".." / "output",
+            ):
+                with self.subTest(path=path), mock.patch.object(
+                    runtime.os, "statvfs"
+                ) as capacity:
+                    with self.assertRaises(OSError):
+                        runtime.available_bytes(path)
+                    capacity.assert_not_called()
+                    payload = self.run_command(
+                        "admit", "--path", path, "--reserve-gib", "0", expected=2
+                    )
+                    self.assertEqual(payload["status"], "invalid")
+                    self.assertTrue(payload["error"])
+            self.assertEqual(
+                sorted(path.name for path in root.iterdir()),
+                ["dangling", "file", "loop"],
+            )
+
+    def test_admission_propagates_lookup_errors_without_capacity_fallback(self):
+        runtime = load_runtime_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary).resolve()
+            target = root / "missing" / "output"
+            for operation in ("stat", "lstat"):
+                original = getattr(pathlib.Path, operation)
+                for failed_path in (target, target.parent):
+                    for code in (
+                        errno.EACCES, errno.EPERM, errno.EIO, errno.ENOTDIR, errno.ELOOP
+                    ):
+                        error = OSError(code, "fixture lookup failure")
+
+                        def lookup(path, *args, **kwargs):
+                            if path == failed_path:
+                                raise error
+                            return original(path, *args, **kwargs)
+
+                        with self.subTest(
+                            operation=operation, path=failed_path, errno=code
+                        ):
+                            with (
+                                mock.patch.object(pathlib.Path, operation, lookup),
+                                mock.patch.object(runtime.os, "statvfs") as capacity,
+                            ):
+                                with self.assertRaises(OSError) as raised:
+                                    runtime.available_bytes(target)
+                                self.assertIs(raised.exception, error)
+                                capacity.assert_not_called()
 
     def test_phase_receipt_is_single_bounded_state_file(self):
         with tempfile.TemporaryDirectory() as temporary:

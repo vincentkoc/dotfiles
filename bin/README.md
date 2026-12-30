@@ -295,9 +295,12 @@ task-runtime admit --path "$out" --planned-bytes "$bytes" &&
 ```
 
 Admission checks available space at the path's nearest existing ancestor against
-the reserve plus planned bytes. It neither validates a mount nor authorizes
-storage, reserves capacity or monitors later writes. Recheck when destinations
-or estimates change. A refusal stops the new write without bypass or silent
+the reserve plus planned bytes. Valid symlinks use their destination's filesystem.
+Only genuinely missing suffixes ascend. Dangling or looping links, invalid
+ancestors, lookup errors and unresolved `..` in a missing suffix refuse admission.
+It neither validates a mount nor authorizes storage, reserves capacity or monitors
+later writes. Recheck when destinations or estimates change. A refusal stops the
+new write without bypass or silent
 fallback. Existing thresholds, native temporary-file exceptions, cleanup and
 protected-state rules still apply. Do not redirect global `TMPDIR`.
 
