@@ -1267,6 +1267,10 @@ at its literal path from those same retained commit roots. Bounded Git queries
 must complete without diagnostics or fetching objects. Duplicate, malformed,
 unsupported, missing, or unanchored records block closeout. Closeout stores the
 decoded path/stage/mode/OID mapping in the removal intent and terminal result.
+Each admission checks recent history for up to 64 literal paths together.
+When Git lists a shared blob under only one name or a stage is older than the
+64-commit window, GWT checks the remaining paths individually through their
+full history. A match at another path never proves a stage.
 The full index and retained refs must match at each admission.
 New automatic release baselines preserve this decoded mapping and revalidate its
 roots. Legacy full inventories continue to reject `REUC`.
@@ -1713,7 +1717,8 @@ an incomplete result.
 
 A foreground finalized attempt can reach its admission deadline or refuse
 changed custody proof after recording intent and before unlocking the checkout.
-Foreground completion can also report `lsof-failed` at that boundary.
+At that boundary, manual removal can also report `git-failed` and foreground
+completion can report `lsof-failed`.
 Inspect the receipt, then bind recovery to its exact hashes:
 
 ```sh
@@ -1727,9 +1732,25 @@ gwt finish-reconcile --unstarted-removal --worktree /absolute/task/checkout \
 This mode requires the original recorded operator, no pins, the unchanged
 native lock, and fresh admission matching the original source/admin/index,
 preserved refs and disposal scope.
+
+Older versions allowed a different operator to run `gwt rm --finalized` for
+a PR. Only that recorded operator can reconcile such an unstarted attempt,
+and only for a present checkout with one merged PR and no dependencies.
+Pass `--pr` with the recorded URL. All owners must have completed and released
+the same generation. The receipt must prove the native lock survived and
+unlock never started. Reconciliation keeps the owner list intact and clears
+all releases. Only the enrolled owners can sign off again. This exception
+does not apply to cancellation, published stacks, or a removal that may have
+started.
+
+A manual `git-failed` receipt also requires a merged PR, even with `--pr`.
+It must record `child: null`, `native_attempted=false` and
+`native_lock_preserved=true`. Any resolve-undo entries must match the original
+intent exactly. Cancelled tasks cannot use this recovery.
+
 Completed work requires completed and released owners with merged PR proof.
-For an explicit `gwt rm --finalized` attempt, pass `--pr` with the exact recorded
-primary PR URL to use a live open PR ready for review or merged PR. Its
+For other owner-run `gwt rm --finalized` attempts, pass `--pr` with the exact
+recorded primary PR URL to use an open PR ready for review or a merged PR. Its
 repository, head and target must match the recorded proof. Dependencies recorded
 with `--wait-for` must still be merged. For `--stack-parent` signoff, the entire
 recorded chain and all exact remote branch tips must still match. The receipt

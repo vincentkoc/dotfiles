@@ -70,7 +70,7 @@ def disposable_metadata(path, until):
     size = fn(os.fsencode(path), buffer, C.sizeof(buffer), *options)
     if size < 0 or size > C.sizeof(buffer) or C.get_errno():
         raise Retain("xattr-names-unavailable-or-limit")
-    raw = buffer.raw[:size]
+    raw = buffer[:size]
     if raw and not raw.endswith(b"\0"):
         raise Retain("xattr-name-list-invalid")
     names = raw[:-1].split(b"\0") if raw else []
@@ -487,14 +487,15 @@ def preserved_resolve_undo(snap, git, until, resolve_undo, preserved_oids):
         raise Retain("resolve-undo-recovery-required")
     roots = sorted(preserved_oids)
     resolve_undo_objects(snap["path"], git, until, resolve_undo, roots)
-    for name, stages in resolve_undo.items():
+    revisions = "".join(oid + "\n" for oid in roots).encode()
+
+    def history(names, *limits):
         tick(until)
         # NUL framing binds even paths with newlines. Only blobs can prove a stage;
         # listing their ancestor trees and commits can exhaust the bounded Git output.
         raw = git(snap["path"], "--no-replace-objects", "--literal-pathspecs",
                   "rev-list", "--objects", "--filter=object:type=blob", "-z", "--full-history",
-                  "--stdin", "--", name,
-                  input_data="".join(oid + "\n" for oid in roots).encode(),
+                  *limits, "--stdin", "--", *names, input_data=revisions,
                   raw=True, strict=True, deadline=until)
         fields = raw.split(b"\0")
         if fields[-1] != b"":
@@ -504,13 +505,26 @@ def preserved_resolve_undo(snap, git, until, resolve_undo, preserved_oids):
             if re.fullmatch(rb"[0-9a-f]{40}", field):
                 oid = field.decode()
             elif oid is not None and field.startswith(b"path="):
-                if field[5:] == os.fsencode(name):
-                    matched.add(oid)
+                matched.add((field[5:], oid))
                 oid = None
             else:
                 raise Retain("resolve-undo-reachability-invalid")
-        if not {item[2] for item in stages}.issubset(matched):
-            raise Retain("resolve-undo-recovery-required")
+        return matched
+
+    paths = list(resolve_undo)
+    for offset in range(0, len(paths), 64):
+        batch = paths[offset:offset + 64]
+        # Share the recent walk across conflict paths. Budget 64 commits of
+        # NUL-framed OID/path pairs within the existing 1 MiB output limit.
+        recent = set()
+        if len(batch) > 1 and sum(47 + len(os.fsencode(name)) for name in batch) <= 16 * 1024:
+            recent = history(batch, "--max-count=64")
+        for name in batch:
+            # rev-list can name a shared blob only once. Prove every missing
+            # pair with the full single-path walk, including older stages.
+            required = {(os.fsencode(name), stage[2]) for stage in resolve_undo[name]}
+            if not required <= recent and not required <= history([name]):
+                raise Retain("resolve-undo-recovery-required")
 
 
 def tree_entries(raw, *, allow_empty_gitlinks=False):
@@ -815,7 +829,12 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
     gitlink_proof = {name: empty_gitlink(snap, name, until) for name in sorted(gitlinks - selected)}
     expected_dirs = {""}
     for name in head:
-        expected_dirs.update(str(p) for p in Path(name).parents if str(p) != ".")
+        # Index paths are validated slash-separated names. Each new parent
+        # brings its ancestors, so a shared prefix only needs one walk.
+        parent = name.rpartition("/")[0]
+        while parent not in expected_dirs:
+            expected_dirs.add(parent)
+            parent = parent.rpartition("/")[0]
     rows = {"": [*file_identity(Path(snap["path"]).lstat()),
                   disposable_metadata(snap["path"], until)]}
     used, dependency = 0, None
@@ -828,11 +847,11 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
     # Git cannot report empty directories as untracked or ignored. A directory
     # outside tracked parents is admitted only while it holds nothing but
     # further directories; any other entry at any depth still refuses.
-    stack = [(Path(snap["path"]), None, False)]
+    stack = [(snap["path"], "", None, False)]
     while stack:
-        directory, discarded_root, empty_structure = stack.pop()
+        directory, prefix, discarded_root, empty_structure = stack.pop()
         tick(until)
-        before = directory.lstat()
+        before = os.lstat(directory)
         if before.st_dev != snap["path_id"][0]:
             raise Retain("nested-mount")
         children = []
@@ -848,9 +867,11 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
         children.sort(key=lambda entry: entry.name)
         for child in children:
             tick(until)
-            path = Path(child.path)
-            name = str(path.relative_to(snap["path"]))
-            details = path.lstat()
+            # Carry the Git-relative directory prefix, but never reuse DirEntry's
+            # cached stat for the file identity bound to the open descriptor.
+            path, name = child.path, prefix + child.name
+            details = os.lstat(path)
+            identity = file_identity(details)
             root = discarded_root if discarded_root is not None else (
                 name if name in discarded_roots else None)
             if root is not None:
@@ -860,22 +881,22 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                         raise Retain("discarded-inventory-entry-limit")
                     discarded_counts[root] += 1
                     discarded_hashes[root].update(json.dumps(
-                        [name, file_identity(details)], separators=(",", ":")
+                        [name, identity], separators=(",", ":")
                     ).encode() + b"\n")
                     if not stat.S_ISLNK(details.st_mode):
                         discarded_inodes.add((details.st_dev, details.st_ino))
                 # Older live callers need every holder row during installation.
                 # Only the matching upgraded caller opts into compact evidence.
                 if not compact_discarded or name == root:
-                    rows[name] = [*file_identity(details), []]
+                    rows[name] = [*identity, []]
                 # Finalized task artifacts are disposable, but their symlink
                 # targets and any nested repository or mount are not ours.
                 if ".git" in Path(name).parts or details.st_dev != snap["path_id"][0]:
                     raise Retain("discarded-artifact-contains-repository-or-mount")
                 if stat.S_ISDIR(details.st_mode):
-                    stack.append((path, root, False))
+                    stack.append((path, name + "/", root, False))
                 elif stat.S_ISLNK(details.st_mode):
-                    destination = str(path.resolve())
+                    destination = str(Path(path).resolve())
                     if not (destination == snap["path"] or destination.startswith(snap["path"] + "/")):
                         discarded_links[destination] = (
                             list(file_identity(os.stat(destination))[:2])
@@ -883,13 +904,13 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                 elif not stat.S_ISREG(details.st_mode):
                     raise Retain("discarded-artifact-has-live-or-unknown-file-type")
                 continue
-            rows[name] = [*file_identity(details), disposable_metadata(path, until)]
+            rows[name] = [*identity, disposable_metadata(path, until)]
             if empty_structure:
                 if (not stat.S_ISDIR(details.st_mode) or ".git" in Path(name).parts
                         or name in head or name in entries
                         or details.st_dev != snap["path_id"][0]):
                     raise Retain("unclassified-ignored-directory")
-                stack.append((path, None, True))
+                stack.append((path, name + "/", None, True))
             elif name == ".git":
                 data, _ = read_file(path, until, 4096)
                 if data != ("gitdir: " + snap["gitdir"] + "\n").encode():
@@ -900,11 +921,11 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                         raise Retain("disposal-linked-root")
                     continue
                 proof = gitlink_proof[name]
-                if proof["state"] != "empty" or list(file_identity(details)) != proof["directories"][name]:
+                if proof["state"] != "empty" or list(identity) != proof["directories"][name]:
                     raise Retain("gitlink-directory-changed")
             elif stat.S_ISDIR(details.st_mode):
                 if name in expected_dirs:
-                    stack.append((path, None, False))
+                    stack.append((path, name + "/", None, False))
                 elif name in head or name in entries:
                     # A tracked or skip-worktree path replaced by a directory is
                     # an uncommitted deletion, never removable empty structure.
@@ -912,11 +933,11 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                 elif ".git" in Path(name).parts or details.st_dev != snap["path_id"][0]:
                     raise Retain("unclassified-ignored-directory")
                 else:
-                    stack.append((path, None, True))
+                    stack.append((path, name + "/", None, True))
             elif name not in head:
                 if name != "node_modules" or not stat.S_ISLNK(details.st_mode):
                     raise Retain("unclassified-untracked-or-ignored-content")
-                destination = str(path.resolve(strict=True))
+                destination = str(Path(path).resolve(strict=True))
                 if destination == snap["path"] or destination.startswith(snap["path"] + "/"):
                     raise Retain("dependency-donor-inside-checkout")
                 donor = Path(destination).stat()
@@ -933,7 +954,7 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                 elif stat.S_ISREG(details.st_mode) and mode in (0o100644, 0o100755):
                     if bool(details.st_mode & 0o111) != (mode == 0o100755):
                         raise Retain("working-mode-changed")
-                    digest, size = tracked_blob(path, until, file_identity(details), SOURCE_LIMIT - used)
+                    digest, size = tracked_blob(path, until, identity, SOURCE_LIMIT - used)
                 else:
                     raise Retain("working-type-changed")
                 used += size
@@ -943,7 +964,7 @@ def inventory(snap, git, until, *, discard_ignored=(), compact_discarded=False,
                     if not allow_committed_crlf or not stat.S_ISREG(details.st_mode):
                         raise Retain("working-bytes-changed-or-limit")
                     crlf_candidates.append((name, oid, size, digest))
-        if file_identity(directory.lstat()) != file_identity(before):
+        if file_identity(os.lstat(directory)) != file_identity(before):
             raise Retain("inventory-directory-changed")
     if crlf_candidates:
         verify_committed_crlf(snap, git, until, crlf_candidates)
