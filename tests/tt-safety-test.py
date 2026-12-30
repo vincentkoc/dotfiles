@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import select
 import shlex
 import shutil
 import signal
@@ -17,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import time
 import unittest
@@ -2211,6 +2213,33 @@ class SnapshotTests(Fixture):
         self.assertIn(f"codex resume --no-alt-screen {SID}", row[7])
         self.assertNotIn("unsafe", row[7])
         self.assertEqual(row[2], str(self.cwd))
+
+    def test_recovery_menu_table_keeps_rows_aligned_on_inherited_tty(self):
+        picker = self.root / "fzf"
+        picker.write_text("#!/bin/sh\nawk '/^Recovery status/{print}'\n")
+        picker.chmod(0o700)
+        env = dict(self.env, PATH=f"{self.root}:{self.env['PATH']}")
+        command = ["/bin/bash", str(REPO / "bin/tt")]
+        piped = subprocess.check_output(command, env=env, stdin=subprocess.DEVNULL, timeout=5)
+        self.assertTrue(piped.startswith(b"Cockpit recovery\n\n  Autosave"))
+        self.assertNotIn(b"\r", piped)
+
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for disabled in (0, termios.OPOST, termios.ONLCR):
+            with self.subTest(disabled=disabled):
+                attrs = termios.tcgetattr(slave)
+                attrs[1] = (attrs[1] | termios.OPOST | termios.ONLCR) & ~disabled
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                before = termios.tcgetattr(slave)
+                subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=slave,
+                               check=True, timeout=5)
+                output = bytearray()
+                while select.select([master], [], [], 0)[0]:
+                    output.extend(os.read(master, 4096))
+                self.assertEqual(output, piped.replace(b"\n", b"\r\n"))
+                self.assertEqual(termios.tcgetattr(slave), before)
 
     def test_status_reports_exits_separately_from_live_work(self):
         rows = [

@@ -2970,8 +2970,13 @@ status_report() {
       saved_panes="no saved snapshot"
       resume_plans="unavailable"
     fi
-    printf 'Cockpit recovery\n\n'
-    printf '  %-15s %s\n' \
+    local newline=$'\n'
+    # A crashed terminal client can leave newline processing disabled on stdout.
+    if [[ -t 1 && $(LC_ALL=C stty -a 2>/dev/null) =~ (^|[[:space:];])-(opost|onlcr)([[:space:];]|$) ]] <&1; then
+      newline=$'\r\n'
+    fi
+    printf 'Cockpit recovery%s%s' "$newline" "$newline"
+    printf "  %-15s %s$newline" \
       'Autosave' "$autosave · last success $success_age" \
       'Latest snapshot' "$snapshot_age · $history_count saved" \
       'Saved panes' "$saved_panes" \
