@@ -54,6 +54,29 @@ _gwt_storage() {
     python3 "$DOTFILES_GWT_CHECKOUT_ROOT/bin/gwt-storage" "$@"
 }
 
+_gwt_routed_new() {
+    [[ $# -ge 3 && -n "$1" ]] || { echo "gwt: missing routed creation record" >&2; return 1; }
+    local _gwt_route_record="$1"
+    shift
+    gwt "$@"
+}
+
+_gwt_verify_routed_worktree() {
+    local record="$1" owner="$2" branch="$3" target="$4" head="$5" registered
+    local actual_common owner_common actual_branch actual_head
+    _gwt_storage check-route --record "$record" --repo "$owner" --branch "$branch" --created-head "$head" >/dev/null || return
+    registered=$(_gwt_registered_worktree_path "$owner" "$target") || return
+    actual_common=$(_gwt_common_dir "$registered") || return
+    owner_common=$(_gwt_common_dir "$owner") || return
+    actual_branch=$(_gwt_git_probe -C "$registered" symbolic-ref --quiet HEAD) || return
+    actual_head=$(_gwt_git_probe -C "$registered" rev-parse --verify HEAD) || return
+    if [[ "$registered" != "${target:A}" || "$actual_common" != "$owner_common" ||
+          "$actual_branch" != "refs/heads/$branch" || "$actual_head" != "$head" ]]; then
+        echo "gwt: routed worktree registration, branch or HEAD changed" >&2
+        return 1
+    fi
+}
+
 _gwt_path_is_clouddocs() {
     case "$1" in
         *"/Library/Mobile Documents/com~apple~CloudDocs"|*"/Library/Mobile Documents/com~apple~CloudDocs/"*)
@@ -1693,6 +1716,8 @@ gwt() {
             local finish_token=""
             local -a add_args
             local dependency_source="" binding_state="" expected_head=""
+            local route_record="" route_tip=""
+            [[ "${funcstack[2]:-}" == _gwt_routed_new ]] && route_record="$_gwt_route_record"
 
             _gwt_require_worktree_storage || return
 
@@ -1767,7 +1792,15 @@ gwt() {
             worktree_parent="$root/$repo_slug"
             worktree_path="$worktree_parent/$branch_slug"
 
+            if [[ -n "$route_record" ]]; then
+                route_tip=$(_gwt_storage check-route --record "$route_record" --repo "$repo_root" --branch "$branch") || return
+            fi
+
             if [[ -e "$worktree_path" || -L "$worktree_path" ]]; then
+                if [[ -n "$route_record" ]]; then
+                    echo "gwt: routed destination appeared; existing worktree retained" >&2
+                    return 1
+                fi
                 local existing_path existing_branch
                 if [[ "$finish_managed" == true ]]; then
                     echo "gwt: --finish-managed only enrolls a newly created worktree; existing path retained" >&2
@@ -1800,9 +1833,13 @@ gwt() {
             # Existing paths keep their current owner. Only new work may route.
             local selected_output selected_owner
             local -a selection
-            selected_output=$(_gwt_storage owner --repo "$repo_root" --branch "$branch" --start "$start_point") || return 1
-            selection=("${(@f)selected_output}")
-            selected_owner="${selection[1]}"
+            if [[ -n "$route_record" ]]; then
+                selected_owner="$repo_root"
+            else
+                selected_output=$(_gwt_storage route --repo "$repo_root" --branch "$branch" --start "$start_point") || return 1
+                selection=("${(@f)selected_output}")
+                selected_owner="${selection[1]}"
+            fi
             if [[ "$selected_owner/.git" != "$(_gwt_common_dir "$repo_root")" ]]; then
                 local -a routed_args
                 routed_args=(new "$branch")
@@ -1811,7 +1848,7 @@ gwt() {
                 [[ -n "$cow_source" ]] && routed_args+=(--cow-from "$cow_source")
                 [[ "$finish_managed" == true ]] && routed_args+=(--finish-managed)
                 [[ -n "$dependency_source" ]] && routed_args+=(--dependency-source "$dependency_source")
-                (builtin cd -- "$selected_owner" && gwt "${routed_args[@]}") || return
+                (builtin cd -- "$selected_owner" && _gwt_routed_new "${selection[3]}" "${routed_args[@]}") || return
                 repo_slug=$(_gwt_repo_slug "$selected_owner") || return 1
                 worktree_path="$root/$repo_slug/$branch_slug"
                 cd "$worktree_path" || return 1
@@ -1880,17 +1917,25 @@ gwt() {
             if [[ "$use_sparse" == true || "$share_files" == true ]]; then
                 add_args+=(--no-checkout)
             fi
-            if _gwt_git_probe show-ref --verify --quiet "refs/heads/$branch"; then
+            if [[ -n "$route_record" ]]; then
+                [[ "$route_tip" == absent ]] || expected_head="$route_tip"
+            elif _gwt_git_probe show-ref --verify --quiet "refs/heads/$branch"; then
                 expected_head=$(_gwt_git_probe rev-parse --verify "refs/heads/$branch") || return 1
+            fi
+            if [[ -n "$expected_head" ]]; then
                 add_args+=("$worktree_path" "$branch")
             else
                 local resolved_start_point
                 resolved_start_point=$(_gwt_resolve_start_point "$start_point") || return 1
                 expected_head=$(_gwt_git_probe rev-parse --verify "$resolved_start_point^{commit}") || return 1
+                [[ -z "$route_record" ]] || resolved_start_point="$expected_head"
                 add_args+=(-b "$branch" "$worktree_path" "$resolved_start_point")
             fi
             # Ref refresh can consume capacity after the first admission.
             _gwt_storage admit --repo "$selected_owner" --target "$worktree_path" || return
+            if [[ -n "$route_record" ]]; then
+                _gwt_storage check-route --record "$route_record" --repo "$repo_root" --branch "$branch" >/dev/null || return
+            fi
             (
                 if [[ "$finish_managed" == true ]]; then umask 077; fi
                 git worktree add "${add_args[@]}"
@@ -1902,6 +1947,13 @@ gwt() {
                 fi
                 return 1
             }
+
+            if [[ -n "$route_record" ]]; then
+                _gwt_verify_routed_worktree "$route_record" "$repo_root" "$branch" "$worktree_path" "$expected_head" || {
+                    _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
+                    return 1
+                }
+            fi
 
             if [[ "$share_files" == true ]]; then
                 local -a share_args
@@ -1953,10 +2005,22 @@ gwt() {
                     return 1
                 }
             fi
+            if [[ -n "$route_record" ]]; then
+                _gwt_verify_routed_worktree "$route_record" "$repo_root" "$branch" "$worktree_path" "$expected_head" || {
+                    _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
+                    return 1
+                }
+            fi
             _gwt_bootstrap_worktree "$worktree_path" link "$dependency_source" "$binding_state" "$repo_root" "$branch" "$expected_head" || {
                 _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
                 return 1
             }
+            if [[ -n "$route_record" ]]; then
+                _gwt_verify_routed_worktree "$route_record" "$repo_root" "$branch" "$worktree_path" "$expected_head" || {
+                    _gwt_preserve_failed_worktree "$worktree_path" "$finish_token"
+                    return 1
+                }
+            fi
             if [[ "$finish_managed" == true ]]; then
                 _gwt_finish_tool enroll --worktree "$worktree_path" --managed-root "$root" --new-token "$finish_token" || {
                     # No ledger row owns this creation lock. Release exactly it so the

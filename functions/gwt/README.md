@@ -163,8 +163,13 @@ identity, a direct physical owner path, full history, and no object alternates.
 Protected paths also cover linked worktrees through their common Git directory.
 Owner selection, snapshots, and CoW enforce these exclusions. Native Git and
 existing maintenance helpers do not read this file.
-An existing branch must have the same tip in both owners. Local-only base
-commits must already exist in the selected owner. Selection never migrates them.
+An existing branch must be present at the same tip in both owners. A branch
+present in only one owner refuses routing. The start-point creates a new branch
+and never resets an existing matching branch. Routing preserves that decision
+through creation and checks the resulting registration, branch and commit before
+setup and enrollment. Changed inputs stop creation or retain its recovery state.
+Local-only base commits must already exist in the selected owner. Selection
+never migrates them.
 
 Owner selection establishes eligibility, not full object integrity. It does
 not change the behavior of repository-native worktree commands. Run native

@@ -4,6 +4,7 @@ import json
 import os
 import runpy
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -351,10 +352,346 @@ class StorageTest(unittest.TestCase):
         result = self.gwt("new", "local-only", "HEAD", "--full", ok=False)
         self.assertIn("absent in preferred owner", result.stderr)
 
+    def test_preferred_only_branch_cannot_replace_requested_start(self):
+        target = self.other_owner()
+        requested = self.git(self.repo, "rev-parse", "HEAD")
+        conflicting = self.git(target, "rev-parse", "HEAD~1")
+        self.assertNotEqual(requested, conflicting)
+        self.assertEqual(self.git(target, "rev-parse", requested + "^{commit}"), requested)
+        self.git(target, "branch", "preferred-only", conflicting)
+        self.git(self.repo, "config", "remote.origin.promisor", "true")
+        self.git(self.repo, "config", "remote.origin.partialCloneFilter", "blob:none")
+        before = {repo: self.git_metadata(repo) for repo in (self.repo, target)}
+
+        result = self.gwt("new", "preferred-only", requested, "--full", ok=False)
+
+        checkout = self.home / ".codex/worktrees/example-project/preferred-only"
+        self.assertIn("existing branch", result.stderr)
+        self.assertFalse(checkout.exists())
+        self.assertEqual({repo: self.git_metadata(repo) for repo in before}, before)
+
     def test_local_only_start_does_not_fetch(self):
         self.other_owner()
         self.git(self.repo, "commit", "--allow-empty", "-qm", "local")
         self.gwt("new", "fresh", "HEAD", "--full", ok=False)
+
+    def routed_fixture(self, existing=False, branch="routed"):
+        target = self.other_owner()
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        old = self.git(self.repo, "rev-parse", "HEAD~1")
+        if existing:
+            for repo in (self.repo, target):
+                self.git(repo, "branch", branch, head)
+        self.git(self.repo, "config", "remote.origin.promisor", "true")
+        self.git(self.repo, "config", "remote.origin.partialCloneFilter", "blob:none")
+        checkout = self.home / ".codex/worktrees/example-project" / branch
+        self.env.update(FIXTURE_SOURCE=str(self.repo), FIXTURE_OWNER=str(target),
+                        FIXTURE_CHECKOUT=str(checkout), FIXTURE_HEAD=head, FIXTURE_OLD=old,
+                        FIXTURE_CALLS=str(self.root / "calls"))
+        return target, checkout, head, old
+
+    def gwt_hooks(self, body):
+        self.gwt_source = self.root / "gwt-fixture.zsh"
+        self.gwt_source.write_text(f"source {shlex.quote(str(ROOT / 'functions/gwt/gwt.zsh'))}\n" + body)
+
+    def test_owner_without_branch_keeps_output_and_skips_branch_probes(self):
+        target, _, _, _ = self.routed_fixture()
+        self.assertEqual(self.helper("owner").stdout, str(target) + "\n\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            ns = runpy.run_path(str(HELPER))
+            select = ns["selection"]
+            with mock.patch.dict(select.__globals__, branch_tip=mock.Mock(side_effect=AssertionError("branch probe"))):
+                self.assertEqual(select(SimpleNamespace(repo=str(self.repo), branch="", start=""))[:2], (target, ""))
+
+    def test_tilde_owner_policy_from_partial_source_and_full_owner(self):
+        full = self.other_owner()
+        source = self.home / "src/project"
+        source.parent.mkdir(parents=True)
+        self.repo.rename(source)
+        self.repo = source
+        target = source.with_name("project-full")
+        full.rename(target)
+        for repo in (source, target):
+            self.git(repo, "remote", "set-url", "origin", "https://github.com/example/project.git")
+        self.git(source, "config", "remote.origin.promisor", "true")
+        self.git(source, "config", "remote.origin.partialCloneFilter", "blob:none")
+        self.configure({"github.com/example/project": "~/src/project-full"})
+        policy = self.home / ".config/gwt/storage.json"
+        original = policy.read_bytes()
+        before = {repo: self.git_metadata(repo) for repo in (source, target)}
+        for repo in (source, target):
+            with self.subTest(source=repo.name):
+                self.assertEqual(self.gwt("owner", cwd=repo).stdout, str(target) + "\n\n")
+        self.assertEqual(policy.read_bytes(), original)
+        self.assertEqual({repo: self.git_metadata(repo) for repo in before}, before)
+        self.assertFalse((self.home / ".codex/worktrees").exists())
+
+    def test_matching_branches_retain_tip_despite_different_start(self):
+        target, checkout, head, old = self.routed_fixture(existing=True)
+        self.gwt("new", "routed", old, "--full")
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(checkout, "rev-parse", "--git-common-dir"), str(target / ".git"))
+
+    def test_routed_empty_start_preserves_handoff_without_fetch(self):
+        target, checkout, head, _ = self.routed_fixture()
+        self.git(target, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.git(target, "update-ref", "-d", "refs/remotes/origin/main")
+        for key in ("branch.main.remote", "branch.main.merge"):
+            self.git(target, "config", "--unset", key)
+        self.gwt("new", "routed", "--full")
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(checkout, "rev-parse", "--git-common-dir"), str(target / ".git"))
+
+    def test_missing_or_malformed_route_never_falls_back_to_same_owner(self):
+        target, checkout, head, _ = self.routed_fixture()
+        for record in ("", "null", "{}", "not-json"):
+            with self.subTest(record=record):
+                self.env["FIXTURE_RECORD"] = record
+                self.gwt_hooks('''
+functions[_fixture_storage]=$functions[_gwt_storage]
+_gwt_storage() {
+    if [[ "$1" == route ]]; then
+        _fixture_storage "$@" | head -n 2
+        print -r -- "$FIXTURE_RECORD"
+    else
+        _fixture_storage "$@"
+    fi
+}
+''')
+                self.gwt("new", "routed", head, "--full", ok=False)
+                self.assertFalse(checkout.exists())
+                self.git(target, "show-ref", "--exists", "refs/heads/routed", ok=False)
+
+    def test_same_owner_existing_branch_keeps_original_behavior(self):
+        self.git(self.repo, "branch", "same-owner")
+        self.gwt("new", "same-owner", "HEAD~1", "--full")
+        checkout = self.home / ".codex/worktrees/example-project/same-owner"
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.git(self.repo, "rev-parse", "HEAD"))
+
+    def test_divergent_owner_branches_refuse_without_changes(self):
+        target, checkout, head, old = self.routed_fixture(existing=True)
+        self.git(target, "update-ref", "refs/heads/routed", old)
+        before = {repo: self.git_metadata(repo) for repo in (self.repo, target)}
+        result = self.gwt("new", "routed", head, "--full", ok=False)
+        self.assertIn("existing branch", result.stderr)
+        self.assertFalse(checkout.exists())
+        self.assertEqual({repo: self.git_metadata(repo) for repo in before}, before)
+
+    def test_owner_branch_probe_failures_are_not_absence(self):
+        target, checkout, head, _ = self.routed_fixture(existing=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            ns = runpy.run_path(str(HELPER))
+            select = ns["selection"]
+            real_run = subprocess.run
+            for repo in (self.repo, target):
+                for command, code in (("--exists", 1), ("--exists", 128), ("--verify", 128), ("--verify", 0)):
+                    with self.subTest(repo=repo.name, command=command, code=code):
+                        def fail_probe(argv, *args, **kwargs):
+                            if argv[:3] == ["git", "-C", str(repo)] and "show-ref" in argv and command in argv:
+                                return subprocess.CompletedProcess(argv, code, b"", b"fixture lookup failure")
+                            return real_run(argv, *args, **kwargs)
+                        with mock.patch.object(subprocess, "run", side_effect=fail_probe):
+                            with self.assertRaises(ValueError):
+                                select(SimpleNamespace(repo=str(self.repo), branch="routed", start=head))
+        self.assertFalse(checkout.exists())
+
+    def test_routed_handoff_refuses_appearing_or_changed_branch(self):
+        target, checkout, head, old = self.routed_fixture()
+        self.gwt_hooks('''
+functions[_fixture_storage]=$functions[_gwt_storage]
+_gwt_storage() {
+    if [[ "$1" == route ]]; then
+        local output
+        output=$(_fixture_storage "$@") || return
+        command git -C "$FIXTURE_OWNER" update-ref refs/heads/routed "$FIXTURE_OLD" || return
+        print -r -- "$output"
+    else
+        _fixture_storage "$@"
+    fi
+}
+''')
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    for repo in (self.repo, target):
+                        self.git(repo, "update-ref", "refs/heads/routed", head)
+                result = self.gwt("new", "routed", head, "--full", ok=False)
+                self.assertIn("branch state changed", result.stderr)
+                self.assertFalse(checkout.exists())
+                self.assertEqual(self.git(target, "rev-parse", "refs/heads/routed"), old)
+
+    def test_routed_handoff_never_reuses_appearing_registered_path(self):
+        target, checkout, head, _ = self.routed_fixture(existing=True)
+        self.gwt_hooks('''
+functions[_fixture_storage]=$functions[_gwt_storage]
+_gwt_storage() {
+    if [[ "$1" == route ]]; then
+        local output
+        output=$(_fixture_storage "$@") || return
+        command git -C "$FIXTURE_OWNER" worktree add "$FIXTURE_CHECKOUT" routed >/dev/null || return
+        print -r -- "$output"
+    else
+        _fixture_storage "$@"
+    fi
+}
+''')
+        result = self.gwt("new", "routed", head, "--full", ok=False)
+        self.assertIn("routed destination appeared", result.stderr)
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(checkout, "rev-parse", "--git-common-dir"), str(target / ".git"))
+
+    def test_routed_native_add_keeps_absent_branch_decision(self):
+        target, checkout, head, old = self.routed_fixture()
+        self.gwt_hooks('''
+git() {
+    if [[ "$1 $2" == 'worktree add' ]]; then
+        print -r -- "$@" >> "$FIXTURE_CALLS"
+        command git -C "$FIXTURE_OWNER" update-ref refs/heads/routed "$FIXTURE_OLD" || return
+    fi
+    command git "$@"
+}
+''')
+        result = self.gwt("new", "routed", head, "--full", ok=False)
+        self.assertIn("already exists", result.stderr)
+        self.assertIn("-b routed", (self.root / "calls").read_text())
+        self.assertEqual(self.git(target, "rev-parse", "refs/heads/routed"), old)
+        self.assertFalse(checkout.exists())
+
+    def test_routed_final_admission_rechecks_both_branch_tips(self):
+        target, checkout, head, old = self.routed_fixture(existing=True)
+        self.gwt_hooks('''
+functions[_fixture_storage]=$functions[_gwt_storage]
+_fixture_admits=0
+_gwt_storage() {
+    _fixture_storage "$@" || return
+    if [[ "$1" == admit ]]; then
+        (( ++_fixture_admits ))
+        if (( _fixture_admits == 2 )); then
+            command git -C "$FIXTURE_CHANGE" update-ref refs/heads/routed "$FIXTURE_OLD"
+        fi
+    fi
+}
+''')
+        for changed in (self.repo, target):
+            with self.subTest(changed=changed.name):
+                for repo in (self.repo, target):
+                    self.git(repo, "update-ref", "refs/heads/routed", head)
+                self.env["FIXTURE_CHANGE"] = str(changed)
+                result = self.gwt("new", "routed", head, "--full", ok=False)
+                self.assertIn("branch state changed", result.stderr)
+                self.assertEqual(self.git(changed, "rev-parse", "refs/heads/routed"), old)
+                self.assertFalse(checkout.exists())
+
+    def test_existing_foreign_registration_is_not_routed_or_adopted(self):
+        target, checkout, head, _ = self.routed_fixture(existing=True)
+        self.git(target, "worktree", "add", str(checkout), "routed")
+        before = {repo: self.git_metadata(repo) for repo in (self.repo, target)}
+        result = self.gwt("new", "routed", head, "--full", ok=False)
+        self.assertIn("not registered to this repository", result.stderr)
+        self.assertTrue(checkout.is_dir())
+        self.assertEqual({repo: self.git_metadata(repo) for repo in before}, before)
+
+    def routed_drift(self, phase):
+        target, checkout, head, old = self.routed_fixture()
+        self.gwt_hooks('''
+_gwt_finish_tool() {
+    print -r -- "$1" >> "$FIXTURE_CALLS"
+    [[ "$1" != creation-token ]] || print 11111111-1111-4111-8111-111111111111
+}
+functions[_fixture_bootstrap]=$functions[_gwt_bootstrap_worktree]
+_gwt_bootstrap_worktree() {
+    print bootstrap >> "$FIXTURE_CALLS"
+    _fixture_bootstrap "$@" || return
+    [[ "$FIXTURE_DRIFT" != setup ]] || command git -C "$FIXTURE_OWNER" update-ref refs/heads/routed "$FIXTURE_OLD"
+}
+git() {
+    command git "$@" || return
+    if [[ "$1 $2" == 'worktree add' && "$FIXTURE_DRIFT" == add ]]; then
+        command git -C "$FIXTURE_OWNER" update-ref refs/heads/routed "$FIXTURE_OLD"
+    elif [[ "$1" == -C && "$2" == "$FIXTURE_CHECKOUT" && "$3 $4" == 'checkout -f' && "$FIXTURE_DRIFT" == checkout ]]; then
+        command git -C "$FIXTURE_OWNER" update-ref refs/heads/routed "$FIXTURE_OLD"
+    fi
+}
+''')
+        self.env["FIXTURE_DRIFT"] = phase
+        profile = ["--full"]
+        if phase == "checkout":
+            profiles = self.root / "profiles/example-project"
+            profiles.mkdir(parents=True)
+            (profiles / "selected.patterns").write_text("/*\n!/*/\n")
+            self.env["DOTFILES_GIT_SPARSE_ROOT"] = str(profiles.parent)
+            profile = ["--profile", "selected"]
+        result = self.gwt("new", "routed", head, *profile, "--finish-managed", ok=False)
+        self.assertIn("branch state changed", result.stderr)
+        self.assertIn("preserved worktree", result.stderr)
+        calls = ["creation-check", "creation-token"] + (["bootstrap"] if phase == "setup" else [])
+        self.assertEqual((self.root / "calls").read_text().splitlines(), calls)
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), old)
+        self.assertIn("locked gwt-finish.v2:", self.git(target, "worktree", "list", "--porcelain"))
+
+    def test_routed_post_add_drift_blocks_setup_and_enrollment(self):
+        self.routed_drift("add")
+
+    def test_routed_setup_drift_blocks_enrollment(self):
+        self.routed_drift("setup")
+
+    def test_routed_sparse_checkout_drift_blocks_bootstrap_and_enrollment(self):
+        self.routed_drift("checkout")
+
+    def test_routed_managed_success_verifies_before_setup_and_enrollment(self):
+        target, checkout, head, _ = self.routed_fixture()
+        self.gwt_hooks('''
+_gwt_finish_tool() {
+    print -r -- "$1" >> "$FIXTURE_CALLS"
+    [[ "$1" != creation-token ]] || print 11111111-1111-4111-8111-111111111111
+}
+functions[_fixture_verify]=$functions[_gwt_verify_routed_worktree]
+_gwt_verify_routed_worktree() { _fixture_verify "$@" && print verify >> "$FIXTURE_CALLS"; }
+functions[_fixture_bootstrap]=$functions[_gwt_bootstrap_worktree]
+_gwt_bootstrap_worktree() { _fixture_bootstrap "$@" && print bootstrap >> "$FIXTURE_CALLS"; }
+''')
+        self.gwt("new", "routed", head, "--full", "--finish-managed")
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         ["creation-check", "creation-token", "verify", "verify", "bootstrap", "verify", "enroll"])
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(checkout, "rev-parse", "--git-common-dir"), str(target / ".git"))
+
+    def test_routed_branch_named_detached_requires_symbolic_head(self):
+        _, checkout, head, _ = self.routed_fixture(branch="detached")
+        self.gwt_hooks('''
+git() {
+    command git "$@" || return
+    if [[ "$1 $2" == 'worktree add' ]]; then
+        command git -C "$FIXTURE_CHECKOUT" checkout --detach --quiet HEAD
+    fi
+}
+_gwt_bootstrap_worktree() { print bootstrap >> "$FIXTURE_CALLS"; }
+''')
+        result = self.gwt("new", "detached", head, "--full", ok=False)
+        self.assertIn("preserved worktree", result.stderr)
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        self.git(checkout, "symbolic-ref", "--quiet", "HEAD", ok=False)
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_routed_changed_common_directory_blocks_setup(self):
+        target, checkout, head, _ = self.routed_fixture()
+        foreign = self.root / "foreign"
+        self.git(self.repo, "worktree", "add", "--detach", str(foreign), head)
+        self.env["FIXTURE_FOREIGN"] = str(foreign)
+        self.gwt_hooks('''
+git() {
+    command git "$@" || return
+    if [[ "$1 $2" == 'worktree add' ]]; then
+        command cp "$FIXTURE_FOREIGN/.git" "$FIXTURE_CHECKOUT/.git"
+    fi
+}
+_gwt_bootstrap_worktree() { print bootstrap >> "$FIXTURE_CALLS"; }
+''')
+        result = self.gwt("new", "routed", head, "--full", ok=False)
+        self.assertIn("preserved worktree", result.stderr)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertIn(str(checkout), self.git(target, "worktree", "list", "--porcelain"))
+        self.assertEqual((checkout / ".git").read_bytes(), (foreign / ".git").read_bytes())
 
     def prepare_dependencies(self):
         (self.repo / "package.json").write_text('{"packageManager":"pnpm@10.12.1"}\n')
