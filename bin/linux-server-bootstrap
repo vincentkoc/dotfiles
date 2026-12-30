@@ -148,6 +148,7 @@ plan() {
     "prepare.pnpm=pnpm@$pnpm_version" \
     'prepare.shell=zsh' \
     'prepare.remote_shell=ssh' \
+    'prepare.container_cli=podman' \
     'prepare.dotfiles=portable-aliases-functions-server-zsh-server-tmux' \
     'prepare.excludes=credentials-signing-gui-apps-global-openclaw-mosh' \
     'refresh_user.privilege=user-only' \
@@ -171,7 +172,7 @@ audit() {
   status shell "${SHELL:-unknown}"
 
   local command_name
-  for command_name in zsh git curl tmux rg fzf jq gh bat fd btop zoxide direnv node pnpm tailscale ufw sshd; do
+  for command_name in zsh git curl tmux rg fzf jq gh bat fd btop zoxide direnv node pnpm podman tailscale ufw sshd; do
     command_status "$command_name"
   done
 
@@ -1449,7 +1450,7 @@ prepare() {
     tmux gh jq ripgrep fd-find fzf bat eza tree less lsof dnsutils \
     net-tools htop btop zoxide direnv unzip xz-utils rsync sqlite3 shellcheck \
     build-essential pkg-config python3 python3-venv ufw unattended-upgrades \
-    zsh-completions zsh-syntax-highlighting trash-cli
+    zsh-completions zsh-syntax-highlighting trash-cli podman
 
   refresh_user_content
 

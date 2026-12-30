@@ -37,6 +37,7 @@ grep -Fxq 'prepare.node=v24.19.0' "$plan_one"
 grep -Fxq 'prepare.node_source=nodejs.org-checksum-pinned-user-install' "$plan_one"
 grep -Fxq 'prepare.pnpm=pnpm@11.15.1' "$plan_one"
 grep -Fxq 'prepare.remote_shell=ssh' "$plan_one"
+grep -Fxq 'prepare.container_cli=podman' "$plan_one"
 grep -Fxq 'prepare.excludes=credentials-signing-gui-apps-global-openclaw-mosh' "$plan_one"
 grep -Fxq 'refresh_user.privilege=user-only' "$plan_one"
 grep -Fxq 'refresh_user.codex=public-wrapper-standalone-backend' "$plan_one"
@@ -85,6 +86,7 @@ export SSH_CONNECTION=''
 DOTFILES_SERVER_SOURCE_ONLY=1 source "$script"
 
 audit_definition="$(declare -f audit)"
+grep -qw podman <<<"$audit_definition"
 # shellcheck disable=SC2016
 grep -Fq 'audit_sshd_statuses "$(id -un)"' <<<"$audit_definition"
 if grep -Eq 'sshd_effective_config|run_root' <<<"$audit_definition"; then
@@ -133,6 +135,7 @@ prepare_commands="$temporary/prepare-commands"
   refresh_user_content() { :; }
   prepare
 ) >/dev/null
+grep -Eq '^apt_install_available .* podman( |$)' "$prepare_commands"
 if grep -Eq 'openssh-server|sshd|auth.proof|/etc/ssh|systemctl.*(ssh|sshd)' \
   "$prepare_commands"; then
   printf 'prepare execution attempted an SSH server mutation\n' >&2

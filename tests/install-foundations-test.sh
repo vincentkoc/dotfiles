@@ -8,6 +8,31 @@ trap 'rm -rf "$temporary"' EXIT
 # shellcheck disable=SC1091
 source "$root/install.sh"
 
+# The sourced installer invokes these overrides indirectly.
+# shellcheck disable=SC2329
+for package_manager in apt-get dnf yum pacman zypper apk; do
+    package_commands="$(
+        uname() { printf 'Linux\n'; }
+        command() {
+            if [[ "$1" == -v ]]; then
+                [[ "$2" == "$package_manager" ]]
+            else
+                builtin command "$@"
+            fi
+        }
+        run_privileged() {
+            printf 'package-command'
+            printf ' %s' "$@"
+            printf '\n'
+        }
+        install_linux_dependencies
+    )"
+    if ! grep -Eq "^package-command $package_manager .* podman( |$)" <<<"$package_commands"; then
+        printf 'Linux baseline omitted Podman for %s\n' "$package_manager" >&2
+        exit 1
+    fi
+done
+
 fake_bin="$temporary/bin"
 mkdir -p "$fake_bin"
 cat >"$fake_bin/uname" <<'EOF'

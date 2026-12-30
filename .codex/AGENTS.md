@@ -63,6 +63,10 @@
 - Use `ghx` for GitHub. Open full ready-for-review PRs unless a draft is requested. Never pipe payloads through `ghx` stdin (`--body-file -`, `-F -`, `--input -`). Use a temp file and verify the live body with `ghx --no-cache`. Before publishing, scrub personal paths, home usernames, private IPs, hostnames, phone numbers, and non-public emails.
 - Squash PRs by default. Never use GitHub rebase merge (it strips signatures). Merge viable contributor PRs without re-committing. If cherry-picking is unavoidable, preserve author/co-author credit and link the landed commit.
 
+## Build and Test Placement
+
+- Build portable container images on an authorized CPU build host or VM, selecting the required platform explicitly (for example, `linux/amd64`). Use billed GPU hosts for builds and tests only when the work requires a GPU.
+
 ## Tools, tmux & Remote Access
 - On macOS, run heredoc-heavy scripts with `/bin/bash` (Bash 5.3 can deadlock). Process large data inside the tool and return bounded output; never parse truncated output as JSON.
 - Set specific tmux pane titles (`tt title "<noun phrase>"`, <32 chars) and run `tt sync` on branch/cwd changes. Never create operator sessions/panes without scope, never run `tmux kill-server`, and treat a missing pane as evidence to audit — not permission to relaunch. Full recovery: `/codex-session-recovery`.
