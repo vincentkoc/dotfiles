@@ -4747,9 +4747,11 @@ def inventory_status(db):
     retirement_rows = {}
     releases = defaultdict(set)
     if "retirement" in tables:
+        retirement_columns = {row[1] for row in db.execute("PRAGMA table_info(retirement)")}
+        holder_contract = "holder_contract" if "holder_contract" in retirement_columns else "NULL"
         retirement_rows = {r["worktree_id"]: r for r in db.execute(
             "SELECT worktree_id, state, generation, intent IS NOT NULL AS has_intent, "
-            "result IS NOT NULL AS has_result FROM retirement")}
+            f"result IS NOT NULL AS has_result, {holder_contract} AS holder_contract FROM retirement")}
         if "owner_releases" in tables:
             for key, owner in db.execute(
                     "SELECT r.worktree_id, r.owner FROM owner_releases r JOIN retirement t "
@@ -4811,6 +4813,7 @@ def inventory_status(db):
             "owner_count": len(members), "completed_count": len(complete),
             "released_count": len(released & members.keys()), "cancelled_count": len(cancelled.keys() & members.keys()),
             "owner_signoff": signoff, "identity": identity,
+            "automatic_removal_supported": automatic_holder_contract(item),
         }
         historical = last_retention(
             row, retained=checkout == "retained", enrolled=retire_state == "enrolled",

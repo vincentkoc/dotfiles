@@ -376,6 +376,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(view["source"], "gwt finish-status --all --read-only --inventory-json")
             row, = view["records"]
             self.assertEqual(row["owner_signoff"], "report-only")
+            self.assertIs(row["automatic_removal_supported"], False)
             self.assertEqual(row["owner_count"], 1)
             self.assertNotIn("owner-1", json.dumps(view))
             self.assertEqual(row["identity"]["checkout"], {
@@ -394,6 +395,64 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.call("status", *flags, "--state-dir", str(absent))[1],
                          {**view, "ledger": "absent", "records": []})
         self.assertFalse(absent.exists())
+
+    def assert_inventory_holder_contract(self, expected):
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                  for p in self.state.iterdir()}
+        with mock.patch.object(FINISH, "git", side_effect=AssertionError("unexpected Git")), \
+                mock.patch.object(FINISH, "pr", side_effect=AssertionError("unexpected GitHub")), \
+                mock.patch.object(FINISH, "run", side_effect=AssertionError("unexpected child")), \
+                mock.patch.object(FINISH.safety(), "check_holder_platform", side_effect=AssertionError("unexpected platform probe")), \
+                mock.patch.object(FINISH, "manual_holders", side_effect=AssertionError("unexpected holders")):
+            with mock.patch.object(FINISH, "holder_qualification", return_value={}):
+                ordinary = self.call("status", "--read-only")[1][0]
+            with mock.patch.object(FINISH, "holder_qualification", side_effect=AssertionError("unexpected qualification")):
+                code, view = self.call("status", "--all", "--read-only", "--inventory-json")
+        self.assertEqual(code, 0)
+        row, = view["records"]
+        self.assertIn("automatic_removal_supported", row)
+        self.assertIs(row["automatic_removal_supported"], expected)
+        self.assertIs(row["automatic_removal_supported"], ordinary["automatic_removal_supported"])
+        self.assertNotIn("holder_contract", row)
+        self.assertNotIn(FINISH.safety().HOLDER_COVERAGE, json.dumps(view))
+        self.assertNotIn("PRIVATE", json.dumps(view))
+        self.assertFalse(ordinary["removal_available"])
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                                  for p in self.state.iterdir()})
+
+    def test_bulk_inventory_holder_contract_uses_only_recorded_stamp(self):
+        self.assert_inventory_holder_contract(False)
+        with FINISH.ledger(self.state) as db, db:
+            key = FINISH.get_row(db, self.wt)["id"]
+            db.execute("INSERT INTO retirement(worktree_id, state) VALUES (?, 'enrolled')", (key,))
+        current = FINISH.safety().HOLDER_COVERAGE
+        for stamp in (None, "", "PRIVATE-other-contract", current + "\n", 1,
+                      current.encode(), json.dumps({"holder_contract": current}), current):
+            with self.subTest(stamp=stamp):
+                with FINISH.ledger(self.state) as db, db:
+                    db.execute("UPDATE retirement SET holder_contract=? WHERE worktree_id=?", (stamp, key))
+                self.assert_inventory_holder_contract(stamp == current)
+        for state in ("active", "finished"):
+            for retirement_state in ("enrolled", "removing", "removed"):
+                for baseline in (None, "{}", json.dumps({"schema": FINISH.RELEASE_BASELINE_SCHEMA,
+                                                        "baseline": None, "blocker": "PRIVATE-blocker"})):
+                    with self.subTest(state=state, retirement_state=retirement_state, baseline=baseline):
+                        with FINISH.ledger(self.state) as db, db:
+                            db.execute("UPDATE worktrees SET state=? WHERE id=?", (state, key))
+                            db.execute("UPDATE retirement SET state=?, inventory=? WHERE worktree_id=?",
+                                       (retirement_state, baseline, key))
+                        self.assert_inventory_holder_contract(True)
+
+    def test_bulk_inventory_holder_contract_preserves_historical_schema(self):
+        with FINISH.ledger(self.state) as db, db:
+            key = FINISH.get_row(db, self.wt)["id"]
+            db.execute("INSERT INTO retirement(worktree_id, state) VALUES (?, 'enrolled')", (key,))
+            db.execute("ALTER TABLE retirement DROP COLUMN holder_contract")
+        self.assert_inventory_holder_contract(False)
+        with FINISH.ledger(self.state) as db, db:
+            db.execute("DROP TABLE owner_releases")
+            db.execute("DROP TABLE retirement")
+        self.assert_inventory_holder_contract(False)
 
     def test_bulk_inventory_projects_current_generation_exact_heads_and_private_identities(self):
         flags = ("--all", "--read-only", "--inventory-json")
@@ -461,6 +520,8 @@ class LifecycleTests(unittest.TestCase):
                     data = FINISH.inventory_status(db)["records"]
                 finally:
                     db.set_trace_callback(None)
+                self.assertNotIn("PRIVATE", json.dumps(data))
+                self.assertTrue(all("SELECT *" not in query.upper() for query in sql))
                 return sql, len(data)
             first, n = queries()
             source = dict(FINISH.get_row(db, self.wt))
@@ -468,6 +529,9 @@ class LifecycleTests(unittest.TestCase):
                 row = {**source, "id": str(uuid.uuid4()), "path": str(self.root / f"inventory-{i}")}
                 db.execute("INSERT INTO worktrees (" + ",".join(row) + ") VALUES ("
                            + ",".join("?" for _ in row) + ")", tuple(row.values()))
+                db.execute("INSERT INTO retirement(worktree_id, state, holder_contract, inventory, intent, result) "
+                           "VALUES (?, 'enrolled', ?, 'PRIVATE inventory', 'PRIVATE intent', 'PRIVATE result')",
+                           (row["id"], FINISH.safety().HOLDER_COVERAGE))
             second, count = queries()
             self.assertEqual(count, n + 12)
             self.assertEqual(first, second)
