@@ -12,8 +12,12 @@ gwt_source="$fixture/functions/gwt/gwt.zsh"
 maintainer="$fixture/bin/agent-worktree-ops/agent-worktree-maintain"
 storage_guard="$fixture/bin/agent-worktree-ops/worktree-storage-guard"
 fake_bin="$temporary/bin"
-mkdir -p "$home" "$repo" "${gwt_source:h}" "${maintainer:h}" "$fake_bin"
+broken_bin="$temporary/broken-bin"
+mkdir -p "$home" "$repo" "${gwt_source:h}" "${maintainer:h}" "$fake_bin" "$broken_bin"
 cp "$root/functions/gwt/gwt.zsh" "$gwt_source"
+
+printf '#!/bin/sh\nexit 73\n' >"$broken_bin/cat"
+chmod +x "$broken_bin/cat"
 
 cat >"$maintainer" <<'EOF'
 #!/bin/sh
@@ -91,6 +95,8 @@ typeset -a cases
 cases=(
   'empty|'
   'help|help'
+  'aliased-help|help'
+  'aliased-new|new --help'
   'top-short|-h'
   'top-long|--help'
   'help-short|help -h'
@@ -146,12 +152,22 @@ for test_case in "${cases[@]}"; do
   HOME="$home" \
   TMUX=test \
   zsh -f -c '
+    # .zshrc loads aliases before the GWT functions are parsed.
+    if [[ "$4" == aliased-* ]]; then
+      cat() { return 71; }
+      bat() { return 72; }
+      alias cat="bat --paging=never"
+    fi
     source "$1"
     cd "$2"
     before="$PWD"
-    gwt ${(z)3}
+    gwt ${(z)3} || exit $?
+    if [[ "$4" == aliased-* ]]; then
+      PATH="$5:$PATH" gwt ${(z)3} >/dev/null
+      [[ $? == 73 ]] || exit 1
+    fi
     [[ "$PWD" == "$before" ]]
-  ' zsh "$gwt_source" "$repo" "$invocation" >"$output"
+  ' zsh "$gwt_source" "$repo" "$invocation" "$label" "$broken_bin" >"$output"
 
   grep -Fq 'Usage: gwt <command> [args]' "$output"
   grep -Fq 'gwt root [--explain]' "$output"

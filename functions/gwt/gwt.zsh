@@ -1324,7 +1324,7 @@ _gwt_tmux_sync_context() {
 }
 
 _gwt_print_help() {
-    cat <<'EOF'
+    command \cat <<'EOF'
 Usage: gwt <command> [args]
 
 Commands:
@@ -1454,7 +1454,7 @@ gwt() {
     case "$subcommand" in
         ""|help|-h|--help)
             _gwt_print_help
-            return 0
+            return $?
             ;;
     esac
 
@@ -1462,7 +1462,7 @@ gwt() {
         case "$help_arg" in
             -h|--help)
                 _gwt_print_help
-                return 0
+                return $?
                 ;;
         esac
     done
